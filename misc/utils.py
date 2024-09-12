@@ -879,9 +879,9 @@ class multicase(object):
                 available = keys - discard if wildargs else keys & required
 
                 # If we still have any parameters available and their names
-                # don't matter (wild), then critique and what we just consumed.
+                # don't matter (wild), then critique them as the wildargs do.
                 if available and wildargs:
-                    parameter_critique, parameter_transform, _ = critique_and_transform
+                    _, (parameter_critique, parameter_transform, _), _ = table[F, -1]
                     parameters = (kwds[name] for name in available)
                     transformed = map(parameter_transform, parameters) if parameter_transform else parameters
                     critiqued = all(parameter_critique(parameter) for parameter in transformed) if parameter_critique else True
@@ -951,7 +951,10 @@ class multicase(object):
             name, index, next = tree[index][F]
             _, critique_and_transform, wild = table[F, index]
             parameter_critique, parameter_transform, parameter_constraints = critique_and_transform
-            if index >= 0 and name and not wild:
+
+            # A loop for variable-length parameters can't take a keyword, so
+            # only a named parameter can consume the keyword that it was given.
+            if index >= 0 and index != next and name and not wild:
                 arg = keywords.pop(name)
                 parameter = parameter_transform(arg) if parameter_transform else arg
                 assert(parameter_critique(parameter) if parameter_critique else True)
@@ -1014,49 +1017,49 @@ class multicase(object):
     @classmethod
     def preordered(cls, packed_parameters, candidates, tree, table):
         '''Yield the callable and transformed `packed_parameters` from `candidates` using `tree` and `table` in the correct order.'''
-        results = {}
-        [ results.setdefault(index, []).append(F) for F, index in candidates ]
+        arguments, keywords = packed_parameters
+        names, results, co_code, co_flags = {name for name in keywords}, {}, pycompat.code, pycompat.co_flags
+        CO_VARARGS, CO_VARKEYWORDS = co_flags.CO_VARARGS, co_flags.CO_VARKEYWORDS
 
-        order = [index for index in reversed(sorted(results))]
-        for index in order:
-            items = [ F for F in results[index] if (F, index) not in table ]
+        # Rank the candidates by the keywords left for their wildargs and the
+        # arguments left for their varargs, then put an empty wildargs last.
+        for F, index in candidates:
+            code = pycompat.function.code(F)
+            flags, argcount, varnames = co_code.flags(code), co_code.argcount(code), co_code.varnames(code)
+            varargs = 1 if flags & CO_VARARGS else 0
+            count = max(0, len(arguments) - argcount) if varargs else 0
+            remaining = {name for name in varnames[len(arguments) : argcount]}
+            absorbed = len(names - remaining)
+            unused = 1 if flags & CO_VARKEYWORDS and not absorbed else 0
+            rank = absorbed, count, unused
+            results.setdefault(rank, []).append((F, index, varargs))
 
-            # If we have more than one match, then we need to pre-sort this
-            # by whatever their bias is so that we choose the right one.
-            if len(items) > 1:
-                biased, iterable = {}, (cls.critique_and_transform(F, packed_parameters, tree, table) for F in items)
-                #biased = {bias : (F, (args, kwds)) for F, (args, kwds, bias) in zip(items, iterable) }
-                [ biased.setdefault(bias, []).append((F, (args, kwds))) for F, (args, kwds, bias) in zip(items, iterable) ]
-                ordered = itertools.chain(*(biased[key] for key in sorted(biased)))
+        # Walk through each group of candidates in the order of their rank.
+        for rank in sorted(results):
+            items = results[rank]
 
-            # Otherwise, we don't need to sort and can take the first one.
-            else:
-                iterable = (cls.critique_and_transform(F, packed_parameters, tree, table) for F in items)
-                ordered = ((F, (args, kwds)) for F, (args, kwds, _) in zip(items, iterable))
+            # If there's zero or one match, then we can just take the first one.
+            if len(items) in {0, 1}:
+                iterable = (cls.critique_and_transform(F, packed_parameters, tree, table) for F, _, _ in items)
+                ordered = ((F, (args, kwds)) for (F, _, _), (args, kwds, _) in zip(items, iterable))
+                for F, packed in ordered:
+                    yield F, packed
+                continue
 
-            # Now we have the biased order and the parameters to use, so yield
-            # them to the caller so that it can actually be executed.
-            for F, packed in ordered:
-                yield F, packed
+            # If there's more than one match, then we critique and transform the
+            # matches with a key composed of the bias, whether their parameters
+            # are variadic, their index, and then their definition order.
+            biased, ordinals = {}, tree[None]
+            iterable = (cls.critique_and_transform(F, packed_parameters, tree, table) for F, _, _ in items)
+            for (F, index, varargs), (args, kwds, bias) in zip(items, iterable):
+                key = (bias, varargs, -index, ordinals[F])
+                matches = biased.setdefault(key, [])
+                matches.append((F, (args, kwds)))
 
-            # Now we iterate through the results that actually do exist
-            # because they're either variable-length parameters or wild.
-            items = [ F for F in results[index] if (F, index) in table ]
-
-            # Similarly, if we have more than one match here, then we need
-            # to critique_and_transform the parameters and sort by bias.
-            if len(items) > 1:
-                biased, iterable = {}, (cls.critique_and_transform(F, packed_parameters, tree, table) for F in items)
-                #biased = {bias : (F, (args, kargs)) for F, (args, kargs, bias) in zip(items, iterable) }
-                [ biased.setdefault(bias, []).append((F, (args, kwds))) for F, (args, kwds, bias) in zip(items, iterable) ]
-                ordered = itertools.chain(*(biased[key] for key in sorted(biased)))
-
-            # There's only one match, so that's exactly what we'll return.
-            else:
-                iterable = (cls.critique_and_transform(F, packed_parameters, tree, table) for F in items)
-                ordered = ((F, (args, kwds)) for F, (args, kwds, _) in zip(items, iterable))
-
-            # Yield what we found and continue to the next match.
+            # Now we can sort the keys to get the matches in the desired order
+            # so that we can yield the callable and related parameters to the
+            # caller so that the candidates can actually be executed.
+            ordered = itertools.chain(*(biased[key] for key in sorted(biased)))
             for F, packed in ordered:
                 yield F, packed
             continue
@@ -1083,8 +1086,8 @@ class multicase(object):
         # should be using unsorted_types to check whether to include our conditions and
         # we need this so that we can use the types we were given with isinstance().
         filtered = tuple(item for item in unsorted_types if isinstance(item, type))
-        if 1 < operator.sub(*reversed(sorted(map(len, [unsorted_types, filtered])))):
-            invalid = unsorted_types - {item for item in itertools.chain(filtered, [callable])}
+        invalid = unsorted_types - {item for item in itertools.chain(filtered, [callable])}
+        if invalid:
             parameters = [item.__name__ if isinstance(item, type) else item.__name__ if item in {callable} else "{!r}".format(item) for item in types]
             raise internal.exceptions.InvalidParameterError(u"{:s}.parameter_critique({:s}) : Refusing to critique a parameter using {:s} other than a type ({:s}).".format('.'.join([__name__, cls.__name__]), ', '.join(parameters), 'an object' if len(invalid) == 1 else 'objects', ', '.join(map("{!r}".format, invalid))))
         types = filtered
@@ -1120,8 +1123,8 @@ class multicase(object):
         # Filter our types so that we can use them with isinstance() as we'll be
         # using the unsorted_types set to check for type membership.
         filtered = tuple(item for item in unsorted_types if isinstance(item, type))
-        if 1 < operator.sub(*reversed(sorted(map(len, [unsorted_types, filtered])))):
-            invalid = unsorted_types - {item for item in itertools.chain(filtered, [callable])}
+        invalid = unsorted_types - {item for item in itertools.chain(filtered, [callable])}
+        if invalid:
             parameters = [item.__name__ if isinstance(item, type) else item.__name__ if item in {callable} else "{!r}".format(item) for item in types]
             raise internal.exceptions.InvalidParameterError(u"{:s}.parameter_transform({:s}) : Refusing to transform a parameter using {:s} other than a type ({:s}).".format('.'.join([__name__, cls.__name__]), ', '.join(parameters), 'an object' if len(invalid) == 1 else 'objects', ', '.join(map("{!r}".format, invalid))))
         types = filtered
@@ -1163,6 +1166,11 @@ class multicase(object):
         '''Add the `callable` with the specified type `constraints` to both the `tree` and `table`.'''
         args, kwargs, packed = pycompat.function.arguments(callable)
         varargs, wildargs = packed
+
+        # Number each case in the order that it was added, so that an exact tie
+        # between two of the cases is resolved by the order they were defined.
+        ordinals = tree.setdefault(None, {})
+        ordinals[callable] = len(ordinals)
 
         Fflattened_constraints = lambda types: {item for item in cls.flatten(types if isinstance(types, internal.types.unordered) else [types])}
 
@@ -1399,7 +1407,15 @@ class multicase(object):
         # Last thing to do is to take our results, filter their matches, sort them by their
         # and then we can return them to the caller to actually use them.
         iterable = ((F, tree[index][F]) for F, index in results)
-        return [(F, next) for F, (_, index, next) in iterable if next < 0 or (F, next) not in table]
+        branch = [(F, next) for F, (_, index, next) in iterable]
+        results = [(F, next) for F, next in branch if next < 0 or (F, next) not in table]
+
+        # A keyword can also complete a case when its varargs or its wildargs
+        # come next, so we keep the loop and promote the sentinel to wildargs.
+        nextbranch = [(F, tree[next][F]) for F, next in branch if next >= 0 and (F, next) in table]
+        vars = [(F, next) for F, (_, index, next) in nextbranch if index == next]
+        wild = [(F, next) for F, (_, index, next) in nextbranch if index != next and next < 0]
+        return results + vars + wild
 
     @classmethod
     def new_wrapper(cls, func, cache, Fmissing=None, Fdebug_candidates=None):
