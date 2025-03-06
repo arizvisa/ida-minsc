@@ -6391,6 +6391,78 @@ class tinfo(object):
         return
 
     @classmethod
+    def deepcopy(cls, type, *library):
+        '''Return a copy of the given `type` from the specified type `library` that does not share its storage with the original or with any type library.'''
+        definition, description = idaapi.tinfo_t(), ", {:s}".format(cls.format_library(*library)) if library else ''
+        if not isinstance(type, idaapi.tinfo_t):
+            id = "{:#x}".format(type) if isinstance(type, internal.types.integer) else "{!r}".format(type)
+            raise internal.exceptions.InvalidParameterError(u"{:s}.deepcopy({!s}{:s}) : Unable to make a copy of the specified type due to it being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), id, description, type.__class__))
+        elif not type.has_details():
+            return cls.copy(type)
+        elif type.is_typeref() and type.is_forward_decl():
+            raise internal.exceptions.MissingTypeOrAttribute(u"{:s}.deepcopy({:s}{:s}) : Unable to make a copy of the specified type due to it referencing a forward declaration.".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description))
+        elif type.is_typeref() and not type.present():
+            raise internal.exceptions.MissingTypeOrAttribute(u"{:s}.deepcopy({:s}{:s}) : Unable to make a copy of the specified type due to it referencing a type that does not exist.".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description))
+        elif not type.is_typeref():
+            ok, definition = True, type
+        elif type.is_udt():
+            utd = idaapi.udt_type_data_t()
+            ok = type.get_udt_details(utd) and definition.create_udt(utd, idaapi.BTF_UNION if utd.is_union else idaapi.BTF_STRUCT)
+        elif type.is_enum():
+            etd = idaapi.enum_type_data_t()
+            ok = type.get_enum_details(etd) and definition.create_enum(etd)
+        elif type.is_func():
+            ftd = idaapi.func_type_data_t()
+            ok = type.get_func_details(ftd) and definition.create_func(ftd)
+        elif type.is_ptr():
+            ptd = idaapi.ptr_type_data_t()
+            ok = type.get_ptr_details(ptd) and definition.create_ptr(ptd)
+        elif type.is_array():
+            atd = idaapi.array_type_data_t()
+            ok = type.get_array_details(atd) and definition.create_array(atd)
+        elif type.is_bitfield():
+            btd = idaapi.bitfield_type_data_t()
+            ok = type.get_bitfield_details(btd) and definition.create_bitfield(btd)
+        else:
+            ok, definition = True, idaapi.tinfo_t(type.get_realtype())
+
+        # If we couldn't create the definition, then complain about it loudly.
+        if not ok:
+            raise internal.exceptions.DisassemblerError(u"{:s}.deepcopy({:s}{:s}) : Unable to create the definition of the specified type from its details.".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description))
+
+        # Then if it's a typeref then copy the qualifiers into it.
+        if type.is_typeref():
+            definition.set_const() if type.is_const() else definition
+            definition.set_volatile() if type.is_volatile() else definition
+
+        # Now we're ready to try and serialize the definition.
+        tinfo, serialized, [til] = idaapi.tinfo_t(), definition.serialize(), library if library else [cls.library(definition)]
+        if not serialized:
+            raise internal.exceptions.InvalidTypeOrValueError(u"{:s}.deepcopy({:s}{:s}) : Unable to serialize the definition of the specified type.".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description))
+
+        # If we couldn't deserialize the definition, then we can't make a copy.
+        elif not tinfo.deserialize(til, *serialized):
+            raise internal.exceptions.DisassemblerError(u"{:s}.deepcopy({:s}{:s}) : Unable to make a copy of the specified type using its serialized definition ({!r}).".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description, serialized))
+
+        # If the type has a way of copying the comments, then grab them.
+        elif hasattr(type, 'get_type_cmt'):
+            comment, repeatable = type.get_type_cmt(), type.get_type_rptcmt()
+
+        # Otherwise the comment couldn't be copied and we can leave it as empty.
+        else:
+            comment, repeatable = '', ''
+
+        # Try and set the comment and then return the type we deserialized.
+        res = tinfo.set_type_cmt(comment, not repeatable) if comment else idaapi.TERR_OK
+        if res == idaapi.TERR_OK:
+            return tinfo
+
+        # Otherwise there was an error and we need to raise an exception for it.
+        errname, errdesc = cls.format_type_error(res)
+        error = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(res)
+        raise internal.exceptions.DisassemblerError(u"{:s}.deepcopy({:s}{:s}) : Unable to copy the comment for the specified type due to error {:s}.".format('.'.join([__name__, cls.__name__]), cls.quoted(type), description, error))
+
+    @classmethod
     def concretize(cls, type, *library):
         '''Return the specified `type` with its ordinals resolved to names from the given type library.'''
 
@@ -6575,11 +6647,23 @@ class tinfo(object):
 
     @classmethod
     def equals(cls, type, other):
-        '''Return whether the specified `type` is the same as `other`.'''
+        '''Return whether the specified `type` is essentially equivalent to the `other` type.'''
         if idaapi.__version__ < 6.8:
             til = cls.library(type)
             return idaapi.equal_types(til, type, other)
         return type.equals_to(other)
+
+    @classmethod
+    def same(cls, type, other):
+        '''Return whether the specified `type` is the exact same as the `other` type.'''
+        if idaapi.__version__ < 6.8:
+            til = cls.library(type)
+            return idaapi.equal_types(til, type, other)
+
+        elif type.empty() or other.empty():
+            return type.empty() == other.empty()
+
+        return type.serialize() == other.serialize()
 
     @classmethod
     def resolve(cls, type):
