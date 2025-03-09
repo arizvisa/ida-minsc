@@ -7250,6 +7250,73 @@ class tinfo(object):
         return True if ordinal else False
 
     @classmethod
+    def identifier(cls, type, *always):
+        '''Return the identifier for the specified `type` from the current type library.'''
+        type_description = "{:d}".format(type) if isinstance(type, internal.types.integer) else "{!r}".format("{!s}".format(type)) if isinstance(type, idaapi.tinfo_t) else "{!r}".format(type)
+
+        # First figure out what argument type we were given and pre-assign all
+        # of the information required in order to check it out.
+        if isinstance(type, internal.types.integer):
+            ok, tinfo, ordinal, name = True, cls.for_ordinal(type), type, ''
+        elif isinstance(type, internal.types.string):
+            ok, tinfo, ordinal, name = True, cls.for_name(type), 0, type
+        elif isinstance(type, idaapi.tinfo_t) and type.get_ordinal():
+            ok, tinfo, ordinal, name = True, cls.concretize(type), type.get_ordinal(), ''
+        elif isinstance(type, idaapi.tinfo_t):
+            ok, tinfo, ordinal, res = True, cls.concretize(type), 0, type.get_type_name()
+            name = internal.utils.string.of(res or '')
+        else:
+            ok, tinfo, ordinal, name = False, None, 0, ''
+
+        # If we couldn't get the type using what we were given, then we abort.
+        if ok and not tinfo:
+            raise internal.exceptions.ItemNotFoundError(u"{:s}.identifier({!s}{:s}) : Unable to find the specified type within the current local types library.".format('.'.join([__name__, cls.__name__]), type_description, ", {!s}".format(*always) if always else ''))
+
+        # A type that isn't in the local types has no id, and asking for one
+        # would add one. So instead we return `idaapi.BADADDR` to avoid that.
+        elif ok and not any(always) and not cls.has_ordinal(ordinal) and not cls.has_name(name):
+            return idaapi.BADADDR
+
+        # If we didn't get a valid `idaapi.tinfo_t`, then abort everything here.
+        elif not ok:
+            raise internal.exceptions.InvalidParameterError(u"{:s}.identifier({!s}{:s}) : Unable to return an identifier for the specified type ({!r}) due to it being unsupported ({!s}).".format('.'.join([__name__, cls.__name__]), type_description, ", {!s}".format(*always) if always else '', type, type.__class__))
+
+        # If we're using 8.4, then we can just process this with the new api.
+        # XXX: It's worth noting that this api is not side-effect free and can
+        #      result in a type being added to the library regardless of whether
+        #      its "force_tid" parameter is set to true or not.
+        elif idaapi.__version__ >= 8.4:
+            res = idaapi.get_tinfo_tid(tinfo, *itertools.chain(always if always else [False]))
+            return res
+
+        # If it's not a type that we can return an identifier for, then raise an
+        # exception since we have no way to process this on earlier than v8.4.
+        elif not tinfo.is_sue():
+            raise internal.exceptions.InvalidTypeOrValueError(u"{:s}.identifier({!s}{:s}) : Unable to return an identifier for the specified type due to it not being a structure, union, or enumeration.".format('.'.join([__name__, cls.__name__]), type_description, ", {!s}".format(*always) if always else ''))
+
+        # If we got a typedef, then we need to continuously resolve it until we
+        # get to a type (structure or union) that matches the type name.
+        while tinfo.is_typeref():
+            name = internal.utils.string.of(tinfo.get_type_name())
+            candidates = (F(internal.utils.string.to(name)) for F in [idaapi.get_enum, idaapi.get_struc_id])
+            if not all(candidate == idaapi.BADADDR for candidate in candidates):
+                break
+            ordinal = cls.ordinal(tinfo)
+            tinfo = cls.at_ordinal(ordinal) if ordinal else cls.at_name(internal.utils.string.of(tinfo.get_type_name()))
+
+        # The rest, we need to figure this out ourselves. We accomplish this by
+        # concretizing the type and extracting its typename. Then we can use it
+        # to look up the structure, union, or enumeration by name.
+        res = cls.concretize(tinfo)
+        name = internal.utils.string.of(res.get_type_name())
+
+        tid = idaapi.get_enum(internal.utils.string.to(name)) if res.is_enum() else idaapi.get_struc_id(internal.utils.string.to(name))
+        if tid == idaapi.BADADDR:
+            exception_t = internal.exceptions.EnumerationNotFoundError if res.is_enum() else internal.exceptions.StructureNotFoundError
+            raise exception_t(u"{:s}.identifier({!s}{:s}) : Unable to return an identifier for the specified type \"{!s}\" due to it not being a structure, union, or enumeration.".format('.'.join([__name__, cls.__name__]), type_description, ", {!s}".format(*always) if always else '', internal.utils.string.escape("{!s}".format(tinfo), '"')))
+        return tid
+
+    @classmethod
     def at_ordinal(cls, ordinal, *library):
         '''Return the type information for the given `ordinal` from the specified type `library`.'''
         [til] = library if library else [cls.library()]
