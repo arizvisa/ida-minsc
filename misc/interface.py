@@ -8,7 +8,7 @@ individuals to attempt to understand this craziness.
 """
 
 import six, builtins, os
-import sys, logging, contextlib, threading, weakref
+import sys, logging, contextlib, hashlib, threading, weakref
 import functools, operator, itertools
 import collections, heapq, bisect, traceback, ctypes, math, codecs, array as _array
 import fnmatch, re
@@ -7316,6 +7316,28 @@ class tinfo(object):
         if library:
             return cls.has_ordinal(ordinal, *library)
         return True if ordinal else False
+
+    @classmethod
+    def anonymous_name(cls, type):
+        '''Return the anonymous name for the specified `type`.'''
+        til, serialized = cls.library(type), type.serialize()
+        if not serialized:
+            raise internal.exceptions.InvalidTypeOrValueError(u"{:s}.anonymous_name({!s}) : Unable to serialize the specified type and unpack its individual fields.".format('.'.join([__name__, cls.__name__]), cls.quoted(type)))
+
+        # If there are any qualifiers, they don't have an affect on the layout
+        # which our anonymous name is based on. So we remove those
+        # qualifications so that we can hash it and get the anonymous name.
+        unqualified = cls.get(til, *serialized[:2])
+        if type.is_const() or type.is_volatile():
+            if unqualified and hasattr(unqualified, 'clr_const_volatile'):
+                unqualified.clr_const_volatile()
+            res = unqualified.serialize() if unqualified else serialized
+            serialized = res or serialized
+
+        # Now we can unpack the fields and hash them to get the anonymous name.
+        defaults = [b'', b'', b'', b'', getattr(idaapi, 'sc_unk', 0), 0]
+        type, fields, cmt, fields_cmt, sclass, ordinal = [item for item in itertools.chain(serialized, defaults[len(serialized) - len(defaults):])][:len(defaults)]
+        return hashlib.md5(bytes().join([type, fields or b''])).hexdigest().upper()
 
     @classmethod
     def identifier(cls, type, *always):
