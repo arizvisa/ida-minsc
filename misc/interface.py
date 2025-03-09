@@ -7297,8 +7297,8 @@ class tinfo(object):
         return True if ordinal else False
 
     @classmethod
-    def has_identifier(cls, identifier, *library):
-        '''Return whether the given `identifier` is associated with a type in the specified type `library`.'''
+    def has_struc_enum(cls, identifier, *library):
+        '''Return whether the given structure, union, or enumeration `identifier` is associated with a type in the specified type `library`.'''
         identifier = identifier if isinstance(identifier, internal.types.integer) else identifier.id
 
         # if the identifier is not a structure/union, then check if it's an enumeration.
