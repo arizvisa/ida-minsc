@@ -2797,12 +2797,81 @@ class v9members(object):
         return [merged[ea] for ea in sorted(results)]
 
     @classmethod
-    def at(cls, type, offset, *filter):
-        """Traverse into the specified structure `type` yielding each member located at the specified `offset`.
+    def at(cls, type, offset, *filter, **withgaps):
+        """Traverse into the specified `type` yielding the identifier of each member located at the specified `offset`.
 
         If a closure is passed as the `filter` parameter, then use the function to filter the chosen candidates during descent.
         """
-        raise NotImplementedError
+        base, sptr, selected = 0, type, [packed for packed in cls.at_offset(type, int(offset), **withgaps)]
+
+        # Each candidate is the identifier of its member. If the member doesn't
+        # have one, then the candidate is the member packed with its index.
+        iterable = ((ti.get_udm_tid(mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
+        candidates = [packed if mid == idaapi.BADADDR else mid for mid, packed in iterable]
+
+        # Filter our candidates and begin traversing through them.
+        count, [F] = 0, filter if filter else [lambda stype, items: items]
+        result, filtered = [], F(type, candidates) if len(candidates) > 1 else candidates
+
+        while filtered:
+            if len(filtered) == 1:
+                [mid] = filtered
+                margs = [mid] if isinstance(mid, types.integer) else mid[:2]
+
+                # If this member doesn't contain the offset for some reason, then bail.
+                if not v9member.contains(*itertools.chain(margs, [offset])):
+                    break
+
+                # Figure out the location of the member for the offset.
+                index, remainder = v9member.at(*itertools.chain(margs, [offset]))
+                melement = v9member.element(*margs)
+                res = index * melement
+
+                mowner, _, mindex, udm = v9member.by(*margs)
+                mtype, chosen = interface.tinfo.copy(udm.type), selected[candidates.index(mid)]
+
+            # If we're in a union and we have more than one member, then stop
+            # traversing here.
+            elif filtered and sptr.is_union():
+                break
+
+            # If it's not a union, then assume the neareset member in front.
+            elif filtered:
+                choice = cls.nearest(sptr, offset, **withgaps)
+                if not choice:
+                    break
+                mowner, _, mindex, udm = choice
+
+                # Grab the location of the offset into the member.
+                index, remainder = v9member.at(mowner, mindex, offset)
+                melement = v9member.element(mowner, mindex)
+                res = index * melement
+
+                mtype, chosen = interface.tinfo.copy(udm.type), choice
+
+            # Now we have a member to yield and can adjust our offset.
+            base, offset, moffset, count = base, remainder, 0 if mowner.is_union() else udm.offset, count + 1
+            yield base, chosen
+
+            # If we can't descend any farther, then we can leave.
+            if not mtype.is_sue():
+                break
+
+            # Adjust for the next iteration, and descend into the structure for the selected member.
+            sptr, base = mtype, base + res + moffset
+            selected = [packed for packed in cls.at_offset(mtype, offset, **withgaps)]
+            iterable = ((ti.get_udm_tid(mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
+            candidates = [packed if mid == idaapi.BADADDR else mid for mid, packed in iterable]
+            filtered = F(sptr, candidates) if len(candidates) > 1 else candidates
+
+        # If we didn't return anything at all, then use the nearest member.
+        if not count:
+            choice = cls.nearest(sptr, offset, **withgaps)
+            mowner, mindex, mptr = choice
+            index, remainder = v9member.at(mowner, mindex, offset)
+            melement = v9member.element(mowner, mindex)
+            yield base + index * melement, choice
+        return
 
     @classmethod
     def slice(cls, type, slice):
