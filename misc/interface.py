@@ -6427,6 +6427,132 @@ class strpath(object):
             return points[start], point, []
         return points[start], point, result[::-1 if istep < 0 else +1]
 
+    @classmethod
+    def v9members(cls, type, slice, withgaps=False):
+        '''Select the contiguous members of the structure `type` using the given `slice` and return a tuple containing the start offset, stop offset, and ordered list containing each member id or each size.'''
+        ti = idaapi.tinfo_t()
+        if isinstance(type, idaapi.tinfo_t):
+            ti, sid = tinfo.copy(type), type.get_tid()
+        elif isinstance(type, internal.types.integer) and node.identifier(type) and ti.get_type_by_tid(type):
+            ti, sid = ti, type
+        else:
+            raise internal.exceptions.StructureNotFoundError(u"{:s}.v9members({!s}, {!s}) : Unable to find the type using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), "{!r}".format(type), slice, type.__class__))
+
+        # Bail if the type is not a structure, union, or a frame.
+        if not ti.is_udt():
+            raise internal.exceptions.InvalidTypeOrValueError(u"{:s}.v9members({!s}, {!s}) : The specified type is not a structure, union, or a frame.".format('.'.join([__name__, cls.__name__]), tinfo.quoted(ti), slice))
+
+        # Now we need to grab the utd type so that we assign the initial values
+        # to the variables that we will use for slicing the type's members.
+        utd = idaapi.udt_type_data_t()
+        if not ti.get_udt_details(utd):
+            raise internal.exceptions.DisassemblerError(u"{:s}.v9members({!s}, {!s}) : Unable to get the details associated with the specified type ({:#x}).".format('.'.join([__name__, cls.__name__]), tinfo.quoted(ti), slice, sid))
+
+        # Collect the members that the slice is able to select. A gap is only
+        # one of them if we were asked to include the gaps in our selection.
+        members = [index for index in builtins.range(utd.size()) if withgaps or not utd[index].is_gap()]
+        size = 8 * ti.get_size()
+        slice = slice if isinstance(slice, builtins.slice) else builtins.slice(slice, 1 + slice or None)
+        istart, istop, istep = slice.indices(len(members))
+        positions = [position for position in builtins.range(istart, istop, istep)]
+        indices = [members[position] for position in positions]
+
+        # Each member is returned by its identifier. If the type doesn't have
+        # one for a member, then we return the member packed with its index.
+        iterable = ((mindex, ti.get_udm_tid(mindex)) for mindex in indices)
+        identified = {mindex : mid if node.identifier(mid) else internal.structure.v9members.by_index(ti, mindex) for mindex, mid in iterable}
+
+        # If the type is a union, then the type doesn't need to be contiguous at
+        # all. So we can just include the index and return it.
+        if ti.is_union() and indices:
+            results = [index for index in indices]
+            sizes = [utd[mindex].size for mindex in results]
+            return min(sizes), max(sizes), [(utd[mindex].offset, identified[mindex]) for mindex in results]
+
+        # Nothing selected from a union means that there are no sizes.
+        elif ti.is_union():
+            return 0, 0, []
+
+        # Add all the points and segments found within the type.
+        iterable = itertools.chain(*((utd[mindex].offset, utd[mindex].offset + utd[mindex].size) for mindex in members))
+        points = [point for point, duplicates in itertools.groupby(iterable)]
+        segments, iterable = {}, ((mindex, utd[mindex].offset, utd[mindex].offset + utd[mindex].size) for mindex in members)
+        points.insert(0, 0) if points and operator.lt(0, *points[:+1]) else points
+        points.append(size) if points and operator.gt(size, *points[-1:]) else points
+
+        for mindex, soff, eoff in iterable:
+            segments[soff] = segments[eoff] = mindex
+
+        # Next we select the members that were specified and use them to figure
+        # out the interval being selected.
+        selected = [mindex for mindex in indices]
+
+        # If our selection is ordered then we can treat everything as normal
+        # ensuring that there's some empty space in front of the last member.
+        if selected and istart <= istop:
+            imaximum = 1 + max(positions)
+
+            # Now we can use the member after the selection to find the stop.
+            maximum = utd[members[imaximum]].offset if imaximum < len(members) else points[-1]
+            start = bisect.bisect_left(points, points[0] if slice.start is None else utd[selected[0]].offset)
+            stop = bisect.bisect_left(points, points[-1] if slice.stop is None else maximum) + 1
+
+        # If our selection is reversed, then we need to invert our tests against
+        # the slice and adjust it to figure out the minimum point.
+        elif selected:
+            iminimum = min(positions) - 1
+
+            # Use the member before the selection to find the start, and the
+            # highest selected member (which comes first) to find the stop.
+            minimum = utd[members[iminimum]].offset + utd[members[iminimum]].size if iminimum >= 0 else points[0]
+            start = bisect.bisect_left(points, points[0] if slice.stop is None else minimum)
+            stop = bisect.bisect_left(points, points[-1] if slice.start is None else utd[selected[0]].offset + utd[selected[0]].size)
+
+            # A member without a size (the trailing array of a variable-length
+            # structure) ends where it starts, so the stop has to include it.
+            stop = max(stop, bisect.bisect_right(points, utd[selected[0]].offset))
+
+        # Then, if there is no selection and we use the boundaries within the
+        # requested slice to identify all of the points.
+        elif members:
+            sleft, sright = (slice.start, slice.stop) if istart <= istop else (slice.stop, slice.start)
+            iterable = ((utd[members[mindex]].offset if mindex < len(members) else utd[members[-1]].offset + utd[members[-1]].size) for mindex in [istart, istop])
+            minimum = min(points) if sleft is None else min(*iterable)
+            iterable = ((utd[members[mindex]].offset + utd[members[mindex]].size if mindex < len(members) else utd[members[-1]].offset + utd[members[-1]].size) for mindex in [istart, istop])
+            maximum = max(points) if sright is None else max(*iterable)
+            start = bisect.bisect_left(points, minimum)
+            stop = bisect.bisect_left(points, maximum) + 1 if istart < istop else bisect.bisect_left(points, maximum)
+
+        # Otherwise, there isn't anything to actually return.
+        else:
+            return 0, size, []
+
+        # Figure out which direction we will be slicing elements in.
+        step, point = -1 if istep < 0 else +1, 0 if start < 0 else points[start] if start < len(points) else size
+
+        # The very last thing we need to do is to iterate through each point to
+        # yield each member once along with any holes.
+        offset, result, available = point, [], {mindex for mindex in selected}
+        for point in points[start : stop]:
+            mindex = segments.get(point, -1)
+
+            # Only a selected member ends the hole in front of it. This way any
+            # unselected members and holes before it are merged into one size.
+            if mindex in available:
+                result.append((offset, point - offset)) if offset < point else result
+                result.append((point, identified[mindex])), available.remove(mindex)
+                offset = utd[mindex].offset + utd[mindex].size
+            continue
+
+        # Any space between the last selected member and the stop is a hole.
+        if offset < point:
+            result.append((offset, point - offset))
+
+        # We now verify that the specified slice actually selected something.
+        if not any([istart <= istop and istep > 0, istart > istop and istep < 0]) and not available:
+            return points[start], point, []
+        return points[start], point, result[::-1 if istep < 0 else +1]
+
 class contiguous(object):
     """
     This namespace contains any useful functions that can be used
