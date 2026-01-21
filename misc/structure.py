@@ -709,9 +709,11 @@ class v9member(object):
             caller_format = cls.format_unknown_args(*args, caller=[__name__, cls.__name__, 'get_type'])
             raise E.InvalidParameterError(u"{:s} : Unable to find the member using an unsupported number of parameters.".format(caller_format))
 
-        # FIXME: return the pythonic type
+        # Figure out the member and extract its type so that we can convert it
+        # to a pythonic type using the `interface.typemap` namespace.
         tinfo, utd, mindex, udm = cls.by(*args, caller=[__name__, cls.__name__, 'get_type'], args="{:#x}".format(offset))
-        raise NotImplementedError
+        moffset, mtype, mid = udm.offset, interface.tinfo.copy(udm.type), interface.tinfo.member_identifier(tinfo, mindex)
+        return interface.typemap.dissolvetype(mid, mtype, moffset)
 
     @classmethod
     def set_type(cls, *args):
@@ -724,9 +726,42 @@ class v9member(object):
             caller_format = cls.format_unknown_args(*args, caller=[__name__, cls.__name__, 'get_type'])
             raise E.InvalidParameterError(u"{:s} : Unable to find the member using an unsupported number of parameters.".format(caller_format))
 
-        # FIXME: return the pythonic type
+        # Get the information about the member prior to modifying its type.
         tinfo, utd, mindex, udm = cls.by(*args, caller=[__name__, cls.__name__, 'get_type'], args="{:#x}".format(offset))
-        raise NotImplementedError
+        moffset, mtype, mid = udm.offset, interface.tinfo.copy(udm.type), interface.tinfo.member_identifier(tinfo, mindex)
+
+        # Convert the pythonic type that we received into a regular type that we
+        # can apply to the structure member being modified. Afterwards, we can
+        # dissolve the previous type before its representation is replaced.
+        ti = interface.typemap.resolvetype(type)
+        result = interface.typemap.dissolvetype(mid, mtype, moffset)
+
+        # A type can't describe a string, so the representation of a member has
+        # the string type, which `typemap.resolve` gives us for a string type.
+        Fstring = lambda item: Fstring(item[0]) if isinstance(item, types.list) and item else item is not None and getattr(item, '__hash__', None) and item in interface.typemap.stringmap
+        representation = idaapi.value_repr_t()
+
+        # If the pythonic type is a string, then use its string type for the
+        # representation. Otherwise, the representation that we use is empty.
+        if Fstring(type):
+            _, strtype, _ = interface.typemap.resolve(type)
+            representation.set_vtype(idaapi.FRB_STRLIT)
+            representation.strtype = strtype
+
+        # The type keeps the representation, so we update it first while the
+        # member index is valid. We only need to clear a string representation.
+        terr = tinfo.set_udm_repr(mindex, representation) if Fstring(type) or udm.repr.get_vtype() == idaapi.FRB_STRLIT else idaapi.TERR_OK
+
+        # If we couldn't update the representation, then we can't continue.
+        if terr != idaapi.TERR_OK:
+            errname, errdesc = interface.tinfo.format_type_error(terr)
+            description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(terr)
+            caller_format = cls.format_args(*args, caller=[__name__, cls.__name__, 'set_type'], args=["{!s}".format(type), "{:#x}".format(offset)])
+            raise E.DisassemblerError(u"{:s} : Unable to update the representation of the {:s} member \"{:s}\" for the specified type ({!s}) due to error {:s}.".format(caller_format, 'union' if union(tinfo) else 'frame' if frame(tinfo) else 'structure', utils.string.escape(cls.fullname(tinfo, mindex), '"'), type, description))
+
+        # Now we can apply the type to the member and return the previous one.
+        cls.set_typeinfo(tinfo, mindex, ti)
+        return result
 
     @classmethod
     def has_typeinfo(cls, *args):
@@ -895,9 +930,10 @@ class v9member(object):
     def packed(cls, *args):
         '''Pack the information about the specified member with its structure at the specified `offset` into a tuple in case it is to be removed.'''
         tinfo, utd, mindex, udm = cls.by(*args, caller=[__name__, cls.__name__, 'packed'])
-        mid = tinfo.get_udm_tid(mindex)
+        mid = interface.tinfo.member_identifier(tinfo, mindex)
         name = utils.string.of(udm.name)
-        ptype = ()      # FIXME: return the pythonic type
+        mtype = interface.tinfo.copy(udm.type)
+        ptype = interface.typemap.dissolvetype(mid, mtype, udm.offset)
         location = interface.location_t(udm.offset, udm.size)
         type = interface.tinfo.copy(udm.type)
         comment = utils.string.of(udm.cmt)
