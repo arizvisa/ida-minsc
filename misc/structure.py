@@ -3495,9 +3495,760 @@ class v9members(object):
         return points[start], point, result[::-1 if istep < 0 else +1]
 
     @classmethod
-    def layout_setslice(cls, type, slice, layout, *offset):
+    def layout_setslice(cls, type, slice, layout, *offset, **withgaps):
         '''Update the contigious `slice` belonging to the specified structure or union `type` with the specified `layout`.'''
-        raise NotImplementedError
+        udm_t = idaapi.udt_member_t if idaapi.__version__ < 8.4 else idaapi.udm_t
+        ti, withgaps = idaapi.tinfo_t(), withgaps.pop('withgaps', False)
+        multiple = isinstance(layout, types.ordered) and not isinstance(layout, interface.namedtypedtuple)
+        if isinstance(type, idaapi.tinfo_t):
+            ti, sid = interface.tinfo.copy(type), interface.tinfo.identifier(type)
+        elif isinstance(type, types.integer) and interface.node.identifier(type) and ti.get_type_by_tid(type):
+            ti, sid = ti, type
+        else:
+            iterable = interface.contiguous.describe(layout if multiple else [layout])
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({!s}, {!s}, {:s}{:s}{:s}) : Unable to locate the type using an unsupported parameter type ({!s}).".format('.'.join([__name__, cls.__name__]), "{!r}".format(type), "{!s}".format(slice), "[{:s}]".format(', '.join(iterable)), ", {:+#x}".format(*offset) if offset else '', ", withgaps={!s}".format(True if withgaps else False), type.__class__))
+
+        # Bail if the type is not a structure, union, or a frame.
+        if not ti.is_udt():
+            iterable = interface.contiguous.describe(layout if multiple else [layout])
+            raise E.InvalidTypeOrValueError(u"{:s}.layout_setslice({!s}, {!s}, {:s}{:s}{:s}) : The specified type is not a structure, union, or a frame.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(ti), "{!s}".format(slice), "[{:s}]".format(', '.join(iterable)), ", {:+#x}".format(*offset) if offset else '', ", withgaps={!s}".format(True if withgaps else False)))
+
+        # Get an array containing all the members for the type. We will use this
+        # anytime we need to reference a specific member by the index.
+        utd = idaapi.udt_type_data_t()
+        if not ti.get_udt_details(utd):
+            iterable = interface.contiguous.describe(layout if multiple else [layout])
+            raise E.DisassemblerError(u"{:s}.layout_setslice({!s}, {!s}, {:s}{:s}{:s}) : Unable to get the details for the specified type.".format('.'.join([__name__, cls.__name__]), "{!r}".format(type), "{!s}".format(slice), "[{:s}]".format(', '.join(iterable)), ", {:+#x}".format(*offset) if offset else '', ", withgaps={!s}".format(True if withgaps else False)))
+        count, is_variable, is_frame = utd.size(), ti.is_varstruct(), ti.is_frame() if hasattr(ti, 'is_frame') else False
+
+        # Collect the members that the slice is able to select. A gap is only
+        # one of them if we were asked to include the gaps in our selection.
+        indexable = [mindex for mindex in builtins.range(count) if withgaps or not utd[mindex].is_gap()]
+
+        # If we are acting on a function frame, then get the function that it's
+        # for. We use this to calculate the base offset if we weren't given one.
+        ea = ti.get_frame_func() if hasattr(ti, 'get_frame_func') else idaapi.get_func_by_frame(sid)
+        fn = idaapi.get_func(ea)
+        [base] = map(int, offset) if offset else [interface.function.frame_disassembler_offset(fn) if fn and is_frame else 0]
+
+        # Assign some descriptions for the parameters we were given that we will
+        # use to display any exceptions or warnings to the user. Then we are
+        # ready to validate our parameters to ensure we were given a slice if
+        # we're being asked to assign with some kind of iterable.
+        slice_description = "{!s}".format(slice)
+        offset_description = ", {:#x}".format(base) if offset else ''
+        offset_description+= ", withgaps={!s}".format(True if withgaps else False)
+        type_description = 'frame' if is_frame else 'union' if union(ti) else 'structure'
+
+        # Check whether we were given a list of items or just a single item.
+        multiple = isinstance(layout, types.ordered) and not isinstance(layout, interface.namedtypedtuple)
+
+        # An index can only be assigned a single item, so if we were given a
+        # list with an index, then the list needs to contain exactly one item.
+        if multiple and not isinstance(slice, builtins.slice) and len(layout) != 1:
+            iterable = interface.contiguous.describe(layout if multiple else [layout])
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to assign {:d} items to an index ({!s}) of the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, "[{:s}]".format(', '.join(iterable)), offset_description, len(layout), slice_description, type_description, sid))
+
+        # Order our layout or selection as a list so that we can check it
+        # against the members that the slice that we were given is selecting.
+        iterable = layout if multiple else [layout]
+        newlayout = [item for item in iterable]
+        layout_description = "[{:s}]".format(', '.join(interface.contiguous.describe(newlayout)))
+
+        # If we were given an extended slice, then each item replaces only the
+        # member at its index. So the item count has to match the selection.
+        extended = isinstance(slice, builtins.slice) and slice.step not in {None, 1, -1}
+        indices = [index for index in range(*slice.indices(len(indexable)))] if extended else []
+
+        # A reversed extended slice selects every step from the member before
+        # its start, down to the member at its stop (the forward boundaries).
+        if extended and slice.step < 0:
+            lower, upper, _ = builtins.slice(slice.stop, slice.start).indices(len(indexable))
+            indices = [index for index in range(upper - 1, lower - 1, slice.step)]
+
+        # Collect the items that remain without the integers.
+        items = [item for item in newlayout if not isinstance(item, types.integer)]
+
+        # The getter gives skipped members and padding as integers. If dropping
+        # them leaves an item for each index, then we use those items instead.
+        if extended and len(indices) != len(newlayout) and len(indices) == len(items):
+            newlayout = items
+
+        # If the number of items still doesn't match the selection, then bail.
+        if extended and len(indices) != len(newlayout):
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to assign {:d} item{:s} to the extended slice ({!s}) selecting {:d} member{:s} of the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, len(newlayout), '' if len(newlayout) == 1 else 's', slice_description, len(indices), '' if len(indices) == 1 else 's', type_description, sid))
+
+        # Otherwise, each item replaces the member at its index on its own.
+        elif extended:
+            replaced, ordered = {}, sorted(zip(indices, newlayout), key=operator.itemgetter(0))
+
+            # Go from the highest index down so the lower indices stay valid.
+            for index, item in ordered[::-1]:
+                replaced[index] = cls.layout_setslice(ti, index, [item], *offset, withgaps=withgaps)
+
+            # Return the removed members in the order they were selected.
+            return [packed for index in indices for packed in replaced[index]]
+
+        # A reversed slice has the same boundaries as the forward slice, so we
+        # swap them and then lay out its items from the last one in them.
+        boundaries = builtins.slice(slice.stop, slice.start) if isinstance(slice, builtins.slice) and slice.step == -1 else slice
+        newlayout = newlayout[::-1] if isinstance(slice, builtins.slice) and slice.step == -1 else newlayout
+
+        # Translate a negative index so that it counts from the first member.
+        index = slice + len(indexable) if isinstance(slice, types.integer) and slice < 0 else slice
+
+        # If we were given an index for a structure, then we only select the
+        # bits of its member without including the empty space that follows.
+        if isinstance(index, types.integer) and 0 <= index < len(indexable) and not union(ti):
+            udm, mid = utd[indexable[index]], ti.get_udm_tid(indexable[index])
+            left, right = udm.offset, udm.offset + udm.size
+            selected = [(left, udm.size)] if udm.is_gap() and not withgaps else [(left, mid if interface.node.identifier(mid) else cls.by_index(ti, indexable[index]))]
+
+        # Otherwise, we use the slice to select all the contiguous members that
+        # we need to assign to, along with any empty space that follows them.
+        else:
+            left, right, selected = cls.layout_getslice(ti, slice, withgaps=True if withgaps else False)
+
+        # Figure out the index where the slice begins. A union appends its new
+        # members after the ones that remain, so their indices start there.
+        pstart, _, _ = boundaries.indices(len(indexable)) if isinstance(boundaries, builtins.slice) else (min(max(0, index), len(indexable)), None, None)
+        istart = (indexable + [count])[pstart]
+        insertion = count - len(selected) if union(ti) else istart
+
+        # Now that we were given a slice and we've fetched the relevant members,
+        # check each to see if it's special and raise an error if so.
+        Fis_special_member = (lambda mid, udm: udm.is_special_member()) if hasattr(udm_t, 'is_special_member') else (lambda mid, udm: idaapi.is_special_member(mid))
+        iterable = ((mindex, ti.get_udm_tid(mindex)) for mindex in range(count))
+        specials = {mid for mindex, mid in iterable if Fis_special_member(mid, utd[mindex])}
+        if specials and any(mid in specials for _, mid in selected if interface.node.identifier(mid)):
+            midx = next(mindex for mindex in range(count) if ti.get_udm_tid(mindex) in specials)
+            mname = v9member.get_name(ti, midx)
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to replace the special member \"{:s}\" at index {:d} of the {:s} belonging to function {:#x}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mname, midx, type_description, interface.range.start(fn)))
+
+        # A member's type has to be whole characters, so we size a string with
+        # a length prefix by the type that it resolves to instead of its bytes.
+        Fprefixed = lambda item: Fprefixed(item[0]) if isinstance(item, types.list) and item else isinstance(item, types.tuple) and len(item) == 3 and item in interface.typemap.stringmap
+        sized = [interface.tinfo.size(interface.typemap.resolvetype(item)) if Fprefixed(item) else item for item in newlayout]
+
+        # This slice assignment will be destructive, so we need to calculate the
+        # original and new size (bytes) before figuring how to assign things.
+        iterable = (((offset, v9member.by(mid) if interface.node.identifier(mid) else mid)) for offset, mid in selected)
+        iterable = ((packed if isinstance(packed, types.integer) else packed[-1].size) for offset, packed in iterable)
+        iterable = utils.itermap(operator.itemgetter(0), (divmod(integer, 8) for integer in iterable))
+        oldsize, newsize = (interface.contiguous.size(members) for members in [iterable, sized])
+
+        # Now we lay out each member that's going to be contiguously assigned,
+        # and connect the offset (bytes) with their attributes into a list.
+        iterable = ((offset, item if Fprefixed(item) else newitem) for (offset, newitem), item in zip(interface.contiguous.layout(left // 8, sized, +1), newlayout))
+        if union(ti):
+            layout = ((insertion + idx, item) for idx, (_, item) in enumerate(iterable))
+        else:
+            layout = iterable
+
+        # We will to track all of the references that will be destroyed. So, we
+        # collect all references to any of the members being selected.
+        iterable = ((offset, mid, interface.xref.to(mid, idaapi.XREF_ALL)) for offset, mid in selected if isinstance(mid, types.integer) and interface.node.identifier(mid))
+        references = {offset : (mid, [packed_frm_iscode_type for packed_frm_iscode_type in refs]) for offset, mid, refs in iterable}
+        references[sid] = sid, [packed_frm_iscode_type for packed_frm_iscode_type in interface.xref.to(sid, idaapi.XREF_ALL)]
+
+        # Before doing anything serious to our type, save the selected member
+        # data that we will be overwriting with our new layout. If the member is
+        # a gap of empty space, then use it to simulate a packed member tuple.
+        olditems = {}
+        for offset, mid in selected:
+            if union(ti) and interface.node.identifier(mid):
+                _, _, mindex, _ = v9member.by(mid)
+                olditems[mindex] = v9member.packed(base, mid)
+            elif interface.node.identifier(mid):
+                olditems[offset] = v9member.packed(base + offset, mid)
+            elif isinstance(mid, types.tuple):
+                _, mindex, _ = mid
+                olditems[offset] = v9member.packed(base if union(ti) else base + offset, ti, mindex)
+            else:
+                olditems[offset] = idaapi.BADADDR, '', (), interface.location_t(base + offset, mid), None, (True, '')
+            continue
+
+        # Gather the identifier of each index, and the selected identifiers. An
+        # empty variable-length member is only included by its identifier.
+        identifiers = {mid for _, mid in selected if interface.node.identifier(mid)}
+        unidentified = {mid[1] for _, mid in selected if isinstance(mid, types.tuple)}
+        iterable = [(index, ti.get_udm_tid(index)) for index in range(count)]
+
+        # If it's a union, then deleting the selection removes the members with
+        # a selected identifier or index, as all of its members are at offset 0.
+        if union(ti):
+            removed = [index for index, mid in iterable if mid in identifiers or index in unidentified]
+
+        # If it's a structure, then remove every member within the selected
+        # boundaries, which includes any gaps that were selected as a hole.
+        else:
+            removed = [index for index, mid in iterable if left <= utd[index].offset < right or mid in identifiers or index in unidentified]
+
+        # Now we can count the members that we expect to remove, and collect
+        # their names so that the new members are able to reuse any of them.
+        lindex, rindex = (min(removed), 1 + max(removed)) if removed else (0, 0)
+        expected = len(olditems) if union(ti) else len(removed)
+        freed = {utils.string.of(utd[index].name) for index in removed}
+
+        # A type can't describe a string, so the representation of a member has
+        # the string type, which `typemap.resolve` gives us for a string type.
+        Fstring = lambda item: Fstring(item[0]) if isinstance(item, types.list) and item else item is not None and getattr(item, '__hash__', None) and item in interface.typemap.stringmap
+
+        # Now we lay out each specific member that will be contiguously assigned
+        # and collect each offset (bytes) along with its attributes into a list.
+        newitems, area_t = [], idaapi.area_t if idaapi.__version__ < 7.0 else idaapi.range_t
+        for offset, item in layout:
+            mtype, mrepr = None, idaapi.value_repr_t() if hasattr(idaapi, 'value_repr_t') else None
+
+            # First, we need to convert the item to an `idaapi.tinfo_t` or an
+            # integer size so that we can process it.
+            if isinstance(item, (types.integer, interface.bounds_t, area_t, interface.namedtypedtuple, interface.symbol_t)):
+                msize = interface.range.size(item) if isinstance(item, area_t) else item.size if hasattr(item, 'size') else item
+                assert(isinstance(msize, types.integer)), u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to determine {:s} member size ({!r}) for an unsupported type {!s} ({!r}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, msize, item.__class__, item)
+                mtype, mcomments, mrepr = msize, (True, ''), None
+
+            # If it's a type of some sort, then we need to see if we can actually parse it.
+            elif isinstance(item, (idaapi.tinfo_t, types.string)):
+                parsed = item if isinstance(item, idaapi.tinfo_t) else interface.tinfo.parse(None, item, idaapi.PT_SIL|idaapi.PT_VAR) or interface.tinfo.parse(None, item, idaapi.PT_SIL)
+                if not parsed:
+                    raise E.InvalidTypeOrValueError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to parse the given string (\"{:s}\") into a valid type.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape("{!s}".format(item), '"')))
+                elif isinstance(parsed, idaapi.tinfo_t):
+                    tinfo = parsed
+                else:
+                    _, tinfo = parsed
+                mtype, rptcmt, mrepr = item, tinfo.get_type_rptcmt(), None
+                mcomments = (False, tinfo.get_type_cmt()) if rptcmt is None else (True, rptcmt)
+
+            # If it's one of the member or structure types, then we can extract.
+            elif hasattr(idaapi, 'member_t') and isinstance(item, (member_t, idaapi.member_t)):
+                mptr = item if isinstance(item, idaapi.member_t) else item.ptr
+                mtype = member.get_typeinfo(mptr)
+                regcmt, rptcmt = member.get_comment(mptr, repeatable=False), member.get_comment(mptr, repeatable=True)
+                mcomments = (True, rptcmt) if rptcmt else (False, regcmt)
+                _, _, _, udm = v9member.by(mid) if namespace is v9member else (owner, [], -1, None)
+                mtype, _ = divmod(udm.size, 8) if udm and udm.is_gap() else (mtype, 0)
+
+                # Check out what we support. If there is an `idaapi.udm_t` and
+                # its not a gap and its not empty, then copy it from the member.
+                has_repr = udm and not udm.is_gap() and not udm.repr.empty()
+                mrepr, _ = (mrepr, mrepr.swap(udm.repr)) if mrepr and has_repr else (None, None)
+
+            elif hasattr(idaapi, 'struc_t') and isinstance(item, (structure_t, members_t, idaapi.struc_t)):
+                owner = item.owner if isinstance(item, idaapi.member_t) else item
+                sptr = owner if isinstance(owner, idaapi.struc_t) else owner.ptr
+                mtype, mrepr = address.type(sptr.id), None
+                regcmt, rptcmt = comment.get(sptr, repeatable=False), comment.get(sptr, repeatable=True)
+                mcomments = (True, rptcmt) if rptcmt else (False, regcmt)
+
+            # If it's one of our custom classes, then extract the type from it.
+            elif isinstance(item, member_t):
+                mtype, mid = item.typeinfo, item.id
+                _, _, _, udm = v9member.by(mid)
+                regcmt = udm.is_regcmt()
+                mcomments = not(regcmt), v9member.get_comment(mid)
+                mtype, _ = divmod(udm.size, 8) if udm.is_gap() else (mtype, 0)
+
+                # If the member is a gap or has no representation, then skip its
+                # representation. Otherwise we move it out of the member so that
+                # we can assign the representation later.
+                has_repr = udm and not udm.is_gap() and not udm.repr.empty()
+                mrepr, _ = (mrepr, mrepr.swap(udm.repr)) if mrepr and has_repr else (None, None)
+
+            elif isinstance(item, (structure_t, members_t)):
+                mtype = item.owner.typeinfo if isinstance(item, members_t) else item.typeinfo
+                regcmt, rptcmt = comment.get(mtype, repeatable=False), comment.get(mtype, repeatable=True)
+                mcomments = (True, rptcmt) if rptcmt else (False, regcmt)
+                mrepr = None
+
+            # If the pythonic item is a string, then the representation of the
+            # new member is the string type that `typemap.resolve` gives us.
+            elif interface.typemap.size(item) and Fstring(item) and mrepr:
+                mtype = interface.typemap.resolvetype(item)
+                mcomments = False, None
+                _, strtype, _ = interface.typemap.resolve(item)
+                mrepr.set_vtype(idaapi.FRB_STRLIT)
+                mrepr.strtype = strtype
+
+            # If it's pythonic and we can get a non-zero size, then convert into
+            # a type that we can use.
+            elif interface.typemap.size(item):
+                mtype, mrepr = interface.typemap.resolvetype(item), None
+                mcomments = False, None
+
+            # Anything else, we have no idea how to handle and so we can just bail here.
+            else:
+                raise E.InvalidTypeOrValueError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to determine {:s} member attributes for an unsupported type {!s} ({!r}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, item.__class__, item))
+
+            # The previous conditional should have converted the current item to
+            # a type that we can process. If the item is a type, then everything
+            # is pretty straightforward.
+            if isinstance(mtype, idaapi.tinfo_t):
+                tinfo, msize, tid = mtype, interface.tinfo.size(mtype), interface.tinfo.identifier(mtype)
+
+            # If it's an integer, then it's just a size (bytes) and that's all.
+            elif isinstance(mtype, types.integer):
+                tinfo, msize, tid = None, mtype, idaapi.BADADDR
+
+            # If this is a string, then its a type that has a name which we will
+            # need to extract later when we are calculating the field names.
+            elif isinstance(mtype, types.string):
+                parsed = interface.tinfo.parse(None, mtype, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC) or interface.tinfo.parse(None, item, idaapi.PT_SIL)
+                if parsed is None:
+                    location_description = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(offset + base)
+                    raise E.InvalidTypeOrValueError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to parse the specified string \"{:s}\" for {:s} member at {!s} into a valid type.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(mtype, '"'), type_description, location_description))
+                mname, tinfo = ('', parsed) if isinstance(parsed, idaapi.tinfo_t) else parsed
+                tinfo, msize, tid = mtype, interface.tinfo.size(tinfo), interface.tinfo.identifier(tinfo)
+
+            # Anything else is an unsupported type resulting in an error.
+            else:
+                raise E.InvalidTypeOrValueError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to determine {:s} member attributes for an unsupported type {!s} ({!r}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, mtype.__class__, mtype))
+
+            # Now we can pack all the member information so that we can add it
+            # all later. We verify the size to ensure we aren't trying to add a
+            # variable-sized member here.
+            packed = tinfo, msize, tid, mcomments, mrepr
+            if tinfo:
+                newitems.append((offset, item, packed))
+            else:
+                logging.info(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Adding a gap for the member at {:s} of {:s} with size ({:d}) due to not having an explicit type.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, "index {:d}".format(offset) if union(ti) else "offset {:#x}".format(base + offset), type_description, msize))
+            continue
+
+        # If it's a union, then renumber the new members without the holes so
+        # that each one gets inserted at the index following the previous one.
+        if union(ti):
+            iterable = enumerate(newitems)
+            newitems = [(insertion + index, item, packed) for index, (_, item, packed) in iterable]
+
+        # A variable-length member has to stay at the end of the structure. So
+        # we can't add anything after it, unless it's being replaced too.
+        if is_variable and not union(ti) and newlayout and count <= istart and not removed:
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to add {:d} item{:s} after the variable-length member at index {:d} of the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, len(newlayout), '' if len(newlayout) == 1 else 's', count - 1, type_description, sid))
+
+        # Find the new items with no size, and count the members that follow.
+        iterable = (msize for _, _, (_, msize, _, _, _) in newitems)
+        empty = [index for index, msize in enumerate(iterable) if not msize]
+        first, following = min(empty) if empty else -1, count - rindex if removed else count - istart
+
+        # A new variable-length member has to be the last member too. So it can
+        # only be the last new item, and no other members can be following it.
+        if not union(ti) and empty and empty != [len(newitems) - 1]:
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to add the variable-length item at index {:d} of the layout as it is not the last item being added to the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, first, type_description, sid))
+
+        # If there are members following the new variable-length member, then
+        # we can't add it because it would not be at the end of the structure.
+        elif not union(ti) and empty and following:
+            raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to add the variable-length item at index {:d} of the layout as {:d} member{:s} of the specified {:s} ({:#x}) would follow it.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, first, following, '' if following == 1 else 's', type_description, sid))
+
+        # We need to ensure that there won't be any errors when we try to assign
+        # members. We do this by confirming that any new members will not have a
+        # duplicate name. This situation can occur when expanding or shrinking a
+        # structure without adjusting the names, or if the user explicitly
+        # specified a name already being used. So we go through all of the
+        # newitems and figure out if any will be duplicates. We do this in
+        # multiple passes, where the first one gathers the default names.
+        newnames = {}
+        for offset, item, _ in newitems:
+            if hasattr(idaapi, 'struc_t') and isinstance(item, (idaapi.struc_t, idaapi.member_t)):
+                mname = member.get_name(item) if isinstance(item, idaapi.member_t) else v9member.default_name(ti, None, offset)
+            elif isinstance(item, (structure_t, members_t)):
+                mname = v9member.default_name(ti, None, offset)
+            elif isinstance(item, member_t):
+                mname = v9member.get_name(item.id) if interface.node.identifier(item.id) else v9member.get_name(item.parent.ptr, item.index)
+            elif isinstance(item, types.string) and interface.tinfo.parse(None, item, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC):
+                mname, _ = interface.tinfo.parse(None, item, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC)
+            elif isinstance(item, types.integer):
+                mname = ''
+            else:
+                mname = v9member.default_name(ti, None, offset)
+            newnames[offset] = utils.string.of(mname)
+
+        # Now we do the second pass, going through the items to extract each
+        # name into a dictionary of candidates. These will be given priority to
+        # any of the default names discovered during the first pass.
+        original, candidates = {}, {}
+        for offset, item, _ in newitems:
+            if isinstance(item, (idaapi.tinfo_t, types.string)):
+                parsed = item if isinstance(item, idaapi.tinfo_t) else interface.tinfo.parse(None, item, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC) or interface.tinfo.parse(None, item, idaapi.PT_SIL)
+                mname, tinfo = (newnames[offset], parsed) if isinstance(parsed, idaapi.tinfo_t) else parsed
+                originalname = utils.string.of(mname) or v9member.default_name(ti if sid == idaapi.BADADDR else sid, None, offset)
+                original[offset] = newnames[offset] = originalname
+                candidates.setdefault(originalname, []).append(offset)
+
+            # If we were given a member, then we copy its name if it exists.
+            elif hasattr(idaapi, 'member_t') and isinstance(item, idaapi.member_t):
+                mname = '' if idaapi.is_special_member(item.id) else newnames[offset]
+                originalname = mname or v9member.default_name(ti if sid == idaapi.BADADDR else sid, None, offset)
+                original[offset] = newnames[offset] = originalname
+                candidates.setdefault(mname, []).append(offset)
+
+            elif isinstance(item, member_t):
+                mowner, _, mindex, udm = v9member.by(item.id) if interface.node.identifier(item.id) else cls.by_index(item.parent.ptr, item.index)
+                mname = '' if udm.is_special_member() else newnames[offset]
+                originalname = mname or v9member.default_name(ti if sid == idaapi.BADADDR else sid, None, offset)
+                orginal[offset] = newnames[offset] = originalname
+                candidates.setdefault(mname, []).append(offset)
+
+            # Check if the item is non-anonymous type by checking against an
+            # integer. If it's not an integer, then we ensure it gets a name.
+            elif not isinstance(item, types.integer):
+                mname = v9member.default_name(ti, None, offset)
+                original[offset] = newnames[offset] = mname
+                candidates.setdefault(mname, []).append(offset)
+            continue
+
+        # Now we need to check if any of our candidate names are already being
+        # used by something within the database. We also need to figure out a
+        # way to calculate the real offset for each discovered member.
+        sname = internal.netnode.name.get(idaapi.ea2node(sid))
+        iterable = ((mname, offsets, v9members.has_name(ti, utils.string.to(mname)) and mname not in freed) for mname, offsets in candidates.items())
+        duplicates = {mname : offsets for mname, offsets, used in iterable if len(offsets) > 1 or used}
+
+        frargs = idaapi.frame_off_args(fn) if fn else 0
+        calculate_offset = lambda moff: offset - frargs if frargs <= offset else offset - fn.frsize
+        delta = newsize - oldsize
+
+        # We can now go through the list of duplicates, and calculate a unique
+        # name for each member, and add it to the newnames dictionary.
+        for mname, offsets in duplicates.items():
+            for offset in offsets:
+                oldname = newnames[offset]
+                assert(oldname == mname)
+
+                # Find the member that has the name and where it is located.
+                mowner, mindex, udm = v9members.by_name(ti, utils.string.to(oldname)) if v9members.has_name(ti, utils.string.to(oldname)) else (ti, -1, None)
+                moffset, _ = (-1, 0) if mindex < 0 else divmod(udm.offset, 8)
+                location = mindex if union(ti) else moffset
+
+                # If the name belongs to a member being deleted and only one of
+                # the new members is using it, then that name is free to reuse.
+                if udm and oldname in freed and len(offsets) == 1:
+                    continue
+
+                # If several new members are using the name of a deleted
+                # member, then only the one at its location gets to keep it.
+                elif udm and oldname in freed and offset == location:
+                    continue
+
+                # Then we attempt to calculate the new name if it was a
+                # duplicate by continuing to suffix the member offset.
+                name, adjusted = mname, calculate_offset(offset) if fn else offset
+                while name in candidates or v9members.has_name(ti, utils.string.to(name)) and name not in freed:
+                    name = '_'.join([name, "{:X}".format(abs(adjusted))])
+                newname = name
+
+                # Update our dictionary with the new name that we determined.
+                newnames[offset] = newname
+
+        # Now we need to do the final pass through the members so that we can
+        # log what we were able to use and what ones were duplicates.
+        for offset, item, packed in newitems:
+            if isinstance(item, types.integer) or original[offset] == newnames[offset]:
+                continue
+            tinfo, msize, tid, _, _ = packed
+
+            # Only members that are non-anonymous get their name change logged.
+            oldname, newname, exists = original[offset], newnames[offset], v9members.has_name(ti, utils.string.to(original[offset]))
+            if isinstance(item, (idaapi.member_t, member_t)):
+                mowner, mindex, udm = v9members.by_identifier(mowner, item.id) if interface.node.identifier(item.id) else cls.by_index(item.parent.ptr, item.index)
+                new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
+                old_descr = "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + udm.offset // 8)
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({!s}) at {:s} of {:s} ({:#x}) as the member ({:#x}) at {:s} is currently using the requested name \"{:s}\".".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), utils.pycompat.fullname(member_t), new_descr, type_description, interface.tinfo.identifier(mowner), mowner.get_udm_tid(mindex), old_descr, utils.string.escape(oldname, '"')))
+
+            elif isinstance(item, (idaapi.tinfo_t, types.string)):
+                mowner, mindex, conflict = v9members.by_name(ti, utils.string.to(oldname)) if exists else (ti, -1, None)
+                new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
+                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(mowner.get_udm_tid(mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset // 8), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({!s}) at {:s} of {:s} ({:#x}) as the {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), utils.pycompat.fullname(idaapi.tinfo_t), new_descr, type_description, sid, old_descr))
+
+            elif not isinstance(item, types.integer):
+                mowner, mindex, conflict = v9members.by_name(ti, utils.string.to(oldname)) if exists else (ti, -1, None)
+                new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
+                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(mowner.get_udm_tid(mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({:s}) at {:s} of {:s} ({:#x}) as the {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), 'integer', new_descr, type_description, sid, old_descr))
+            continue
+
+        # If our type is a union, then we need some way to identify each member
+        # since removing a member changes the index and reorders everything. So,
+        # we use the member identifier as a unique key.
+        if union(ti):
+            res, identifiers = 0, {mid for mindex, mid in selected if mindex in olditems and interface.node.identifier(mid)}
+
+            # Any member without an identifier is deleted by its index, going
+            # from the highest index down so that the lower indices stay valid.
+            for mindex in sorted(unidentified)[::-1]:
+                ok = ti.del_udm(mindex)
+
+                # If the member wasn't removed, then warn the user about it.
+                if ok != idaapi.TERR_OK:
+                    errname, errdesc = interface.tinfo.format_type_error(ok)
+                    description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                    logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the {:s} member at index {:d} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, mindex, description))
+
+                # Now we can tally that we've removed the member.
+                res += 1 if ok == idaapi.TERR_OK else 0
+
+            # Then delete each selected member that has an identifier.
+            for mid in filter(v9member.has, identifiers):
+                mowner, _, mindex, udm = v9member.by(mid)
+
+                # Unpack the member using the identifier, and smoke-check it.
+                ok = ti.del_udm(mindex) if interface.tinfo.identifier(mowner) == sid else idaapi.TERR_BAD_ARG
+
+                # If the identifer didn't match then we got the wrong type
+                # somehow. We log a warning to avoid interrupting the removal of
+                # members from the current structure.
+                if ok != idaapi.TERR_OK and interface.tinfo.identifier(mowner) != sid:
+                    errname, errdesc = interface.tinfo.format_type_error(ok)
+                    description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                    logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : The {:s} owning the member ({:#x}) at {:s} that is attempting to be removed does not actually belong to us and may result in a fatal error.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, mid, "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + udm.offset)))
+
+                elif ok != idaapi.TERR_OK:
+                    errname, errdesc = interface.tinfo.format_type_error(ok)
+                    description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                    logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the {:s} member ({:#x}) at {:s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, mid, "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + udm.offset), description))
+
+                # Now we can tally that we've removed the member.
+                res += 1 if ok == idaapi.TERR_OK else 0
+
+            deleted = res
+
+        # Otherwise, since we extracted all of the member information and the
+        # references for the old items, we can delete the entire range.
+        elif removed:
+            ok = ti.del_udms(lindex, rindex)
+            if ok != idaapi.TERR_OK:
+                errname, errdesc = interface.tinfo.format_type_error(ok)
+                description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                raise E.DisassemblerError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the elements from offset {:+#x} (index {:d}) to offset {:+#x} (index {:d}) due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, base + left // 8, lindex, base + right // 8, rindex, description))
+
+            deleted = len(range(lindex, rindex))
+
+        # If there were no items being removed, then set `deleted` to be 0.
+        else:
+            deleted = 0
+
+        # Then we will need to re-fetch the `udt_type_data_t` due to the element
+        # removal, and then figure out what errors we encountered so that we can
+        # log our failures to the user.
+        if not ti.get_udt_details(utd):
+            raise E.DisassemblerError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to get the details for the specified {:s} after removing its members.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description))
+        count = utd.size()
+
+        # Check if we're a union and the elements we deleted is not the same as
+        # what we expected. The `olditems` dict uses the offset as its key.
+        if union(ti) and deleted != expected:
+            iterable = (v9member.by(mid) for mindex, mid in selected if mindex in olditems if interface.node.identifier(mid) and v9member.has(mid))
+            errors = {mindex : (mowner, mutd, mindex, udm) for mowner, mutd, mindex, udm in iterable}
+            for index in sorted(errors):
+                packed = errors[index]
+                logging.critical(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the selected {:s} from {:s} of {:s} for replacement.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, "member ({:#x})".format(mid) if interface.node.identifier(mid) else "gap of size {:#x}".format(mid), "index {:d}".format(index), type_description)) 
+            pass
+
+        # Check if we're a regular structure and that what we deleted is not
+        # what we expected. The `olditems` dict uses the offset as its key.
+        elif deleted != expected:
+            errors = {offset : (next(v9members.at_offset(ti, offset)) if v9members.has_offset(ti, offset) else None) for offset in olditems}
+            for offset, mid in selected:
+                if errors.get(offset):
+                    logging.critical(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the selected {:s} from {:s} of {:s} for replacement.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, "member ({:#x})".format(mid) if interface.node.identifier(mid) else "member at index {:d}".format(mid[1]) if isinstance(mid, types.tuple) else "gap of size {:#x}".format(mid), "offset {:+#x}".format(base + offset), type_description))
+                continue
+            pass
+
+        # If we didn't remove the items that we expected, then we should bail.
+        # FIXME: We should probably revert and restore the "olditems" that we've
+        #        already partially removed.
+        if deleted != expected:
+            raise E.DisassemblerError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Expected to remove {:d} {:s} member{:s}, but {:d} were removed.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, expected, type_description, '' if expected == 1 else 's', deleted))
+
+        # Now we figure whether we're growing it, or shrinking it (bytes).
+        delta = 0 if union(ti) else newsize - oldsize
+        iterable = (index for index in range(count) if left <= utd[index].offset)
+        mindex = next(iterable, -1)
+
+        # If we're shrinking it, then we need an index to a real member
+        # in order to reduce the size of its gap.
+        if delta < 0 and 0 <= mindex:
+            index = mindex
+            while index < count and utd[index].is_gap():
+                index += 1
+            mindex = index
+
+        # Now we can go and do our resize of the structure type (in bytes).
+        ok = ti.expand_udt(mindex, delta) if 0 <= mindex < count and delta else idaapi.TERR_OK
+        if ok != idaapi.TERR_OK:
+            errname, errdesc = interface.tinfo.format_type_error(ok)
+            description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+            raise E.DisassemblerError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to {:s} the size of the {:s} by {:d} byte{:s} at offset {:+#x} (index {:d}) due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, 'decrease' if delta < 0 else 'increase', type_description, abs(delta), '' if abs(delta) == 1 else 's', left, mindex, description))
+
+        # If any members were shifted, then we need to add them to our olditems
+        # so that we can track their references, unless it's a union.
+        mindex = v9members.index_after(ti, left) if delta > 0 else -1
+        if delta > 0 and 0 <= mindex:
+            iterable = (v9member.by(ti, index) for index in range(mindex, count))
+            olditems.update({udm.offset : v9member.packed(base, mowner, index) for mowner, _, index, udm in iterable})
+
+        # Hopefully that is everything and we should only need to add the new
+        # members to the structure from "newitems"
+        results, oldsize = [], interface.tinfo.size(ti)
+        for offset, item, packed in newitems:
+            tinfo, msize, _, _, _ = packed
+
+            # If the member type is None, then this is a size for empty space.
+            if tinfo is None:
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Skipping {:d} byte{:s} of space at {:s} of {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, msize, '' if msize == 1 else 's', "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description))
+                err, udm = idaapi.TERR_OK, None
+
+            # If the member type is a string, then we need to parse the type and
+            # extract the name.
+            elif isinstance(tinfo, types.string):
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Adding {:s} member at {:s} as {:d} byte{:s} of space.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), msize, '' if msize == 1 else 's'))
+                parsed = interface.tinfo.parse(None, tinfo, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC) or interface.tinfo.parse(None, tinfo, idaapi.PT_SIL)
+
+                udm = udm_t()
+                udm.offset = 0 if union(ti) else 8 * offset
+                udm.size = 8 * msize
+                udm.name = utils.string.to(newnames[offset])
+                _, udm.type = ('', parsed) if isinstance(parsed, idaapi.tinfo_t) else parsed
+                err = ti.add_udm(udm, idaapi.ETF_AUTONAME, 1, offset) if union(ti) else ti.add_udm(udm, idaapi.ETF_AUTONAME)
+
+            # Otherwise, go ahead and add the element using its attributes.
+            else:
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Adding {:s} member at {:s} as {:d} byte{:s} of space.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), msize, '' if msize == 1 else 's'))
+
+                udm = udm_t()
+                udm.offset = 0 if union(ti) else 8 * offset
+                udm.size = 8 * msize
+                udm.name = utils.string.to(newnames[offset])
+                udm.type = interface.tinfo.copy(tinfo)
+                err = ti.add_udm(udm, idaapi.ETF_AUTONAME, 1, offset) if union(ti) else ti.add_udm(udm, idaapi.ETF_AUTONAME)
+
+            # If we got an error of some kind then log the error we received.
+            if err != idaapi.TERR_OK:
+                error_description = {}
+                error_description[idaapi.TERR_BAD_NAME] = 'a duplicate field name', "\"{:s}\"".format(utils.string.escape(newnames[offset], '"'))
+                error_description[idaapi.TERR_BAD_OFFSET] = 'an invalid offset', "{:+#x}".format(offset)
+                error_description[idaapi.TERR_BAD_SIZE] = 'an invalid field size', "{:d}".format(msize)
+                error_description[idaapi.TERR_BAD_TYPE] = 'an invalid type', "{!r}".format(mtype)
+
+                if err in error_description:
+                    reason, culprit = error_description[err]
+                    logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Error ({:d}) adding member at {:s} of {:s} ({:#x}) due to {:s} ({:s}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, err, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, reason, culprit))
+                else:
+                    logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Error ({:d}) while adding member at {:s} of {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, err, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset),type_description, sid))
+                continue
+
+            # Otherwise, we need the identifier or index of the new member. A
+            # union might not honor the index, so we use the unique name.
+            if union(ti) and v9members.has_name(ti, utils.string.to(newnames[offset])):
+                _, index, _ = v9members.by_name(ti, utils.string.to(newnames[offset]))
+                mid = ti.get_udm_tid(index)
+                results.append((offset, item, packed, mid if interface.node.identifier(mid) else cls.by_index(ti, index)))
+
+            elif v9members.has_offset(ti, 8 * offset):
+                _, index, _ = next(v9members.at_offset(ti, 8 * offset))
+                mid = ti.get_udm_tid(index)
+                results.append((8 * offset, item, packed, mid if interface.node.identifier(mid) else cls.by_index(ti, index)))
+
+            else:
+                logging.error(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Error ({:d}) adding member at {:s} of {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, err, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + 8 * offset), type_description, sid))
+            continue
+
+        # The very last thing we need to do is to update the type member with
+        # its metadata such as comments, type information, name, etc.
+        for offset, item, packed, mid in results:
+            tinfo, msize, tid, mcomments, mrepr = packed
+            mowner, mutd, mindex, udm = v9member.by(mid) if interface.node.identifier(mid) else mid
+            mcommenttype, mcomment = mcomments if isinstance(mid, types.integer) else mowner.get_udm_tid(mowner, mindex)
+
+            # First we'll verify that the owner of the member matches the type
+            # that is being updated. Skip it if it's not.
+            if sid != interface.tinfo.identifier(mowner):
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : The {:s} ({:#x}) owning the member ({:#x}) at {:s} that is attempting to be removed does not actually belong to us ({:#x}) and will not have its type information copied.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, interface.tinfo.identifier(mowner), mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), sid))
+                continue
+
+            # If our type is a string, then we convert it to a `idaapi.tinfo_t`.
+            elif isinstance(tinfo, types.string):
+                parsed = interface.tinfo.parse(None, tinfo, idaapi.PT_SIL|idaapi.PT_VAR|idaapi.PT_NDC) or interface.tinfo.parse(None, tinfo, idaapi.PT_SIL)
+                _, tinfo = ('', parsed) if isinstance(parsed, idaapi.tinfo_t) else parsed
+
+            # Now we can go and update each of the available member fields.
+            ok = ti.set_udm_type(mindex, tinfo) if tinfo else idaapi.TERR_OK
+            if ok != idaapi.TERR_OK:
+                errname, errdesc = interface.tinfo.format_type_error(ok)
+                description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} type {!s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', interface.tinfo.quoted(tinfo), description))
+
+            ok = ti.set_udm_cmt(mindex, mcomment, not mcommenttype) if mcomment else idaapi.TERR_OK
+            if ok != idaapi.TERR_OK:
+                errname, errdesc = interface.tinfo.format_type_error(ok)
+                description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} comment \"{:s}\" due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', utils.string.escape(mcomment, '"'), description))
+
+            ok = ti.set_udm_repr(mindex, mrepr) if mrepr else idaapi.TERR_OK
+            if ok != idaapi.TERR_OK:
+                errname, errdesc = interface.tinfo.format_type_error(ok)
+                description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
+                raise E.NotImplementedError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} representation {!r} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', mrepr, description))
+            continue
+
+        # Finally, the very last thing we need to do is to update any references
+        # that were changed by our assignment. This is done by stepping the
+        # auto-queue near the addresses that are being referenced, and then
+        # checking which members gained or lost a reference.
+        iterable = (([id] * len(refs), refs) for offset, (id, refs) in references.items())
+        old = {xfrm : id for id, (xfrm, xiscode, xtype) in itertools.chain.from_iterable(itertools.starmap(zip, iterable))}
+
+        # Step the auto-queue for each of the addresses with the best available
+        # api in case autoanalysis is turned off, so their references update.
+        if hasattr(idaapi, 'auto_make_step'):
+            [idaapi.auto_make_step(xfrm, idaapi.next_not_tail(xfrm)) for xfrm in old]
+
+        elif hasattr(idaapi, 'auto_wait_range'):
+            [idaapi.auto_wait_range(xfrm, idaapi.next_not_tail(xfrm)) for xfrm in old]
+
+        # Next we'll grab all the identifiers for the members that we just
+        # added so that we can filter them and figure out where they moved to.
+        name = naming.get(ti)
+        oldmembers = {id : (name, offset) for offset, (id, name, _, location, _, _) in olditems.items()}
+        newmembers = {id : (v9member.get_name(id), offset) for offset, _, packed, id in results if interface.node.identifier(id)}
+        oldmembers[sid] = name, oldsize
+        newmembers[sid] = name, interface.tinfo.size(ti)
+
+        # If we shifted any of the old members, then add their references too.
+        if delta > 0:
+            newmembers.update({id : (name, offset + delta) for id, (name, offset) in oldmembers.items()})
+
+        # Grab the references that we used to step the autoqueue so that we can
+        # compare both the new and old references to see how they were applied.
+        iterable = ((xfrm, interface.xref.of(xfrm, idaapi.XREF_ALL)) for xfrm in old)
+        filtered = ((xfrm, {xto for xto, xiscode, xtype in refs if xto in newmembers}) for xfrm, refs in iterable)
+        new = {xfrm : xtos for xfrm, xtos in filtered if xtos}
+
+        # Now we can just take a union of the references to figure out what
+        # member references were changed and how.
+        oldrefs, newrefs = ({ea for ea in refs} for refs in [old, new])
+        for ea in oldrefs & newrefs:
+            assert(new[ea])
+            old_ea = old[ea]
+            for new_ea in new[ea]:
+                olditem, newitem = oldmembers[old[ea]], newmembers[new_ea]
+                newname, newoffset = newitem
+                oldname, oldoffset = olditem
+                old_descr, new_descr = ("structure \"{:s}\"".format(utils.string.escape(name, '"')) if id == sid else "field \"{:s}\" ({:+#x})".format(utils.string.escape(name, '"'), offset) for id, offset, name in zip([old_ea, new_ea], [oldoffset, newoffset], [oldname, newname]))
+                logging.info(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Reference at address {:#x} has moved from {:s} to new {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, ea, old_descr, new_descr))
+            continue
+
+        # Any older references that don't exist in the set of new references
+        # were lost during our assignment.
+        for ea in oldrefs - newrefs:
+            old_ea = old[ea]
+            oldname, oldoffset = oldmembers[old[ea]]
+            logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Reference at address {:#x} that was referencing {:s} \"{:s}\" ({:+#x}) was lost during assignment.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, ea, 'structure' if old_ea == sid else 'field', utils.string.escape(oldname, '"'), oldoffset))
+
+        # We are finally fucking done and just need to return everything that we
+        # had removed from the structure type.
+        iterable = (olditems[offset] for offset, _ in selected if offset in olditems)
+        return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
 
 class members(object):
     """
