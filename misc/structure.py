@@ -2171,30 +2171,40 @@ class v9members(object):
         return
 
     @classmethod
-    def index(cls, type, udm):
-        '''Return the index of the member `udm` in the specified structure or union `type`.'''
-        utd, tinfo = idaapi.udt_type_data_t(), interface.tinfo.copy(type)
-        # FIXME: render the specified udm as a comprehensible string.
+    def index(cls, type, offset):
+        '''Return the index of the member at the specified `offset` from the given structure or union `type`.'''
+        udm_t = idaapi.udt_member_t if idaapi.__version__ < 8.4 else idaapi.udm_t
+        key, utd, tinfo = udm_t(), idaapi.udt_type_data_t(), interface.tinfo.copy(type)
         if not (tinfo.is_struct() or union(tinfo)):
-            raise E.InvalidTypeOrValueError(u"{:s}.index({!s}, {!s}) : The specified type is not a structure, union, or a frame.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), udm))
+            raise E.InvalidTypeOrValueError(u"{:s}.index({!s}, {:#x}) : The specified type is not a structure, union, or a frame.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), int(offset)))
         elif not tinfo.get_udt_details(utd):
-            raise E.DisassemblerError(u"{:s}.index({!s}, {!s}) : Unable to get the details for the specified type.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), udm))
+            raise E.DisassemblerError(u"{:s}.index({!s}, {:#x}) : Unable to get the details for the specified type.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), int(offset)))
+        else:
+            point, count, key.offset = int(offset), utd.size(), int(offset)
 
-        # If it's a union, then the offset is the index.
+        # If this is a variable-length structure and not a union, then we can
+        # return the last member for a bit offset that is past the end of it.
+        if union(tinfo) or not count:
+            pass
+        elif point < utd[count - 1].offset + utd[count - 1].size:
+            pass
+        elif tinfo.is_varstruct():
+            return count - 1
+
+        # If it's a union, then the offset is the index. Otherwise, use the
+        # member offset with the `udt_type_data_t` to get the correct index.
         if union(tinfo):
-            return udm.offset
+            mindex = int(offset)
+        elif hasattr(utd, 'find_member'):
+            mindex = utd.find_member(int(offset))
+        else:
+            mindex = tinfo.find_udt_member(key, idaapi.STRMEM_OFFSET)
 
-        # If it's a variable-length structure, then check if the bit offset is
-        # larger than the structure size. If so, then return the last member.
-        elif tinfo.is_varstruct() and udm.offset >= 8 * interface.tinfo.size(tinfo) and utd.size():
-            return utd.size() - 1
-
-        # Now we can use the member offset (bits) to ask the udt_type_data_t
-        # about the index. We simply use the offset to get the correct index.
-        mindex = utd.find_member(udm, idaapi.STRMEM_OFFSET)
-        if 0 <= mindex < utd.size():
+        # If the member index isn't valid, then there isn't any member at the
+        # bit offset that we were given and so we raise an exception for it.
+        if 0 <= mindex < count:
             return mindex
-        raise E.MemberNotFoundError(u"{:s}.index({!s}, {!s}) : Unable to find a member at the specified bit offset ({:#x}) of the given type ({:#x}).".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), udm, udm.offset, tinfo.get_tid()))
+        raise E.MemberNotFoundError(u"{:s}.index({!s}, {!s}) : Unable to find a member at the specified bit offset ({:#x}) of the given type ({:#x}).".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), offset if isinstance(offset, types.integer) else "{!r}".format(offset), point, tinfo.get_tid()))
 
     @classmethod
     def index_after(cls, type, offset):
