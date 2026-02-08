@@ -721,7 +721,7 @@ class typemap(object):
         ti, offset = idaapi.tinfo_t(), offset if offset is None else int(offset)
         Fhas_type_identifier = getattr(ti, 'get_type_by_tid', getattr(idaapi, 'get_struc', internal.utils.fconstant(False)))
         if isinstance(type, idaapi.tinfo_t):
-            ti, sid = tinfo.copy(type), type.get_tid()
+            ti, sid = tinfo.copy(type), tinfo.identifier(type)
         elif isinstance(type, internal.types.integer) and node.identifier(type) and Fhas_type_identifier(type):
             ti, sid = ti if hasattr(ti, 'get_type_by_tid') else tinfo.for_identifier(type), type
         else:
