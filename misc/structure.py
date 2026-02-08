@@ -486,7 +486,7 @@ class xref(object):
         ti = idaapi.tinfo_t()
         Fhas_type_identifier = ti.get_type_by_tid if hasattr(ti, 'get_type_by_tid') else has
         if isinstance(type, idaapi.tinfo_t):
-            ti, sid = interface.tinfo.copy(type), type.get_tid()
+            ti, sid = interface.tinfo.copy(type), interface.tinfo.identifier(type)
         elif isinstance(type, types.integer) and interface.node.identifier(type) and Fhas_type_identifier(type):
             ti, sid = ti if hasattr(ti, 'get_type_by_tid') else idaapi.get_struc(type), type
         elif isinstance(type, structure_t):
