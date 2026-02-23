@@ -5886,10 +5886,11 @@ class members(object):
         '''Return the structure members and operand references that reference the structure identified by `sptr`.'''
         Fnetnode = getattr(idaapi, 'ea2node', utils.fidentity)
         fn = interface.function.by_frame(sptr)
+        sid = sptr.id if isinstance(sptr, (idaapi.struc_t, structure_t)) else sptr
 
         # First collect all of our identifiers referenced by this structure,
         # whilst making sure to include all the members too.
-        iterable = itertools.chain([sptr.id], (mptr.id for sptr, mindex, mptr in cls.iterate(sptr)))
+        iterable = itertools.chain([sid], (mptr.id for sptr, mindex, mptr in cls.iterate(sid)))
         identifiers = {identifier for identifier in iterable}
 
         # Now we need to iterate through all of our members and grab all references to
@@ -5913,7 +5914,7 @@ class members(object):
             # If the reference is not pointing to code, then we skip this because
             # there's no way it can actually be pointing to an operand.
             if not address.code(xrfrom):
-                logging.debug(u"{:s}.references({:#x})) : Skipping {:s} reference at {:#x} with the type ({:d}) due to its address not being marked as code.".format('.'.join([__name__, cls.__name__]), sptr.id, 'code' if xriscode else 'data', xrfrom, xrtype))
+                logging.debug(u"{:s}.references({:#x})) : Skipping {:s} reference at {:#x} with the type ({:d}) due to its address not being marked as code.".format('.'.join([__name__, cls.__name__]), sid, 'code' if xriscode else 'data', xrfrom, xrtype))
                 continue
 
             # Iterate through all of its operands and only care about
