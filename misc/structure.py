@@ -667,7 +667,7 @@ class v9member(object):
     def has_name(cls, *args):
         '''Return whether the name of the specified member is user-defined.'''
         tinfo, utd, mindex, udm = v9members.by(*args, caller=[__name__, cls.__name__, 'has_name'])
-        mid, name = tinfo.get_udm_tid(mindex), utils.string.of(udm.name)
+        mid, name = interface.tinfo.member_identifier(tinfo, mindex), utils.string.of(udm.name)
         Fis_gap = operator.methodcaller('is_gap') if hasattr(udm, 'is_gap') else utils.fconstant(False)
 
         # If the member is a gap (v9 api), then we act as if there's no name
@@ -738,7 +738,7 @@ class v9member(object):
         fullname = '.'.join(map(utils.string.of, [tname, mname]))
 
         # Extract the string from the specified parameters.
-        mid, res = tinfo.get_udm_tid(mindex), args[-1]
+        mid, res = interface.tinfo.member_identifier(tinfo, mindex), args[-1]
         string = interface.tuplename(*res) if isinstance(res, types.ordered) else res
         caller_format = cls.format_args(*args[:-1], caller=[__name__, cls.__name__, 'set_name'], args=["{!r}".format(string)])
 
@@ -771,7 +771,7 @@ class v9member(object):
     def remove_name(cls, *args):
         '''Reset the name for the specified member specified by `mid` and return the original name.'''
         tinfo, utd, mindex, udm = v9members.by(*args, caller=[__name__, cls.__name__, 'remove_name'])
-        mid, tname, mname = tinfo.get_udm_tid(mindex), tinfo.get_type_name(), udm.name
+        mid, tname, mname = interface.tinfo.member_identifier(tinfo, mindex), tinfo.get_type_name(), udm.name
         fullname = '.'.join(map(utils.string.of, [tname, mname]))
         default = cls.default_name(mid, udm.offset)
         return cls.set_name(mid, default)
@@ -821,11 +821,11 @@ class v9member(object):
         elif (len(args) == 1 and isinstance(args[0], types.integer) and interface.node.identifier(args[0])) or (len(args) == 2 and isinstance(args[0], idaapi.tinfo_t)):
             tinfo, utd, mindex, udm = v9members.by(*args, caller=[__name__, cls.__name__, 'default_name'])
             offset, _ = (mindex, 0) if union(tinfo) else divmod(udm.offset, 8) if udm else (tinfo.get_size(), 0)
-            mid, tname, mname = tinfo.get_udm_tid(mindex), tinfo.get_type_name(), utils.string.of(udm.name)
+            mid, tname, mname = interface.tinfo.member_identifier(tinfo, mindex), tinfo.get_type_name(), utils.string.of(udm.name)
 
         elif (len(args) == 2 and isinstance(args[0], types.integer) and interface.node.identifier(args[0])) or (len(args) == 3 and isinstance(args[0], idaapi.tinfo_t)):
             tinfo, utd, mindex, udm = v9members.by(*args[:-1], caller=[__name__, cls.__name__, 'default_name'], args=["{:#x}".format(*args[-1:])])
-            mid, tname, mname = tinfo.get_udm_tid(mindex), tinfo.get_type_name(), utils.string.of(udm.name)
+            mid, tname, mname = interface.tinfo.member_identifier(tinfo, mindex), tinfo.get_type_name(), utils.string.of(udm.name)
             [offset] = args[-1:]
 
         else:
@@ -1113,8 +1113,17 @@ class v9member(object):
     def has_references(cls, *args):
         '''Return whether the specified member is referenced by an address within the database.'''
         tinfo, utd, mindex, udm = v9members.by(*args, caller=[__name__, cls.__name__, 'has_references'])
-        mid = tinfo.get_udm_tid(mindex)
-        iterable = (ea for ea, iscode, xtype in interface.xref.to(mid, idaapi.XREF_ALL))
+        mid = interface.tinfo.member_identifier(tinfo, mindex)
+        fn = interface.function.by_frame(tinfo)
+        iterable = (True for ea, opnum, xtype in interface.xref.frame(fn, mindex))
+        if fn and next(iterable, False):
+            return True
+        elif mid == idaapi.BADADDR:
+            return False
+        elif hasattr(tinfo, 'get_type_by_tid'):
+            iterable = (ea for ea, iscode, xtype in interface.xref.to(mid, idaapi.XREF_ALL))
+        else:
+            return member.has_references(mid)
         return next((True for ea in iterable if not interface.node.identifier(ea)), False)
 
     # FIXME: this function needs to be comprehensively checked to ensure that it
@@ -1126,7 +1135,7 @@ class v9member(object):
         FF_STKVAR = idaapi.stkvar_flag() if hasattr(idaapi, 'stkvar_flag') else idaapi.stkvarflag()
 
         owner, utd, mindex, udm = v9members.by(*args, caller=[__name__, cls.__name__, 'references'])
-        oid, mid = interface.tinfo.identifier(owner), owner.get_udm_tid(mindex)
+        oid, mid = interface.tinfo.identifier(owner), interface.tinfo.member_identifier(owner, mindex)
 
         # if the type belongs to a frame, then the stack variables of the
         # function that owns it can reference the member, so we collect them.
@@ -1165,14 +1174,14 @@ class v9member(object):
                 # now we need to grab the identifiable information for each type.
                 mownerid = interface.tinfo.identifier(mowner)
                 mrealoffset = 0 if union(mowner) else mudm.offset
-                memberid = mowner.get_udm_tid(mindex)
+                memberid = interface.tinfo.member_identifier(mowner, mindex)
 
                 table[mownerid] = mowner
                 table[memberid] = item
 
                 # if it's a union, then we update our working queue.
                 if union(mowner):
-                    candidates = [(mowner.get_udm_tid(index), (mowner, utd, index, utd[index])) for index in range(mudt.size())]
+                    candidates = [(interface.tinfo.member_identifier(mowner, index), (mowner, utd, index, utd[index])) for index in range(mudt.size())]
                     table.update((mcandidateid, mcandidate) for mcandidateid, mcandidate in candidates if mcandidateid != idaapi.BADADDR)
                     children.update(mcandidateid for mcandidateid, mcandidate in candidates if cls.contains(mcandidateid, mrealoffset))
 
@@ -1193,7 +1202,7 @@ class v9member(object):
 
         # okay, now we can convert this set into a set of structures and members to look for
         iterable = (v9members.by(cid) for cid in children)
-        candidates = {id for id in itertools.chain(*([interface.tinfo.identifier(mowner), mowner.get_udm_tid(mindex)] for mowner, mudt, mindex, mudm in iterable))}
+        candidates = {id for id in itertools.chain(*([interface.tinfo.identifier(mowner), interface.tinfo.member_identifier(mowner, mindex)] for mowner, mudt, mindex, mudm in iterable))}
 
         # now figure out which operand has the structure member applied to it
         results = []
@@ -2773,7 +2782,7 @@ class v9members(object):
         elif mindex < 0:
             raise E.MemberNotFoundError(u"{:s}.by_identifier({!s}, {!s}) : Unable to determine the member index for the given identifier.".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), "{:#x}".format(identifier) if isinstance(identifier, types.integer) else "{!r}".format(identifier)))
         else:
-            mid = tinfo.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(tinfo, mindex)
 
         # This should be easy, since we should be able to ask the v9 api to get
         # the udm by its id. However, it's worth noting that the v9 api can
@@ -3342,7 +3351,7 @@ class v9members(object):
             return members.references(sid)
 
         # Collect each identifier referenced by this structure.
-        iterable = itertools.chain([sid], [tinfo.get_udm_tid(mindex) for tinfo, mindex, udm in cls.iterate(ti)])
+        iterable = itertools.chain([sid], [interface.tinfo.member_identifier(tinfo, mindex) for tinfo, mindex, udm in cls.iterate(ti)])
         identifiers = {identifier for identifier in iterable}
 
         # Iterate through them and gather each of their references.
@@ -3428,7 +3437,7 @@ class v9members(object):
 
         # Each candidate is the identifier of its member. If the member doesn't
         # have one, then the candidate is the member packed with its index.
-        iterable = ((ti.get_udm_tid(mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
+        iterable = ((interface.tinfo.member_identifier(ti, mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
         candidates = [packed if mid == idaapi.BADADDR else mid for mid, packed in iterable]
 
         # Filter our candidates and begin traversing through them.
@@ -3482,7 +3491,7 @@ class v9members(object):
             # Adjust for the next iteration, and descend into the structure for the selected member.
             sptr, base = mtype, base + res + moffset
             selected = [packed for packed in cls.at_offset(mtype, offset, **withgaps)]
-            iterable = ((ti.get_udm_tid(mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
+            iterable = ((interface.tinfo.member_identifier(ti, mindex), (ti, mindex, udm)) for ti, mindex, udm in selected)
             candidates = [packed if mid == idaapi.BADADDR else mid for mid, packed in iterable]
             filtered = F(sptr, candidates) if len(candidates) > 1 else candidates
 
@@ -3545,7 +3554,7 @@ class v9members(object):
 
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
         iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
-        specials = {mowner.get_udm_tid(mindex) for mowner, _, mindex, _ in iterable}
+        specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # Collect the members that the slice is able to select. A gap is only
         # one of them if we were asked to include the gaps in our selection.
@@ -3556,7 +3565,7 @@ class v9members(object):
         selected, lindex, rindex, members, member_references = [], utd.size(), 0, {}, {}
         for mowner, mindex, udm in ((ti, mindex, utd[mindex]) for mindex in indexable[slice]):
             lindex, rindex = min(mindex, lindex), max(mindex, rindex)
-            mid = mowner.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(mowner, mindex)
 
             # Gather the references for the member so we know the addresses that
             # need to be updated after the removal.
@@ -3571,7 +3580,7 @@ class v9members(object):
         # Due to the members being shifted after a removed member, we need to
         # gather all the references other than the ones we already got.
         for mowner, mindex, udm in cls.iterate(ti, builtins.slice(lindex, None)):
-            mid = mowner.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(mowner, mindex)
             if mid in member_references:
                 continue
 
@@ -3744,14 +3753,14 @@ class v9members(object):
 
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
         iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
-        specials = {mowner.get_udm_tid(mindex) for mowner, _, mindex, _ in iterable}
+        specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # We now need to collect the members matching the specified slice so
         # that we can stash them for returning later.
         selected, lindex, rindex, members, member_references = [], utd.size(), 0, {}, {}
         for mowner, mindex, udm in cls.at_bounds(ti, start - base, stop - base):
             lindex, rindex = min(mindex, lindex), max(mindex, rindex)
-            mid = mowner.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(mowner, mindex)
 
             # Gather the references for the member so we know the addresses that
             # need to be updated after the removal.
@@ -3768,7 +3777,7 @@ class v9members(object):
         # references to those members too since they will also be affected.
         if not union(ti):
             for mowner, mindex, udm in cls.iterate(ti, slice(rindex, None)):
-                mid = mowner.get_udm_tid(mindex)
+                mid = interface.tinfo.member_identifier(mowner, mindex)
                 refs = [] if mid in member_references else interface.xref.to(mid, idaapi.XREF_ALL)
                 for ea, _, _ in refs:
                     member_references.setdefault(mid, []).append(ea)
@@ -3962,7 +3971,7 @@ class v9members(object):
         # Now we can go through and gather the identifiers for each member.
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
         iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
-        specials = {mowner.get_udm_tid(mindex) for mowner, _, mindex, _ in iterable}
+        specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # Collect the members that the slice is able to select. A gap is only
         # one of them if we were asked to include the gaps in our selection.
@@ -3973,7 +3982,7 @@ class v9members(object):
         selected, lindex, rindex, members, member_references = [], utd.size(), 0, {}, {}
         for mowner, mindex, udm in ((ti, mindex, utd[mindex]) for mindex in indexable[slice]):
             lindex, rindex = min(mindex, lindex), max(mindex, rindex)
-            mid = mowner.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(mowner, mindex)
 
             # Gather the references for the member so we know the addresses that
             # need to be updated after clearing it.
@@ -4154,14 +4163,14 @@ class v9members(object):
 
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
         iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
-        specials = {mowner.get_udm_tid(mindex) for mowner, _, mindex, _ in iterable}
+        specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # Select the members from the type that are within the specified
         # boundaries and gather their references.
         selected, lindex, rindex, members, member_references = [], utd.size(), 0, {}, {}
         for mowner, mindex, udm in cls.at_bounds(ti, start - base, stop - base):
             lindex, rindex = min(mindex, lindex), max(mindex, rindex)
-            mid = mowner.get_udm_tid(mindex)
+            mid = interface.tinfo.member_identifier(mowner, mindex)
 
             # Grab the member references so that we know the addresses to update
             # later after we clear the members.
@@ -4632,7 +4641,7 @@ class v9members(object):
         # If we were given an index for a structure, then we only select the
         # bits of its member without including the empty space that follows.
         if isinstance(index, types.integer) and 0 <= index < len(indexable) and not union(ti):
-            udm, mid = utd[indexable[index]], ti.get_udm_tid(indexable[index])
+            udm, mid = utd[indexable[index]], interface.tinfo.member_identifier(ti, indexable[index])
             left, right = udm.offset, udm.offset + udm.size
             selected = [(left, udm.size)] if udm.is_gap() and not withgaps else [(left, mid if interface.node.identifier(mid) else cls.by_index(ti, indexable[index]))]
 
@@ -4650,10 +4659,10 @@ class v9members(object):
         # Now that we were given a slice and we've fetched the relevant members,
         # check each to see if it's special and raise an error if so.
         Fis_special_member = (lambda mid, udm: udm.is_special_member()) if hasattr(udm_t, 'is_special_member') else (lambda mid, udm: idaapi.is_special_member(mid))
-        iterable = ((mindex, ti.get_udm_tid(mindex)) for mindex in range(count))
+        iterable = ((mindex, interface.tinfo.member_identifier(ti, mindex)) for mindex in range(count))
         specials = {mid for mindex, mid in iterable if Fis_special_member(mid, utd[mindex])}
         if specials and any(mid in specials for _, mid in selected if interface.node.identifier(mid)):
-            midx = next(mindex for mindex in range(count) if ti.get_udm_tid(mindex) in specials)
+            midx = next(mindex for mindex in range(count) if interface.tinfo.member_identifier(ti, mindex) in specials)
             mname = v9member.get_name(ti, midx)
             raise E.InvalidParameterError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to replace the special member \"{:s}\" at index {:d} of the {:s} belonging to function {:#x}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mname, midx, type_description, interface.range.start(fn)))
 
@@ -4704,7 +4713,7 @@ class v9members(object):
         # empty variable-length member is only included by its identifier.
         identifiers = {mid for _, mid in selected if interface.node.identifier(mid)}
         unidentified = {mid[1] for _, mid in selected if isinstance(mid, types.tuple)}
-        iterable = [(index, ti.get_udm_tid(index)) for index in range(count)]
+        iterable = [(index, interface.tinfo.member_identifier(ti, index)) for index in range(count)]
 
         # If it's a union, then deleting the selection removes the members with
         # a selected identifier or index, as all of its members are at offset 0.
@@ -4984,18 +4993,18 @@ class v9members(object):
                 mowner, mindex, udm = v9members.by_identifier(mowner, item.id) if interface.node.identifier(item.id) else cls.by_index(item.parent.ptr, item.index)
                 new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
                 old_descr = "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + udm.offset // 8)
-                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({!s}) at {:s} of {:s} ({:#x}) as the member ({:#x}) at {:s} is currently using the requested name \"{:s}\".".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), utils.pycompat.fullname(member_t), new_descr, type_description, interface.tinfo.identifier(mowner), mowner.get_udm_tid(mindex), old_descr, utils.string.escape(oldname, '"')))
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({!s}) at {:s} of {:s} ({:#x}) as the member ({:#x}) at {:s} is currently using the requested name \"{:s}\".".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), utils.pycompat.fullname(member_t), new_descr, type_description, interface.tinfo.identifier(mowner), interface.tinfo.member_identifier(mowner, mindex), old_descr, utils.string.escape(oldname, '"')))
 
             elif isinstance(item, (idaapi.tinfo_t, types.string)):
                 mowner, mindex, conflict = v9members.by_name(ti, utils.string.to(oldname)) if exists else (ti, -1, None)
                 new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
-                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(mowner.get_udm_tid(mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset // 8), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
+                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(interface.tinfo.member_identifier(mowner, mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset // 8), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
                 logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({!s}) at {:s} of {:s} ({:#x}) as the {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), utils.pycompat.fullname(idaapi.tinfo_t), new_descr, type_description, sid, old_descr))
 
             elif not isinstance(item, types.integer):
                 mowner, mindex, conflict = v9members.by_name(ti, utils.string.to(oldname)) if exists else (ti, -1, None)
                 new_descr = "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset)
-                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(mowner.get_udm_tid(mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
+                old_descr = "member ({:#x}) at {:s} is currently using the requested name \"{:s}\"".format(interface.tinfo.member_identifier(mowner, mindex), "index {:d}".format(mindex) if union(ti) else "offset {:+#x}".format(base + conflict.offset), utils.string.escape(oldname, '"')) if conflict else "original name \"{:s}\" is currenty being used".format(utils.string.escape(oldname, '"'))
                 logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Using alternative name \"{:s}\" for new member ({:s}) at {:s} of {:s} ({:#x}) as the {:s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, utils.string.escape(newname, '"'), 'integer', new_descr, type_description, sid, old_descr))
             continue
 
@@ -5173,12 +5182,12 @@ class v9members(object):
             # union might not honor the index, so we use the unique name.
             if union(ti) and v9members.has_name(ti, utils.string.to(newnames[offset])):
                 _, index, _ = v9members.by_name(ti, utils.string.to(newnames[offset]))
-                mid = ti.get_udm_tid(index)
+                mid = interface.tinfo.member_identifier(ti, index)
                 results.append((offset, item, packed, mid if interface.node.identifier(mid) else cls.by_index(ti, index)))
 
             elif v9members.has_offset(ti, 8 * offset):
                 _, index, _ = next(v9members.at_offset(ti, 8 * offset))
-                mid = ti.get_udm_tid(index)
+                mid = interface.tinfo.member_identifier(ti, index)
                 results.append((8 * offset, item, packed, mid if interface.node.identifier(mid) else cls.by_index(ti, index)))
 
             else:
