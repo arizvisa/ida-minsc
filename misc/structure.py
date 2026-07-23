@@ -6348,9 +6348,15 @@ class members(object):
                 logging.warning(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Member \"{:s}\" ({:#x}) at {:s} of {:s} was not removed ({:#x}).".format('.'.join([__name__, cls.__name__]), sptr.id, slice, ", {:+#x}".format(base) if offset else '', utils.string.escape(mname, '"'), mid, location_description, 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', mptr.id))
                 failed.add((mid, moffset))
 
-            # if we succeeded, then we can go ahead and attempt to shrink the structure.
-            elif ok and (True if is_union else idaapi.expand_struc(sptr, moffset, -msize)):
-                count += 1
+            # If there is no member following the ones we removed, then there is
+            # noting to shift, since the disassembler had gotten to it first.
+            elif not is_union and cls.index_after(sptr, moffset) == sptr.memqty:
+                ok, count = idaapi.TERR_OK, count + 1
+
+            # if we succeeded then we can go ahead and attempt to shrink the
+            # structure. if it's a union, then we don't need to do anything.
+            elif is_union or idaapi.expand_struc(sptr, moffset, -msize):
+                ok, count = idaapi.TERR_OK, count + 1
 
             # if we couldn't shrink it, then we avoid updating the size and log a warning.
             else:
@@ -6397,7 +6403,7 @@ class members(object):
             moffset = mindex = moffset_or_mindex
 
             # If it still exists (verified by id), then complain about it.
-            if idaapi.get_member_by_id(mid):
+            if cls.has_identifier(sptr, mid):
                 location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(moffset + base)
                 logging.debug(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to remove member {:s} at {:s} with id ({:#x}) from the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sptr.id, slice, ", {:+#x}".format(base) if offset else '', mname, location_description, mid, 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', sptr.id))
                 continue
