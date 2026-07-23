@@ -3739,7 +3739,7 @@ class v9members(object):
         [base] = map(int, offset) if offset else [interface.function.frame_disassembler_offset(fn) if fn else 0]
 
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
-        iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
+        iterable = (next(v9members.at_offset(ti, 8 * moffset)) for moffset in iterable if v9members.has_offset(ti, 8 * moffset))
         specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # Collect the members that the slice is able to select. A gap is only
@@ -3790,13 +3790,13 @@ class v9members(object):
         iterable = utils.itermap(functools.partial(cls.by, ti), indices[::-1])
         iterable = ((mindex, v9member.packed(base + udm.offset, mowner, mindex)) for mowner, _, mindex, udm in iterable)
         iterable = (tuple(itertools.chain([mindex], packed)) for mindex, packed in iterable)
-        listable = [(mid, mname, mindex, moffset, msize) for mindex, mid, mname, mtype, (moffset, msize), mtypeinfo, mcomment in iterable if mid not in specials]
+        listable = [(mid, mname, mindex, mbitoffset, mbits) for mindex, mid, mname, mtype, (mbitoffset, mbits), mtypeinfo, mcomment in iterable if mid not in specials]
 
         # Finally we can start asking the disassembler to delete each member
         # specified by our list of indices.
         count, failed = 0, {mkey for mkey in []}
-        for mid, mname, mindex, moffset, msize in listable:
-            mkey = mindex if is_union else moffset - base
+        for mid, mname, mindex, mbitoffset, mbits in listable:
+            mkey = mindex if is_union else mbitoffset - base
             if mkey not in members:
                 continue
 
@@ -3807,7 +3807,7 @@ class v9members(object):
                 continue
 
             # Get the index for the member, and then we can just delete it.
-            location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(moffset)
+            location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(mbitoffset)
             ok = ti.del_udm(mindex)
 
             # If we couldn't delete it, then we log a warning and track it.
@@ -3819,13 +3819,18 @@ class v9members(object):
 
             # If we succeeded, but there's still a member at that offset.. then
             # something unexpected happened since it should've been removed.
-            elif not is_union and v9members.has_offset(ti, moffset - base) and not(next(cls.at_offset(ti, moffset - base))[-1].is_gap()):
+            elif not is_union and v9members.has_offset(ti, mbitoffset - base) and not(next(cls.at_offset(ti, mbitoffset - base))[-1].is_gap()):
                 logging.warning(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Member \"{:s}\" ({:#x}) at {:s} of {:s} was not removed.".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, utils.string.escape(mname, '"'), mid, location_description, type_description))
                 ok, _ = idaapi.TERR_OK, failed.add(mkey)
 
             # If we succeeded and the type is a union, then update the count.
             elif is_union:
-                count += 1
+                ok, count = idaapi.TERR_OK, count + 1
+
+            # Otherwise, we're going to be scanning for how to shrink the type.
+            # So, we need to grab the most recent copy of the udt details.
+            elif not ti.get_udt_details(utd):
+                raise E.DisassemblerError(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to get the details for the specified {:s} type.".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, type_description))
 
             # If successful, then we can try to shrink the structure type. The
             # newer API, however, doesn't let you shrink the size of a gap
@@ -3838,14 +3843,15 @@ class v9members(object):
 
                 # If a real member follows and it didn't move into the removed
                 # space, then shrink the type. Otherwise, it was already shrunk.
-                ok = ti.expand_udt(index, -msize)
+                shrink = index < utd.size() and mbitoffset - base + mbits <= utd[index].offset
+                ok = ti.expand_udt(index, -mbits // 8) if shrink else idaapi.TERR_OK
                 count = count + 1 if ok == idaapi.TERR_OK else count
 
             # If we couldn't shrink the structure, then log a warning.
             if ok != idaapi.TERR_OK:
                 errname, errdesc = interface.tinfo.format_type_error(ok)
                 description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
-                logging.warning(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to remove space ({:d}) from {:s} after removing member \"{:s}\" ({:#x}) at {:s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, msize, type_description, utils.string.escape(mname, '"'), mid, location_description, description))
+                logging.warning(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to remove space ({:d}) from {:s} after removing member \"{:s}\" ({:#x}) at {:s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, mbits, type_description, utils.string.escape(mname, '"'), mid, location_description, description))
             continue
 
         # If we tried to remove the elements but could not, then complain about
@@ -3866,31 +3872,31 @@ class v9members(object):
         # If the number of items removed matches what we expect, then we're
         # pretty much done here and can return what was removed.
         if is_union:
-            iterable = (members[mindex] for mindex, moffset, mid in selected if mindex in members)
+            iterable = (members[mindex] for mindex, mbitoffset, mid in selected if mindex in members)
         else:
-            iterable = (members[moffset] for mindex, moffset, mid in selected if moffset in members)
+            iterable = (members[mbitoffset] for mindex, mbitoffset, mid in selected if mbitoffset in members)
 
         if len(selected) == count:
             return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
 
         # Otherwise, we need to gather all the members that we were supposed to
         # remove so that we can figure out which deletions were successsful.
-        iterable = (mindex for mindex, _, _ in selected) if is_union else (moffset for _, moffset, _ in selected)
+        iterable = (mindex for mindex, _, _ in selected) if is_union else (mbitoffset for _, mbitoffset, _ in selected)
         expected = {mkey for mkey in iterable if mkey in members}
 
         # Now we go through each selected member and complain about the ones
         # that we failed to remove, which our loop tracked by offset or index.
         removed = {mkey for mkey in []}
-        for mindex, moffset, mid in selected:
-            mkey = mindex if is_union else moffset
+        for mindex, mbitoffset, mid in selected:
+            mkey = mindex if is_union else mbitoffset
             if mkey not in members:
                 continue
 
-            _, mname, _, _, _ = members[mkey]
+            _, mname, _, _, _, _ = members[mkey]
 
             # Check if we failed to remove the member at its offset or index.
             if mkey in failed:
-                location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(base + moffset)
+                location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(base + mbitoffset)
                 logging.debug(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to remove member \"{:s}\" at {:s} with id ({:#x}) from the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, utils.string.escape(mname, '"'), location_description, mid, type_description, sid))
 
             # Otherwise, it isn't one of our failures and the removal worked.
@@ -3901,7 +3907,7 @@ class v9members(object):
         # Finally we can complain about the members that we could not remove and
         # then return everything that we were successful at removing.
         logging.warning(u"{:s}.remove_slice({:#x}, {!s}{:s}) : Unable to remove {:d} of {:s} from the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, len(expected) - len(removed), "{:d} member".format(len(expected)) if len(expected) == 1 else "the expected {:d} members".format(len(expected)), type_description, sid))
-        iterable = (mindex for mindex, _, _ in selected) if is_union else (moffset for _, moffset, _ in selected)
+        iterable = (mindex for mindex, _, _ in selected) if is_union else (mbitoffset for _, mbitoffset, _ in selected)
         iterable = (members[mkey] for mkey in iterable if mkey in removed)
         return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
 
