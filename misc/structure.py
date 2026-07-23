@@ -2672,10 +2672,25 @@ class v9members(object):
         else:
             sid = interface.tinfo.identifier(tinfo)
 
+        # Now we'll check if the identifier we were given points to a member,
+        # and that its identifier matches the identifier of the given type.
         ti = idaapi.tinfo_t()
-        if not ti.get_type_by_tid(identifier):
-            raise E.StructureNotFoundError(u"{:s}.by_identifier({!s}, {:#x}) : Unable to find the type for the specified identifier ({:#x}).".format('.'.join([__name__, cls.__name__]), interface.tinfo.quoted(tinfo), identifier, identifier))
-        return sid == interface.tinfo.identifier(ti)
+        if hasattr(ti, 'get_type_by_tid') and ti.get_type_by_tid(identifier):
+            return sid == interface.tinfo.identifier(ti)
+
+        # If we didn't get the type, then that's cause it doesn't exist.
+        elif hasattr(ti, 'get_type_by_tid'):
+            return False
+
+        # Otherwise we need to get the member using the old structure api.
+        else:
+            packed = idaapi.get_member_by_id(identifier)
+
+        # If we got something, then check it against the owning structure.
+        if packed:
+            mptr, fullname, sptr = idaapi.get_member_by_id(identifier)
+            return sid == sptr.id
+        return False
 
     @classmethod
     def has_name(cls, type, name):
