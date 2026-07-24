@@ -4176,7 +4176,7 @@ class v9members(object):
 
         # Now we can go through and gather the identifiers for each member.
         iterable = itertools.chain([idaapi.frame_off_savregs(fn)] if fn.frregs else [], [idaapi.frame_off_retaddr(fn)] if idaapi.get_frame_retsize(fn) else []) if fn else []
-        iterable = (next(v9members.at_offset(ti, moffset)) for moffset in iterable if v9members.has_offset(ti, moffset))
+        iterable = (next(v9members.at_offset(ti, 8 * moffset)) for moffset in iterable if v9members.has_offset(ti, 8 * moffset))
         specials = {interface.tinfo.member_identifier(mowner, mindex) for mowner, _, mindex, _ in iterable}
 
         # Collect the members that the slice is able to select. A gap is only
@@ -4216,14 +4216,14 @@ class v9members(object):
         iterable = utils.itermap(functools.partial(cls.by, ti), indices[::-1])
         iterable = ((mindex, v9member.packed(base + udm.offset, mowner, mindex)) for mowner, _, mindex, udm in iterable)
         iterable = (tuple(itertools.chain([mindex], packed)) for mindex, packed in iterable)
-        listable = [(mid, mname, mindex, moffset, msize) for mindex, mid, mname, mtype, (moffset, msize), mtypeinfo, mcomment in iterable if mid not in specials]
+        listable = [(mid, mname, mindex, mbitoffset, mbits) for mindex, mid, mname, mtype, (mbitoffset, mbits), mtypeinfo, mcomment in iterable if mid not in specials]
 
         # We got everything, so we can start lasking the disassembler to delete
         # each member from our list of indices. This list has been sorted and
         # reversed so that clearing an index won't change any of the other ones.
         count, failed = 0, {mkey for mkey in []}
-        for mid, mname, mindex, moffset, msize in listable:
-            mkey = mindex if is_union else moffset
+        for mid, mname, mindex, mbitoffset, mbits in listable:
+            mkey = mindex if is_union else mbitoffset - base
             if mkey not in members:
                 continue
 
@@ -4244,7 +4244,7 @@ class v9members(object):
             following = [] if is_union else [utd[index].offset for index in iterable]
 
             # Fetch the member index, and then we can go ahead and delete it.
-            location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(moffset)
+            location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(mbitoffset)
             ok = ti.del_udm(mindex)
 
             # Refresh the details again so that we can see where the following
@@ -4256,9 +4256,9 @@ class v9members(object):
             # then restore its offset by adding the space back in front of it.
             elif ok == idaapi.TERR_OK and following:
                 iterable = (index for index in builtins.range(mindex, utd.size()) if not utd[index].is_gap())
-                indices, offset = [index for index in iterable], following[0]
+                indices, bitoffset = [index for index in iterable], following[0]
                 index = indices[-len(following)] if len(following) <= len(indices) else utd.size()
-                delta = (offset - utd[index].offset) if index < utd.size() else 0
+                delta = (bitoffset - utd[index].offset) // 8 if index < utd.size() else 0
                 ok = ti.expand_udt(index, delta) if delta > 0 else idaapi.TERR_OK
 
             # If we couldn't delete it, then log a warning and track it.
@@ -4270,13 +4270,13 @@ class v9members(object):
 
             # If we succeeded, then we check to see if there's still a member
             # there. If there is, then we were lied to since it wasn't deleted.
-            elif not is_union and v9members.has_offset(ti, moffset - base) and not(next(cls.at_offset(ti, moffset - base))[-1].is_gap()):
+            elif not is_union and v9members.has_offset(ti, mbitoffset - base) and not(next(cls.at_offset(ti, mbitoffset - base))[-1].is_gap()):
                 logging.warning(u"{:s}.clear_slice({:#x}, {!s}{:s}) : Member \"{:s}\" ({:#x}) at {:s} of {:s} was not cleared.".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, utils.string.escape(mname, '"'), mid, location_description, type_description))
                 ok, _ = idaapi.TERR_OK, failed.add(mkey)
 
             # If we were successful, then it worked and we cleared the member.
             else:
-                count += 1
+                ok, count = idaapi.TERR_OK, count + 1
             continue
 
         # If there were no elements cleared, but some were selected then we log
@@ -4296,9 +4296,9 @@ class v9members(object):
         # If the number of elements cleared match what was selected, then we can
         # return everything that was cleared since we were successful.
         if is_union:
-            iterable = (members[mindex] for mindex, moffset, mid in selected if mindex in members)
+            iterable = (members[mindex] for mindex, _, _ in selected if mindex in members)
         else:
-            iterable = (members[moffset] for mindex, moffset, mid in selected if moffset in members)
+            iterable = (members[mbitoffset] for _, mbitoffset, _ in selected if mbitoffset in members)
 
         if len(selected) == count:
             return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
@@ -4306,22 +4306,22 @@ class v9members(object):
         # Figure out what we were supposed to clear so that we can identify
         # which members were actually successfully cleared.
         else:
-            iterable = (mindex for mindex, _, _ in selected) if is_union else (moffset for _, moffset, _ in selected)
+            iterable = (mindex for mindex, _, _ in selected) if is_union else (mbitoffset for _, mbitoffset, _ in selected)
             expected = {mkey for mkey in iterable if mkey in members}
 
         # Go through each selected member so that we can complain about those
         # that we failed to clear, which our loop tracked by offset or index.
         cleared = {mkey for mkey in []}
-        for mindex, moffset, mid in selected:
-            mkey = mindex if is_union else moffset
+        for mindex, mbitoffset, mid in selected:
+            mkey = mindex if is_union else mbitoffset
             if mkey not in members:
                 continue
 
-            mid, mname, _, _, _ = members[mkey]
+            mid, mname, _, _, _, _ = members[mkey]
 
             # Check if we failed to clear the membmer at its offset or index.
             if mkey in failed:
-                location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(base + moffset)
+                location_description = "index {:d}".format(mindex) if is_union else "offset {:+#x}".format(base + mbitoffset)
                 logging.debug(u"{:s}.clear_slice({:#x}, {!s}{:s}) : Unable to clear member \"{:s}\" at {:s} with id ({:#x}) in the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, utils.string.escape(mname, '"'), location_description, mid, type_description, sid))
 
             # Otherwise, it isn't one of our failures and it was cleared.
@@ -4332,7 +4332,7 @@ class v9members(object):
         # Now we can complain about the non-cleared members so that we can
         # complain about it, and then return the ones we did actaully clear.
         logging.warning(u"{:s}.clear_slice({:#x}, {!s}{:s}) : Unable to clear {:d} of {:s} in the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sid, slice, offset_description, len(expected) - len(cleared), "{:d} member".format(len(expected)) if len(expected) == 1 else "the expected {:d} members".format(len(expected)), type_description, sid))
-        iterable = (mindex for mindex, _, _ in selected) if is_union else (moffset for _, moffset, _ in selected)
+        iterable = (mindex for mindex, _, _ in selected) if is_union else (mbitoffset for _, mbitoffset, _ in selected)
         iterable = (members[mkey] for mkey in iterable if mkey in cleared)
         return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
 
