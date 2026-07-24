@@ -4529,8 +4529,8 @@ class v9members(object):
 
         # This slice assignment will be destructive, so we need to calculate the
         # original and new size (bytes) before figuring how to assign things.
-        iterable = (((offset, cls.by(mid) if interface.node.identifier(mid) else mid)) for offset, mid in selected)
-        iterable = ((packed if isinstance(packed, types.integer) else packed[-1].size) for offset, packed in iterable)
+        iterable = (((mbitoffset, cls.by(mid) if interface.node.identifier(mid) else mid)) for mbitoffset, mid in selected)
+        iterable = ((packed if isinstance(packed, types.integer) else packed[-1].size) for mbitoffset, packed in iterable)
         iterable = utils.itermap(operator.itemgetter(0), (divmod(integer, 8) for integer in iterable))
         oldsize, newsize = (interface.contiguous.size(members) for members in [iterable, newlayout])
 
@@ -4552,17 +4552,17 @@ class v9members(object):
         # data that we will be overwriting with our new layout. If the member is
         # a gap of empty space, then use it to simulate a packed member tuple.
         olditems = {}
-        for offset, mid in selected:
+        for mbitoffset, mid in selected:
             if union(ti) and interface.node.identifier(mid):
                 _, _, mindex, _ = cls.by(mid)
                 olditems[mindex] = v9member.packed(base, mid)
             elif interface.node.identifier(mid):
-                olditems[offset] = v9member.packed(base + offset, mid)
+                olditems[mbitoffset] = v9member.packed(base + mbitoffset, mid)
             elif isinstance(mid, types.tuple):
                 _, mindex, _ = mid
-                olditems[offset] = v9member.packed(base if union(ti) else base + offset, ti, mindex)
+                olditems[mbitoffset] = v9member.packed(base if union(ti) else base + mbitoffset, ti, mindex)
             else:
-                olditems[offset] = idaapi.BADADDR, '', (), interface.location_t(base + offset, mid), None, (True, '')
+                olditems[mbitoffset] = idaapi.BADADDR, '', (), interface.location_t(base + mbitoffset, mid), None, (True, '')
             continue
 
         # Gather the identifier of each index, and the selected identifiers. An
@@ -4908,7 +4908,7 @@ class v9members(object):
         count = utd.size()
 
         # Check if we're a union and the elements we deleted is not the same as
-        # what we expected. The `olditems` dict uses the offset as its key.
+        # what we expected. The `olditems` dict uses the bitoffset as its key.
         if union(ti) and deleted != expected:
             iterable = (cls.by(mid) for mindex, mid in selected if mindex in olditems if interface.node.identifier(mid) and v9member.has(mid))
             errors = {mindex : (mowner, mutd, mindex, udm) for mowner, mutd, mindex, udm in iterable}
@@ -4918,12 +4918,12 @@ class v9members(object):
             pass
 
         # Check if we're a regular structure and that what we deleted is not
-        # what we expected. The `olditems` dict uses the offset as its key.
+        # what we expected. The `olditems` dict uses the bitoffset as its key.
         elif deleted != expected:
-            errors = {offset : (next(v9members.at_offset(ti, offset)) if v9members.has_offset(ti, offset) else None) for offset in olditems}
-            for offset, mid in selected:
-                if errors.get(offset):
-                    logging.critical(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the selected {:s} from {:s} of {:s} for replacement.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, "member ({:#x})".format(mid) if interface.node.identifier(mid) else "member at index {:d}".format(mid[1]) if isinstance(mid, types.tuple) else "gap of size {:#x}".format(mid), "offset {:+#x}".format(base + offset), type_description))
+            errors = {mbitoffset : (next(v9members.at_offset(ti, mbitoffset)) if v9members.has_offset(ti, mbitoffset) else None) for mbitoffset in olditems}
+            for mbitoffset, mid in selected:
+                if errors.get(mbitoffset):
+                    logging.critical(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to remove the selected {:s} from {:s} of {:s} for replacement.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, "member ({:#x})".format(mid) if interface.node.identifier(mid) else "member at index {:d}".format(mid[1]) if isinstance(mid, types.tuple) else "gap of size {:#x}".format(mid), "offset {:+#x}".format(base + mbitoffset // 8), type_description))
                 continue
             pass
 
@@ -5028,16 +5028,20 @@ class v9members(object):
 
         # The very last thing we need to do is to update the type member with
         # its metadata such as comments, type information, name, etc.
-        for offset, item, packed, mid in results:
+        for mkey, item, packed, mid in results:
             tinfo, msize, tid, mcomments, mrepr = packed
             mowner, mutd, mindex, udm = cls.by(mid) if interface.node.identifier(mid) else mid
             mid = mid if isinstance(mid, types.integer) else interface.tinfo.member_identifier(mowner, mindex)
             mcommenttype, mcomment = mcomments
 
+            mbitoffset = mkey
+            quotient, remainder = divmod(mbitoffset, 8)
+            moffset = 1 + quotient if remainder else quotient
+
             # First we'll verify that the owner of the member matches the type
             # that is being updated. Skip it if it's not.
             if sid != interface.tinfo.identifier(mowner):
-                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : The {:s} ({:#x}) owning the member ({:#x}) at {:s} that is attempting to be removed does not actually belong to us ({:#x}) and will not have its type information copied.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, interface.tinfo.identifier(mowner), mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), sid))
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : The {:s} ({:#x}) owning the member ({:#x}) at {:s} that is attempting to be removed does not actually belong to us ({:#x}) and will not have its type information copied.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, type_description, interface.tinfo.identifier(mowner), mid, "index {:d}".format(mkey) if union(ti) else "offset {:+#x}".format(base + moffset), sid))
                 continue
 
             # If our type is a string, then we convert it to a `idaapi.tinfo_t`.
@@ -5050,19 +5054,19 @@ class v9members(object):
             if ok != idaapi.TERR_OK:
                 errname, errdesc = interface.tinfo.format_type_error(ok)
                 description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
-                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} type {!s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', interface.tinfo.quoted(tinfo), description))
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} type {!s} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(mkey) if union(ti) else "offset {:+#x}".format(base + moffset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', interface.tinfo.quoted(tinfo), description))
 
             ok = ti.set_udm_cmt(mindex, mcomment, not mcommenttype) if mcomment else idaapi.TERR_OK
             if ok != idaapi.TERR_OK:
                 errname, errdesc = interface.tinfo.format_type_error(ok)
                 description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
-                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} comment \"{:s}\" due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', utils.string.escape(mcomment, '"'), description))
+                logging.debug(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} comment \"{:s}\" due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(mkey) if union(ti) else "offset {:+#x}".format(base + moffset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', utils.string.escape(mcomment, '"'), description))
 
             ok = ti.set_udm_repr(mindex, mrepr) if mrepr else idaapi.TERR_OK
             if ok != idaapi.TERR_OK:
                 errname, errdesc = interface.tinfo.format_type_error(ok)
                 description = "{:s} ({:s})".format(errname, errdesc) if errname and errdesc else errname if errname else "({:d})".format(ok)
-                raise E.NotImplementedError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} representation {!r} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(offset) if union(ti) else "offset {:+#x}".format(base + offset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', mrepr, description))
+                raise E.NotImplementedError(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to update member ({:#x}) at {:s} of {:s} ({:#x}) with {:s} representation {!r} due to error {!s}.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, mid, "index {:d}".format(mkey) if union(ti) else "offset {:+#x}".format(base + moffset), type_description, sid, 'repeatable' if mcommenttype else 'non-repeatable', mrepr, description))
             continue
 
         # Finally, the very last thing we need to do is to update any references
@@ -5076,14 +5080,14 @@ class v9members(object):
         # Next we'll grab all the identifiers for the members that we just
         # added so that we can filter them and figure out where they moved to.
         name = naming.get(ti)
-        oldmembers = {id : (name, offset) for offset, (id, name, _, location, _, _) in olditems.items()}
-        newmembers = {id : (v9member.get_name(id), offset) for offset, _, packed, id in results if interface.node.identifier(id)}
+        oldmembers = {id : (name, mbitoffset) for mbitoffset, (id, name, _, mbitlocation, _, _) in olditems.items()}
+        newmembers = {id : (v9member.get_name(id), mbitoffset) for mbitoffset, _, packed, id in results if interface.node.identifier(id)}
         oldmembers[sid] = name, oldsize
         newmembers[sid] = name, interface.tinfo.size(ti)
 
         # If we shifted any of the old members, then add their references too.
         if delta > 0:
-            newmembers.update({id : (name, offset + delta) for id, (name, offset) in oldmembers.items()})
+            newmembers.update({id : (name, delta + mbitoffset // 8) for id, (name, mbitoffset) in oldmembers.items()})
 
         # Grab the references that we used to step the autoqueue so that we can
         # compare both the new and old references to see how they were applied.
@@ -5109,12 +5113,12 @@ class v9members(object):
         # were lost during our assignment.
         for ea in oldrefs - newrefs:
             old_ea = old[ea]
-            oldname, oldoffset = oldmembers[old[ea]]
-            logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Reference at address {:#x} that was referencing {:s} \"{:s}\" ({:+#x}) was lost during assignment.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, ea, 'structure' if old_ea == sid else 'field', utils.string.escape(oldname, '"'), oldoffset))
+            oldname, oldbitoffset = oldmembers[old[ea]]
+            logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Reference at address {:#x} that was referencing {:s} \"{:s}\" ({:+#x}) was lost during assignment.".format('.'.join([__name__, cls.__name__]), sid, slice_description, layout_description, offset_description, ea, 'structure' if old_ea == sid else 'field', utils.string.escape(oldname, '"'), oldbitoffset // 8))
 
         # We are finally fucking done and just need to return everything that we
         # had removed from the structure type.
-        iterable = (olditems[offset] for offset, _ in selected if offset in olditems)
+        iterable = (olditems[mbitoffset] for mbitoffset, _ in selected if mbitoffset in olditems)
         return [(mname, mtype, mlocation, mtypeinfo, mcomments) for mid, mname, mtype, mlocation, mtypeinfo, mcomments in iterable]
 
 class members(object):
