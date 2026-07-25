@@ -4300,7 +4300,7 @@ class v9members(object):
             sizes = [udm.size for _, udm in selected]
             iterable = [(mindex, identified[mindex]) for mindex, udm in selected]
             if sizes:
-                return min(sizes), max(sizes), [(moffset, mid) for moffset, mid in iterable]
+                return min(sizes), max(sizes), [(mindex, mid) for mindex, mid in iterable]
             return 0, 0, []
 
         # Otherwise, we need to figure out the start and end offsets.
