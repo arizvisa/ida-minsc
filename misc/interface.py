@@ -8813,12 +8813,16 @@ class tinfo(object):
         '''Return the identifier for the specified `type` from the current type library.'''
         type_description = "{:d}".format(type) if isinstance(type, internal.types.integer) else "{!r}".format("{!s}".format(type)) if isinstance(type, idaapi.tinfo_t) else "{!r}".format(type)
 
-        # First figure out what argument type we were given and pre-assign all
-        # of the information required in order to check it out.
+        # We need to figure out how to get a type based on what we're given. So,
+        # integers are used as ordinals, strings require just a named reference,
+        # and everything other than frames needs to be concretized. Frames get
+        # to keep their ordinals since removing them causes it to act fucked.
         if isinstance(type, internal.types.integer):
             ok, tinfo, ordinal, name = True, cls.for_ordinal(type), type, ''
         elif isinstance(type, internal.types.string):
             ok, tinfo, ordinal, name = True, cls.for_name(type), 0, type
+        elif isinstance(type, idaapi.tinfo_t) and internal.structure.frame(type):
+            ok, tinfo, ordinal, name = True, cls.copy(type), type.get_ordinal(), ''
         elif isinstance(type, idaapi.tinfo_t) and type.get_ordinal():
             ok, tinfo, ordinal, name = True, cls.concretize(type), type.get_ordinal(), ''
         elif isinstance(type, idaapi.tinfo_t):
@@ -8833,7 +8837,7 @@ class tinfo(object):
 
         # A type that isn't in the local types has no id, and asking for one
         # would add one. So instead we return `idaapi.BADADDR` to avoid that.
-        elif ok and not any(always) and not cls.has_ordinal(ordinal) and not cls.has_name(name):
+        elif isinstance(type, idaapi.tinfo_t) and not any(always) and not internal.structure.frame(type) and not cls.has_ordinal(ordinal) and not cls.has_name(name):
             return idaapi.BADADDR
 
         # If we were given a structure or a member type, then we can extract it.
