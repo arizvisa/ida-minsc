@@ -8905,12 +8905,16 @@ class tinfo(object):
         type_description = "{:d}".format(type) if isinstance(type, internal.types.integer) else "{!r}".format("{!s}".format(type)) if isinstance(type, idaapi.tinfo_t) else "{!r}".format(type)
         default = cls.library()
 
-        # First figure out what argument type we were given and pre-assign all
-        # of the information required in order to check it out.
+        # We need to figure out how to get a type based on what we're given. So,
+        # integers are used as ordinals, strings require just a named reference,
+        # and everything other than frames needs to be concretized. Frames get
+        # to keep their ordinals since removing them causes it to act fucked.
         if isinstance(type, internal.types.integer):
             ok, tinfo, ordinal, name = True, cls.for_ordinal(type), type, ''
         elif isinstance(type, internal.types.string):
             ok, tinfo, ordinal, name = True, cls.for_name(type), 0, type
+        elif isinstance(type, idaapi.tinfo_t) and internal.structure.frame(type):
+            ok, tinfo, ordinal, name = True, cls.copy(type), type.get_ordinal(), ''
         elif isinstance(type, idaapi.tinfo_t) and type.get_ordinal():
             ok, tinfo, ordinal, name = True, cls.concretize(type), type.get_ordinal(), ''
         elif isinstance(type, idaapi.tinfo_t):
@@ -8920,18 +8924,18 @@ class tinfo(object):
             ok, tinfo, ordinal, name = False, None, 0, ''
 
         # If we couldn't get the type using what we were given, then we abort.
-        til = cls.library(tinfo)
+        til, frame = cls.library(tinfo), internal.structure.frame(type)
         if ok and not tinfo:
             raise internal.exceptions.ItemNotFoundError(u"{:s}.identifier({!s}{:s}) : Unable to find the specified type within the current local types library.".format('.'.join([__name__, cls.__name__]), type_description, ", {!s}".format(*always) if always else ''))
 
         # A type that is from a base library has no id, and asking for one would
         # add it. So we return `idaapi.BADADDR` instead to avoid its creation.
-        elif ok and not any(always) and default.this != til.this:
+        elif isinstance(type, idaapi.tinfo_t) and not any(always) and not frame and default.this != til.this:
             return idaapi.BADADDR
 
         # A type that isn't in the local types has no id, and asking for one
         # would add one. So instead we return `idaapi.BADADDR` to avoid that.
-        elif ok and not any(always) and not cls.has_ordinal(ordinal) and not cls.has_name(name):
+        elif isinstance(type, idaapi.tinfo_t) and not any(always) and not frame and not cls.has_ordinal(ordinal) and not cls.has_name(name):
             return idaapi.BADADDR
 
         # If we were given a structure or a member type, then we can extract it.
