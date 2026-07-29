@@ -88,6 +88,30 @@ def by_identifier(identifier):
     '''Return the structure at the specified `identifier` from the database.'''
     return by_index_or_identifier(identifier)
 
+def by_name(name):
+    '''Return the structure with the specified `name` from the database.'''
+    string = utils.string.to(name)
+
+    # the structures and unions with the name in each base library. we only
+    # search them if needed, using each library so that the type stays in it.
+    til = interface.tinfo.library()
+    bases = ((til.base(index), idaapi.tinfo_t()) for index in builtins.range(til.nbases))
+    structures = (ti for base, ti in bases if ti.get_named_type(base, string) and ti.is_udt() and not ti.is_typedef())
+
+    # try and find the structure id according to its name. if we couldn't find
+    # it, then we check the base type libraries for the structure instead.
+    if idaapi.__version__ < 8.5:
+        sid = idaapi.get_struc_id(string)
+        return next(structures, None) if sid == idaapi.BADADDR else idaapi.get_struc(sid)
+
+    # otherwise we return a type that references the ordinal, aborting if it's
+    # not a structure. if there's no type, then we check the base libraries.
+    ordinal = interface.tinfo.by_name(name)
+    tinfo = interface.tinfo.for_ordinal(ordinal)
+    if tinfo and not tinfo.is_udt():
+        raise E.StructureNotFoundError(u"{:s}.by_name(\"{:s}\") : The type for the specified ordinal ({:d}) is not a structure or union.".format(__name__, utils.string.escape(name, '"'), ordinal))
+    return tinfo or next(structures, None)
+
 def union(type):
     '''Return whether the structure in `type` is defined as a union.'''
     ti, SF_UNION = idaapi.tinfo_t(), getattr(idaapi, 'SF_UNION', 0x2)
