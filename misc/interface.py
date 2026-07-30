@@ -4987,6 +4987,55 @@ class address(object):
         return ok
 
     @classmethod
+    @contextlib.contextmanager
+    def preserve_typeinfo(cls):
+        '''Return a context manager that yields a dictionary with the original type information of each address being changed and restores it on exit.'''
+        import hook
+        AFL_TYPE_GUESSED = getattr(idaapi, 'AFL_TYPE_GUESSED', 0xC2000000)
+
+        # Verify that we can actually add the hook we require. Otherwise, we
+        # throw an exception because this context manager can't do anything.
+        if 'changing_ti' not in hook.idb.available:
+            raise internal.exceptions.UnsupportedVersion(u"{:s}.preserve_typeinfo() : Unable to preserve the type information due to your version of the disassembler ({!s}) not having the \"{:s}\" notification.".format('.'.join([__name__, cls.__name__]), idaapi.__version__, 'changing_ti'))
+        elif 'changing_ti' in hook.idb.disabled:
+            raise internal.exceptions.DisassemblerError(u"{:s}.preserve_typeinfo() : Unable to preserve the type information due to the \"{:s}\" notification being disabled.".format('.'.join([__name__, cls.__name__]), 'changing_ti'))
+
+        # Define a closure that tracks the type information applied to a
+        # specific address before it changes. We try to preserve everything.
+        original, mask = {}, idaapi.AFL_RETFP | AFL_TYPE_GUESSED
+        def changing_ti(ea, new_type, new_fnames):
+            '''Store the type information and flags for the address `ea` if it's being changed.'''
+            ti, aflags = idaapi.tinfo_t(), node.aflags(ea, mask)
+            if ea in original:
+                return
+            elif node.identifier(ea):
+                return
+            elif idaapi.get_tinfo(ti, ea):
+                original[ea] = ti, aflags
+            else:
+                original[ea] = None, aflags & idaapi.AFL_RETFP
+            return
+
+        # Attach our closure for capturing type information, and then yield what
+        # a reference of our stash to the caller so that they can track it.
+        hook.idb.add('changing_ti', changing_ti, -1000)
+        try:
+            yield original
+
+        # When the caller's done, we go ahead and put everything back. If we
+        # couldn't restore it, then just cry to the user about what happened.
+        finally:
+            hook.idb.discard('changing_ti', changing_ti)
+            for ea, (ti, aflags) in original.items():
+                if ti is None:
+                    idaapi.del_tinfo(ea)
+                elif not idaapi.set_tinfo(ea, ti):
+                    logging.fatal(u"{:s}.preserve_typeinfo() : Unable to restore the original type information ({!s}) for the item at address {:#x}.".format('.'.join([__name__, cls.__name__]), ti, ea))
+                node.aflags(ea, mask, aflags)
+            pass
+        return
+
+    @classmethod
     def read(cls, ea, size):
         '''Read `size` number of bytes from the database at address `ea` and return them.'''
         if idaapi.__version__ < 7.0:
