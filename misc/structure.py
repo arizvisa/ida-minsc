@@ -4758,26 +4758,32 @@ class v9members(object):
 
             # If it's one of the member or structure types, then we can extract.
             elif hasattr(idaapi, 'member_t') and isinstance(item, membertypes):
-                mptr = item if isinstance(item, idaapi.member_t) else item.ptr
-                mtype = member.get_typeinfo(mptr)
-                regcmt, rptcmt = member.get_comment(mptr, repeatable=False), member.get_comment(mptr, repeatable=True)
+                mid = item.id
+                owner = item.parent if isinstance(item, member_t) else item
+                if isinstance(getattr(owner, 'ptr', owner), idaapi.tinfo_t):
+                    namespace, mptr = v9member, [mid] if interface.node.identifier(mid) else [owner.ptr, item.index]
+                else:
+                    namespace, mptr = member, [getattr(item, 'ptr', item)]
+                mtype = namespace.get_typeinfo(*mptr)
+                regcmt, rptcmt = namespace.get_comment(*mptr, False), namespace.get_comment(*mptr, True)
                 mcomments = (True, rptcmt) if rptcmt else (False, regcmt)
-                _, _, _, udm = cls.by(mid) if namespace is v9member else (owner, -1, None)
+                _, _, udm = cls.by(*mptr) if namespace is v9member else (owner, -1, None)
                 mtype, _ = divmod(udm.size, 8) if udm and udm.is_gap() else (mtype, 0)
 
             elif hasattr(idaapi, 'struc_t') and isinstance(item, (structuretypes, members_t)):
-                owner = item.owner if isinstance(item, idaapi.member_t) else item
+                owner = item.owner if isinstance(item, members_t) else item
                 sptr = owner if isinstance(owner, idaapi.struc_t) else owner.ptr
-                mtype = address.type(sptr.id)
+                mtype = address.type(interface.tinfo.identifier(sptr) if isinstance(sptr, idaapi.tinfo_t) else sptr.id)
                 regcmt, rptcmt = comment.get(sptr, repeatable=False), comment.get(sptr, repeatable=True)
                 mcomments = (True, rptcmt) if rptcmt else (False, regcmt)
 
             # If it's one of our custom classes, then extract the type from it.
             elif isinstance(item, member_t):
                 mtype, mid = item.typeinfo, item.id
-                _, _, _, udm = cls.by(mid)
+                margs = [mid] if interface.node.identifier(mid) else [item.parent.ptr, item.index]
+                _, _, udm = cls.by(*margs)
                 regcmt = udm.is_regcmt()
-                mcomments = not(regcmt), v9member.get_comment(mid)
+                mcomments = not(regcmt), v9member.get_comment(*margs)
                 mtype, _ = divmod(udm.size, 8) if udm.is_gap() else (mtype, 0)
 
             elif isinstance(item, (structure_t, members_t)):
@@ -4900,9 +4906,9 @@ class v9members(object):
 
             elif isinstance(item, member_t):
                 mowner, _, mindex, udm = cls.by(item.id) if interface.node.identifier(item.id) else cls.by_index(item.parent.ptr, item.index)
-                mname = '' if udm.is_special_member() else newnames[offset]
+                mname = '' if hasattr(udm, 'is_special_member') and udm.is_special_member() else newnames[offset]
                 originalname = mname or member.default_name(sid, None, offset)
-                orginal[offset] = newnames[offset] = originalname
+                original[offset] = newnames[offset] = originalname
                 candidates.setdefault(mname, []).append(offset)
 
             # Check if the item is non-anonymous type by checking against an
