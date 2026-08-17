@@ -1720,16 +1720,19 @@ class variable(object):
             locator = variable
 
         # use the function and locator to get the variable and any indexed tags.
+        # we need to be careful with `default_name`, because it's executing in
+        # linear time due to variables being suffixed with their index.
         lvar = variables.get(function, locator)
         available = internal.tags.reference.hexvariable.get(locator, target=function)
+        default = cls.default_name(function, locator)
 
-        # if the `lvar_t.has_user_name` property is set, then we're good to go.
-        if lvar.has_user_name:
-            return True
+        # if we were given too much "name", then raise an exception.
+        if len(name) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.has_user_name({!r}, {!r}{:s}) : Unable to check the name of the specified variable due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), function, variable, ''.join(", {!r}".format(item) for item in name), len(name)))
 
-        # FIXME: we need a way to check if the name returned is default or not.
+        # if the name is default, then we don't have a user-specified name.
         [realname] = name if name else [utils.string.of(lvar.name)]
-        return False
+        return False if realname == default else True
 
     @classmethod
     def has_user_type(cls, function, variable, *type):
