@@ -1859,6 +1859,10 @@ class member(object):
             raise E.MemberNotFoundError(u"{:s}.set_type({:#x}, {!r}{:s}) : Unable to find the member with the specified identifier ({:#x}) after assigning its type.".format('.'.join([__name__, cls.__name__]), mid, "{!s}".format(type), ", {:#x}".format(*map(int, offset)) if offset else '', mid))
         mptr, fullname, sptr = packed
 
+        # Now we can completely remove the type from the member.
+        if not cls.remove_typeinfo(mptr):
+            logging.debug(u"{:s}.set_type({:#x}, {!r}{:s}) : Skipping the removal of a type from the specified {:s} member \"{:s}\" ({:#x}) due to it being unavailable.".format('.'.join([__name__, cls.__name__]), mptr.id, "{!s}".format(type), ", {:#x}".format(*map(int, offset)) if offset else '', 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', utils.string.escape(utils.string.of(fullname), '"'), mptr.id))
+
         # XXX: On older versions of the disassembler, the structure might not have been "saved" and
         #      required us to race the member out of the database and re-verify.. To be fair, it
         #      only happened when modifying in bulk. However, we're now avoiding that entirely.
