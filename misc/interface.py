@@ -7667,13 +7667,9 @@ class strpath(object):
         iterable = ((ti if Fhas_type_identifier(ti, sid) else None, sptr, sid, getattr(mptr, 'id', mptr)) for ti, sptr, sid, mptr in iterable)
 
         members = []
-        for ti, sptr, mid in iterable:
-            if hasattr(sptr, 'props') and internal.structure.union(sptr):
+        for ti, sptr, sid, mid in iterable:
+            if internal.structure.union(sptr):
                 members.append(mid)
-            elif ti and ti.is_union():
-                members.append(mid)
-            else:
-                pass
             continue
         return identifiers + members
 
