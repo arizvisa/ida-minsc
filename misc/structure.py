@@ -4019,7 +4019,7 @@ class v9members(object):
 
         # If we didn't return anything at all, then use the nearest member.
         if not count:
-            choice = cls.nearest(sptr, offset, **withgaps)
+            choice = cls.nearest(type, offset, **withgaps)
             mowner, mindex, mptr = choice
             index, remainder = v9member.at(mowner, mindex, offset)
             melement = v9member.element(mowner, mindex)
