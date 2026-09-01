@@ -5380,8 +5380,8 @@ class localtypesmonitor_84(object):
         state = __import__('hook').localtypesmonitor
         if offset:
             [moffset] = offset
-            return not internal.structure.v9member.has_name(state.get_type(ordinal), mindex, name=name, offset=moffset)
-        return not internal.structure.v9member.has_name(state.get_type(ordinal), mindex, name=name)
+            return not internal.structure.v9member.has_name(state.get_type(ordinal), mindex, name, offset=moffset)
+        return not internal.structure.v9member.has_name(state.get_type(ordinal), mindex, name)
 
     @classmethod
     def enable_tracking(cls, *atype):
