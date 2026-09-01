@@ -16331,10 +16331,18 @@ class name(object):
             ti, id = None, int(ea)
         elif isinstance(ea, idaapi.tinfo_t):
             ti, id = tinfo.copy(ea), tinfo.identifier(ea)
+        elif isinstance(ea, internal.types.integer) and internal.structure.has_member(ea):
+            if hasattr(idaapi, 'get_member_by_id') and idaapi.get_member_by_id(ea):
+                mowner, mindex, mptr = internal.structure.members.by_identifier(None, ea)
+                return internal.structure.member.default_name(mowner, mptr, *[ordinal['ordinal']] if 'ordinal' in ordinal else [])
+            return internal.structure.v9member.default_name(ea, *[ordinal['ordinal']] if 'ordinal' in ordinal else [])
         elif isinstance(ea, internal.types.integer) and node.identifier(ea) and Fhas_type_identifier(ea):
             ti, id = ti if hasattr(ti, 'get_type_by_tid') else idaapi.get_struc(ea), ea
-        elif isinstance(ea, internal.structure.structure_t):
-            ti, id = ea.ptr, ea.id
+        elif isinstance(ea, (internal.structure.structure_t, internal.structure.membertypes)):
+            sptr, id = getattr(ea, 'ptr', ea), ea.id
+            if isinstance(sptr, internal.structure.membertypes):
+                return cls.default(id, **ordinal)       # recurse with a member identifier.
+            ti = sptr
         elif hasattr(idaapi, 'struc_t') and isinstance(ea, idaapi.struc_t):
             ti, id = ea, ea.id
         elif hasattr(idaapi, 'get_struc') and isinstance(ea, internal.types.integer) and node.identifier(ea):
