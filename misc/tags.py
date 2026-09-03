@@ -3822,9 +3822,6 @@ class reference_v1(object):
             position, count = internal.tagindex.structure.decrement(sid, name) if internal.tagindex.tags.has(name) else (0, 0)
             return count
         @classmethod
-        def get(cls, sid):
-            return internal.tagindex.structure.get(sid)
-        @classmethod
         def count(cls, sid):
             return len(cls.get(sid))
         @classmethod
@@ -3857,9 +3854,6 @@ class reference_v1(object):
         def decrement(cls, mid, name):
             position, count = internal.tagindex.members.decrement(mid, name) if internal.tagindex.tags.has(name) else (0, 0)
             return count
-        @classmethod
-        def get(cls, mid):
-            return internal.tagindex.members.get(mid)
         @classmethod
         def count(cls, mid):
             return len(cls.get(mid))
