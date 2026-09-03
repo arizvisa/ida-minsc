@@ -2541,7 +2541,7 @@ class structure(object):
     """
 
     @classmethod
-    def get(cls, sptr):
+    def get(cls, sptr, *keys):
         '''Return a dictionary containing the tags for the structure `sptr`.'''
         repeatable, sid = True, sptr
         sptr = idaapi.get_struc(int(sid)) if isinstance(sid, internal.types.integer) else sid
@@ -2565,12 +2565,15 @@ class structure(object):
         [res.update(d) for d in ([d1, d2] if repeatable else [d2, d1])]
 
         # Now we need to add implicit tags which are related to the structure.
-        available = {key for key in []} if sptr.id == idaapi.BADADDR else reference.structure.get(sptr.id)
         is_frame, is_union = internal.structure.frame(sptr), internal.structure.union(sptr)
+        requested = {key for key in keys}
+        available = {key for key in []} if sptr.id == idaapi.BADADDR else reference.structure.get(sptr.id)
+        available.add('__ea__') if is_frame and interface.function.by_frame(sptr) else available
+        selected = requested or available
 
         # If we have the implicit name tagged, then add it to the dictionary.
         name = utils.string.of(idaapi.get_struc_name(sptr.id))
-        if name and '__name__' in available:
+        if name and '__name__' in selected:
             res.setdefault('__name__', name)
 
         # If it's a frame, then try to grab it and assign some default tags.
@@ -2578,32 +2581,34 @@ class structure(object):
             ea = interface.range.start(interface.function.by_frame(sptr))
             ea != idaapi.BADADDR and res.setdefault('__ea__', ea)
             typename = name if name else "{:X}".format(ea)
-            res.setdefault('__typeinfo__', typename) if '__typeinfo__' in available else ()
+            res.setdefault('__typeinfo__', typename) if '__typeinfo__' in selected else ()
 
         # Now we need to add the tag for the implicit type if it was applied.
-        elif '__typeinfo__' in available and internal.structure.has(sptr.id):
+        elif '__typeinfo__' in selected and internal.structure.has(sptr.id):
             ti = interface.address.typeinfo(sptr.id)
             ti_s = idaapi.print_tinfo('', 0, 0, 0, ti, '', '')
             res.setdefault('__typeinfo__', ti_s)
 
         # If we didn't find a structure, union, or frame...then try the ordinal.
-        elif '__typeinfo__' in available and sptr.ordinal > 0 and interface.tinfo.has_ordinal(sptr.ordinal):
+        elif '__typeinfo__' in selected and sptr.ordinal > 0 and interface.tinfo.has_ordinal(sptr.ordinal):
             ti = interface.tinfo.for_ordinal(sptr.ordinal)
             ti_s = idaapi.print_tinfo('', 0, 0, 0, ti, '', '')
             res.setdefault('__typeinfo__', ti_s)
 
         # If we couldn't use the ordinal, then go ahead and try the name.
-        elif '__typeinfo__' in available and interface.tinfo.has_name(name):
+        elif '__typeinfo__' in selected and interface.tinfo.has_name(name):
             ti = interface.tinfo.for_name(name)
             ti_s = idaapi.print_tinfo('', 0, 0, 0, ti, '', '')
             res.setdefault('__typeinfo__', ti_s)
 
         # Otherwise, the type is not in the type library. So we synthesize it.
-        elif '__typeinfo__' in available:
+        elif '__typeinfo__' in selected:
             format = "union {:s}".format if is_union else "struct {:s}".format
             res.setdefault('__typeinfo__', format(name))
 
-        return res
+        included = {key for key in res}
+        decoded = requested or included
+        return {key : res[key] for key in decoded & included}
 
     @classmethod
     def set(cls, sptr, key, value):
@@ -2618,7 +2623,7 @@ class structure(object):
         # Before we apply the chosen tag to a comment, we need to check if the
         # user is updating an implicit tag and selecting the correct one.
         elif key == '__name__':
-            tags, res = cls.get(sptr), internal.structure.naming.set(sptr, value)
+            tags, res = cls.get(sptr, key), internal.structure.naming.set(sptr, value)
             return tags.pop(key, None)
 
         # If it's a frame, we can't modify any other implicit tags.
@@ -2626,7 +2631,7 @@ class structure(object):
             pass
 
         elif key == '__typeinfo__':
-            tags = cls.get(sptr)
+            tags = cls.get(sptr, key)
             if sptr.id != idaapi.BADADDR and '__typeinfo__' not in reference.structure.get(sptr.id):
                 res = reference.structure.increment(sptr.id, '__typeinfo__')
             return tags.pop(key, None)
@@ -2670,7 +2675,7 @@ class structure(object):
 
         # We need to first check if an implicit tag is being removed.
         elif key == '__name__':
-            tags, original = cls.get(sptr), internal.structure.naming.remove(sptr)
+            tags, original = cls.get(sptr, key), internal.structure.naming.remove(sptr)
             return tags.pop(key, None)
 
         # If it's a frame, then quit since we can't set any other implicit tags.
@@ -2678,7 +2683,7 @@ class structure(object):
             pass
 
         elif key == '__typeinfo__':
-            tags = cls.get(sptr)
+            tags = cls.get(sptr, key)
             if sptr.id != idaapi.BADADDR and '__typeinfo__' in reference.structure.get(sptr.id):
                 res = reference.structure.decrement(sptr.id, '__typeinfo__')
             return tags.pop(key, None)
