@@ -285,7 +285,7 @@ class typemap(object):
         idaapi.BTMT_FLOAT | idaapi.BT_FLOAT: (float, 4),
         idaapi.BTMT_DOUBLE | idaapi.BT_FLOAT: (float, 8),
         idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT: None,
-        idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT: (float, 10),
+        idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT: None,
     }
 
     typeinfo_strings = {
@@ -336,7 +336,7 @@ class typemap(object):
         idaapi.BTMT_FLOAT | idaapi.BT_FLOAT: (int, 4),
         idaapi.BTMT_DOUBLE | idaapi.BT_FLOAT: (int, 8),
         idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT: None,
-        idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT: (int, 10),
+        idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT: None,
 
         # FIXME: we don't have a way of supporting the __int128, __m256, and
         #        __m512 integer types since the disassembler uses them as
@@ -411,9 +411,11 @@ class typemap(object):
             typemap.typeinfo_booleans[idaapi.BTMT_BOOL8 | idaapi.BT_BOOL] = bool, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL8 | idaapi.BT_BOOL))
             typemap.typeinfo_integers[idaapi.BTMT_BOOL8 | idaapi.BT_BOOL] = int, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL8 | idaapi.BT_BOOL))
 
-        # Figure out the default size for a long double.
+        # Figure out the default size for a long double and special float.
         typemap.typeinfo_floats[idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT))
         typemap.typeinfo_integers[idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT))
+        typemap.typeinfo_floats[idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT))
+        typemap.typeinfo_integers[idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT))
 
         # Now we go ahead and create the inverted tables that will be used to
         # look up the data type information using a pythonic type. To start out,
