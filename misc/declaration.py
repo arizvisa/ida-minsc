@@ -900,6 +900,426 @@ class extract(object):
             continue
         return start, start
 
+    # the modifiers that precede the pointer that they modify, the qualifiers
+    # that follow a pointer, and the qualifiers that follow a parameter list.
+    __declarator_modifiers = frozenset({'near', 'far', 'huge'})
+    __declarator_qualifiers = frozenset({'const', 'volatile', '__restrict', 'restrict', '__unaligned', '__ptr64', '__ptr32', '__sptr', '__uptr'})
+    __declarator_function_qualifiers = frozenset({'const', 'volatile', 'noexcept', 'throw', '__ptr64', '__ptr32', '__restrict', '__unaligned', 'restrict'})
+    __declarator_conventions = frozenset({'__cdecl', '__stdcall', '__thiscall', '__fastcall', '__pascal', '__vectorcall', '__regcall', '__saveregs', '__clrcall', '__eabi'})
+    __declarator_glyphs = frozenset({'*', '&', '&&'})
+    __declarator_groups = frozenset({'()', '[]', '<>', '{}', "`'"})
+    __declarator_pointee = frozenset({'const', 'volatile'})
+    __declarator_callables = frozenset({'decltype', 'typeof', '__typeof', '__typeof__', 'sizeof', 'alignof', '__alignof', '__alignof__', '__declspec', '__attribute__', 'throw', 'noexcept'})
+
+    @classmethod
+    def __declarator_operator_names(cls, tree, string, level, range=None):
+        '''Use the given `string` and `tree` to return the range of each operator name at the specified `level` within the given `range`.'''
+        start, stop = range if range and isinstance(range, types.tuple) else (0, len(string))
+
+        # if we found an operator, then isolate its branch.
+        if 'operator' in string[start : stop]:
+            substring, subtree = nested.subrange(string, tree, range, level)
+        else:
+            return []
+
+        # each is found after the previous with it ending at the parameters.
+        ranges, resume = [], 0
+        while resume < len(substring):
+            left, right = cls.operator(subtree, substring, (resume, len(substring)))
+            if not (resume <= left < right):
+                break
+            ranges.append((start + left, start + right))
+            resume = right
+        return ranges
+
+    @classmethod
+    def level(cls, tree, string, range=None, index=None):
+        '''Use the specified `tree` with `range` to return the selection from one level of a declarator from the given `string` for the group at `index`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        names = cls.__declarator_operator_names(tree, string, index, (start, stop))
+        segments = [(left, right) for left, right in tree.get(index, []) if start <= left and right <= stop]
+        for nleft, nright in names:
+            remaining = []
+            for left, right in segments:
+                if left < nleft or nright < right:
+                    remaining.append((left, right))
+                continue
+            segments = remaining
+        return (start, stop), sorted(segments)
+
+    @classmethod
+    def tokens(cls, string, range, segments):
+        '''Use the specified `range` and `segments` to return the range of each token from the given `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # every gap between a segment is a word that can be either a group, a
+        # glyph, a separator, or the whitespace that is not a token.
+        result = []
+        for left, right in token.segments((start, stop), segments):
+            [(pleft, pright)] = result[-1:] if result else [(left, left)]
+            if not string[left : right].strip():
+                pass
+            elif string[left : right] == '&' and string[pleft : pright] == '&' and pright == left:
+                result[-1:] = [(pleft, right)]
+            else:
+                result.append((left, right))
+            continue
+        return result
+
+    @classmethod
+    def __declarator_kind(cls, string, tokens, index):
+        '''Return the kind of the token at `index` of the `tokens` in `string`.'''
+        if not(0 <= index < len(tokens)):
+            return ''
+        left, right = tokens[index]
+        text = string[left : right]
+        pair, unbracketed = text[:+1] + text[-1:], text[+1 : -1]
+        if len(text) >= 2 and pair in cls.__declarator_groups:
+            split = unbracketed.split()
+            if pair == '[]' and split[:1] == ['clone']:
+                return 'word'
+            return pair
+        elif text in {'*', '&', '&&', '::', ','}:
+            return text
+        return 'word'
+
+    @classmethod
+    def __declarator_member(cls, string, tokens, index):
+        '''Return the range of the host, the glyph, and the next index when the specified `tokens` start a member pointer.'''
+        cursor, count = index, len(tokens)
+        while cursor < count:
+            left, right = tokens[cursor]
+            [(_, previous)] = tokens[cursor - 1 : cursor] if cursor > index else [(left, left)]
+            kind, following = (cls.__declarator_kind(string, tokens, item) for item in [cursor, cursor + 1])
+            [(ltail, rtail)] = tokens[cursor + 1 : cursor + 2] if cursor + 1 < count else [(-1, -1)]
+            if kind not in {'word', '::', '<>', "`'"}:
+                return ()
+            elif previous != left:
+                return ()
+            elif kind == '::' and following == '*' and ltail == right:
+                [(point, _)] = tokens[index : index + 1]
+                host = (point if cursor > index else left, left)
+                return host, (left, rtail), cursor + 2
+            cursor += 1
+        return ()
+
+    @classmethod
+    def __declarator_modifier(cls, string, tokens, index, modifiers):
+        '''Return whether the token at the `index` of the specified `tokens` is one of the `modifiers` for the pointer operator that follows it.'''
+        kind = cls.__declarator_kind(string, tokens, index)
+        [(left, right)] = tokens[index : index + 1] if kind else [(0, 0)]
+        if kind == 'word' and string[left : right] in modifiers:
+            if cls.__declarator_kind(string, tokens, index + 1) in cls.__declarator_glyphs:
+                return True
+            elif cls.__declarator_member(string, tokens, index + 1):
+                return True
+            return False
+        return False
+
+    @classmethod
+    def __declarator_cuddled(cls, string, tokens, index):
+        '''Return whether the group at `index` of `tokens` belongs to a name instead of a declarator, which is the argument of a word such as "decltype", or the parameters of a function that a "::" follows, since that function is the scope of a local entity.'''
+        start, stop = tokens[index]
+        kind = cls.__declarator_kind(string, tokens, index - 1)
+        [(tleft, tright)] = tokens[index - 1 : index] if index > 0 else [(-1, -1)]
+
+        # a function that is the scope of a local entity is followed by "::".
+        following = index + 1
+        while following < len(tokens):
+            ikind = cls.__declarator_kind(string, tokens, following)
+            left, right = tokens[following]
+            if ikind in {'&', '&&'}:
+                following += 1
+            elif ikind == 'word' and string[left : right] in cls.__declarator_qualifiers:
+                following += 1
+            else:
+                break
+            continue
+
+        # otherwise, the group is cuddled to a word that takes an argument.
+        if cls.__declarator_kind(string, tokens, following) == '::':
+            return True
+        return tright == start and kind == 'word' and string[tleft : tright] in cls.__declarator_callables
+
+    @classmethod
+    def __declarator_upcoming(cls, string, tokens, index):
+        '''Return the kind of the first `tokens` from `index` that is not a cv-qualifier.'''
+        for cursor, (left, right) in enumerate(tokens[index:], index):
+            kind = cls.__declarator_kind(string, tokens, cursor)
+            if kind != 'word':
+                return kind
+            elif string[left : right] not in cls.__declarator_qualifiers:
+                return kind
+            continue
+        return ''
+
+    @classmethod
+    def __declarator_start(cls, string, tokens, prefixed):
+        '''Return the index of the first declarator token from the top level `tokens` anchored in the `prefixed` Itanium style.'''
+        cores, parameters = [], {item for item in []}
+        for index, _ in enumerate(tokens):
+            kind, following = (cls.__declarator_kind(string, tokens, item) for item in [index, index + 1])
+            if index in parameters:
+                continue
+            elif kind == '()' and following in {'()', '[]'} and not cls.__declarator_cuddled(string, tokens, index):
+                cores.append(index)
+                parameters |= {index + 1} if following == '()' else {item for item in []}
+            continue
+
+        # the core that the declarator is anchored at depends on the style.
+        if prefixed:
+            [anchor] = cores[-1:] if cores else [-1]
+        else:
+            [anchor] = cores[:1] if cores else [-1]
+
+        # the declarator starts at a pointer operator, at a member pointer, or
+        # at a group that is not cuddled to its own name.
+        first = len(tokens)
+        for index, _ in enumerate(tokens):
+            kind = cls.__declarator_kind(string, tokens, index)
+            if kind in cls.__declarator_glyphs:
+                first = index if index > anchor else anchor
+                break
+            elif cls.__declarator_modifier(string, tokens, index, cls.__declarator_modifiers):
+                first = index if index > anchor else anchor
+                break
+            elif cls.__declarator_member(string, tokens, index):
+                first = index if index > anchor else anchor
+                break
+            elif kind == '()' and not cls.__declarator_cuddled(string, tokens, index):
+                first = anchor if anchor >= 0 else index
+                break
+            elif kind == '[]' and index > 0:
+                first = anchor if 0 <= anchor < index else index
+                break
+            continue
+        return first if first > 0 else len(tokens)
+
+    @classmethod
+    def base(cls, string, range, segments, scheme=''):
+        '''Use the specified `range` and `segments` to return the range of the type from the given `string` that the top-level declarator applies in the specified `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        tokens = cls.tokens(string, (start, stop), segments)
+        first = cls.__declarator_start(string, tokens, scheme == 'itanium')
+
+        # the conventions that end the base belong to the declarator after it.
+        while first > 0 and string[slice(*tokens[first - 1])] in cls.__declarator_conventions:
+            first -= 1
+
+        # the base runs from its first token to the last one before that.
+        [(left, _)] = tokens[:1] if first > 0 else [(start, start)]
+        [(_, right)] = tokens[first - 1 : first] if first > 0 else [(start, start)]
+        iterable = ((sleft, sright) for sleft, sright in segments if right <= sleft)
+        return (left, right), ((right, stop), [segment for segment in iterable])
+
+    @classmethod
+    def keywords(cls, string, range, segments, keywords):
+        '''Use the `range` and `segments` to return the range of each token at its beginning of the given `string` that is one of the given `keywords`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # collect each token at the beginning while it is one of the keywords.
+        result = []
+        for left, right in cls.tokens(string, (start, stop), segments):
+            if string[left : right] not in keywords:
+                break
+            result.append((left, right))
+
+        # the remaining selection starts after the last keyword that was found.
+        [(_, point)] = result[-1:] if result else [(start, start)]
+        iterable = ((left, right) for left, right in segments if point <= left)
+        return result, ((point, stop), [segment for segment in iterable])
+
+    @classmethod
+    def indirection(cls, string, range, segments, modifiers=__declarator_modifiers, qualifiers=__declarator_qualifiers):
+        '''Use the `range` and `segments` to return the pointer-operator decorations from the given `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        tokens = cls.tokens(string, (start, stop), segments)
+        modifier = cls.__declarator_modifier(string, tokens, 0, modifiers)
+        member = cls.__declarator_member(string, tokens, 1 if modifier else 0)
+        kind = cls.__declarator_kind(string, tokens, 1 if modifier else 0)
+
+        # the glyph is the "::*" of a member pointer after its host.
+        if member:
+            host, glyph, cursor = member
+        elif kind in cls.__declarator_glyphs:
+            [(left, right)] = tokens[1 : 2] if modifier else tokens[:1]
+            host, glyph, cursor = (left, left), (left, right), 2 if modifier else 1
+        else:
+            return [], (start, start), ((start, stop), segments)
+
+        # the qualifiers of the pointer follow whatever its glyph is.
+        decorations = tokens[:1] if modifier else []
+        decorations.append(glyph)
+        while cursor < len(tokens) and string[slice(*tokens[cursor])] in qualifiers | modifiers and not cls.__declarator_modifier(string, tokens, cursor, modifiers):
+            decorations.append(tokens[cursor])
+            cursor += 1
+
+        # the remaining selection starts after the last decoration.
+        [(_, point)] = decorations[-1:]
+        iterable = ((left, right) for left, right in segments if point <= left)
+        return decorations, host, ((point, stop), [segment for segment in iterable])
+
+    @classmethod
+    def core(cls, string, range, segments):
+        '''Use the `range` and `segments` to return the range of the group in the given `string` that is followed by a suffix.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        tokens = cls.tokens(string, (start, stop), segments)
+        kind, following = (cls.__declarator_kind(string, tokens, index) for index in [0, 1])
+
+        # only a group of parentheses that a suffix follows can be a core.
+        if kind != '()':
+            return (start, start), ((start, stop), segments)
+        elif following not in {'()', '[]'}:
+            return (start, start), ((start, stop), segments)
+
+        # the core is the group, and the selection resumes right after it.
+        [(left, right)] = tokens[:1]
+        iterable = ((sleft, sright) for sleft, sright in segments if right <= sleft)
+        return (left, right), ((right, stop), [segment for segment in iterable])
+
+    @classmethod
+    def qualified(cls, string, range, segments):
+        '''Use the `range` and `segments` to return the range of the qualified name at the beginning of the given `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        tokens = cls.tokens(string, (start, stop), segments)
+
+        # a qualified name starts with a word or a quoted name.
+        if cls.__declarator_kind(string, tokens, 0) not in {'word', "`'"}:
+            return (start, start), ((start, stop), segments)
+
+        # the name continues through each token that is cuddled to the last.
+        [(left, right)] = tokens[:1]
+        for index, (nleft, nright) in enumerate(tokens[1:], 1):
+            if cls.__declarator_kind(string, tokens, index) not in {'::', '<>', 'word', "`'"} or nleft != right:
+                break
+            right = nright
+        iterable = ((sleft, sright) for sleft, sright in segments if right <= sleft)
+        return (left, right), ((right, stop), [segment for segment in iterable])
+
+    @classmethod
+    def suffix(cls, string, range, segments, pairs={'()', '[]'}, scheme=''):
+        '''Use the `range` and `segments` to return the range of the suffix for the given `pairs` at the beginning of the `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        tokens, prefixed = cls.tokens(string, (start, stop), segments), scheme == 'itanium'
+        kind = cls.__declarator_kind(string, tokens, 0)
+
+        # the brackets of an array are a suffix that never takes qualifiers.
+        if kind == '[]' and kind in pairs:
+            [(left, right)] = tokens[:1]
+            iterable = ((sleft, sright) for sleft, sright in segments if right <= sleft)
+            return (left, right), [], ((right, stop), [segment for segment in iterable])
+
+        # any other token is not a suffix, so we leave it alone to be parsed.
+        elif kind != '()':
+            return (start, start), [], ((start, stop), segments)
+        elif kind not in pairs:
+            return (start, start), [], ((start, stop), segments)
+
+        # the qualifiers of a function follow its parameters. in the prefix
+        # style they are cuddled and never a pointee's cv or a reference.
+        [(left, closing)] = tokens[:1]
+        qualifiers, cursor = [], 1
+        while cursor < len(tokens):
+            qkind, gkind = (cls.__declarator_kind(string, tokens, index) for index in [cursor, cursor + 1])
+            qleft, qright = tokens[cursor]
+            [(_, gright)] = tokens[cursor + 1 : cursor + 2] if gkind else [(qright, qright)]
+            word = string[qleft : qright] if qkind == 'word' else ''
+            if qkind not in {'&', '&&'} and word not in cls.__declarator_function_qualifiers:
+                break
+            elif prefixed and qkind in {'&', '&&'}:
+                break
+            elif prefixed and not qualifiers and qleft != closing:
+                break
+            elif prefixed and qualifiers and cls.__declarator_upcoming(string, tokens, cursor) in cls.__declarator_glyphs:
+                break
+            elif word == 'throw' and gkind == '()':
+                qualifiers.append((qleft, gright))
+                cursor += 2
+                continue
+            qualifiers.append((qleft, qright))
+            cursor += 1
+
+        # the remaining selection starts after the last qualifier or the group.
+        [(_, point)] = qualifiers[-1:] if qualifiers else [(left, closing)]
+        iterable = ((sleft, sright) for sleft, sright in segments if point <= sleft)
+        return (left, closing), qualifiers, ((point, stop), [segment for segment in iterable])
+
+    @classmethod
+    def declarator(cls, tree, string, range, scheme, *index):
+        '''Use the `tree` with `range` to return the prefix, middle, and suffix of a declarator level at the given `index` of the `string` in the specified `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        top, prefixed, empty = not index, scheme == 'itanium', {item for item in []}
+        selection = cls.level(tree, string, (start, stop), *index)
+
+        # the top level starts with its base, and the conventions that lead an
+        # inner level belong to the function of the level that encloses it.
+        base, selection = cls.base(string, *selection, scheme=scheme) if top else ((start, start), selection)
+        conventions, selection = cls.keywords(string, *selection, keywords=cls.__declarator_conventions)
+        leading, conventions = ([], conventions) if top else (conventions, [])
+
+        # the cv-qualifiers that lead an inner level are the pointee that its
+        # first operator holds, such as for "(const *)", when one follows.
+        pointee, held = ([], selection) if top else cls.keywords(string, *selection, keywords=cls.__declarator_pointee)
+        decorations, host, following = cls.indirection(string, *held) if pointee else ([], (start, start), held)
+        operators, selection = ([(decorations, host)], following) if decorations else ([], selection)
+
+        # each pointer operator has its modifier, glyph, and qualifiers, and
+        # the conventions after them belong to the function of the level.
+        decorations, host, following = cls.indirection(string, *selection)
+        while decorations:
+            operators.append((decorations, host))
+            selection = following
+            decorations, host, following = cls.indirection(string, *selection)
+        more, selection = cls.keywords(string, *selection, keywords=cls.__declarator_conventions)
+        conventions.extend(more)
+
+        # we never print a function type with an empty core, so if it is then
+        # grab everything that comes after it.
+        (point, _), _ = selection
+        core, following = cls.core(string, *selection)
+        (left, right), name = core, (point, point)
+        if left < right and not prefixed and not string[left + 1 : right - 1].strip():
+            middle = (point, point), (point, point)
+            return (base, leading, operators, conventions), middle, ([], [], [], cls.tokens(string, *selection))
+        elif left < right:
+            selection = following
+        elif not top and not prefixed:
+            name, selection = cls.qualified(string, *selection)
+
+        # an inner level of the prefix style never holds a list of parameters.
+        suffixes, pairs = [], {'[]'} if prefixed and not top else {'()', '[]'}
+        (left, right), qualifiers, following = cls.suffix(string, *selection, pairs=pairs, scheme=scheme)
+        while left < right:
+            suffixes.append(((left, right), qualifiers))
+            selection = following
+            (left, right), qualifiers, following = cls.suffix(string, *selection, pairs=pairs, scheme=scheme)
+
+        # the itanium scheme can have declarators printed after it, so we
+        # collect any of them along with the cv-qualifier that terminates it.
+        trailing, appended = [], []
+        while top and prefixed:
+            pointee, held = cls.keywords(string, *selection, keywords=cls.__declarator_qualifiers)
+            decorations, host, following = cls.indirection(string, *held, modifiers=empty, qualifiers=empty)
+            if not decorations:
+                appended, selection = pointee, held
+                break
+
+            # an appended operator can also be followed with its own qualifiers.
+            qualifiers, rest = cls.keywords(string, *following, keywords=cls.__declarator_qualifiers)
+
+            # qualifiers before another operator are held by that one operator.
+            upcoming = cls.__declarator_kind(string, cls.tokens(string, *rest), 0)
+            if upcoming in cls.__declarator_glyphs:
+                trailing.append((decorations, host))
+                selection = following
+
+            # otherwise they qualified the operator that we are appending.
+            else:
+                trailing.append((decorations + qualifiers, host))
+                selection = rest
+            continue
+        return (base, leading, operators, conventions), (core, name), (suffixes, trailing, appended, cls.tokens(string, *selection))
+
 class nested(object):
     """
     This namespace contains basic utilities for processing a string
