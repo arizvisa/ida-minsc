@@ -433,6 +433,13 @@ class typemap(object):
                 inverted[f & FF_MASKSIZE] = s
             continue
 
+        # We also need flags for FF_PACKREAL and FF_TBYTE in the inverted table.
+        phflag = idaapi.ph_get_flag() if hasattr(idaapi, 'ph_get_flag') else idaapi.ph.flag
+        tbyte = idaapi.ph_get_tbyte_size() if hasattr(idaapi, 'ph_get_tbyte_size') else idaapi.ph.tbyte_size
+        if tbyte:
+            inverted[idaapi.FF_PACKREAL & FF_MASKSIZE] = float, tbyte
+            inverted[idaapi.FF_TBYTE & FF_MASKSIZE] = int, tbyte
+
         # Add all of the available string types to the inverted lookup table.
         for s, (f, _) in cls.stringmap.items():
             if s is not None and (next(iter(s)) if isinstance(s, internal.types.tuple) else s) in {str}: # prioritize `str`
@@ -465,22 +472,27 @@ class typemap(object):
 
         # Now we'll need to create the inverted tables that will be used for
         # mapping type information to a pythonic type. We do this for booleans,
-        # floats, integers, and pointers.
-        typeinfo_inverted = {}
-        for fl, t in cls.typeinfo_booleans.items():
-            if t is not None:
-                typeinfo_inverted[t] = fl
-            continue
+        # floats, integers, and pointers. We start by collecting every type.
+        processing = [cls.typeinfo_booleans, cls.typeinfo_floats]
+        processed = {fl for fl in itertools.chain(*processing)}
 
-        for fl, t in cls.typeinfo_floats.items():
-            if t is not None:
-                typeinfo_inverted[t] = fl
-            continue
-
+        iterable = itertools.chain(*(typeinfo.items() for typeinfo in processing))
+        candidates = [(fl, t) for fl, t in iterable if t is not None]
         for fl, t in cls.typeinfo_integers.items():
-            if t is not None and all(fl not in inverted for inverted in [cls.typeinfo_booleans, cls.typeinfo_floats]):
-                typeinfo_inverted[t] = fl
+            if t is None:
+                pass
+            elif fl in processed:
+                pass
+            else:
+                candidates.append((fl, t))
             continue
+
+        # Take the candidates and get a histogram. This way we can determine
+        # which candidates are not shared across multiple tables.
+        counts = {}
+        for fl, t in candidates:
+            counts[t] = counts.get(t, 0) + 1
+        typeinfo_inverted = {t : fl for fl, t in candidates if counts[t] == 1}
 
         # No need to update the the inverted lookup table for pointers since we
         # specially handle these as a result of needing to set their taptr bits.
@@ -489,7 +501,14 @@ class typemap(object):
         #        typeinfo_inverted[t] = fl
         #    continue
 
-        # Finally we can update the inverted lookup table for type information.
+        # Before doing anything, go back and clear out the variable-sized types
+        # that we assigned. Then we can update the inverted lookup table.
+        variable = {f for f in []}
+        variable.update(idaapi.BT_INT | btmt for btmt in {0, idaapi.BTMT_UNSIGNED, idaapi.BTMT_SIGNED})
+        variable.update(idaapi.BT_BOOL | btmt for btmt in {0, idaapi.BTMT_BOOL2, idaapi.BTMT_BOOL8})
+        variable.update(idaapi.BT_FLOAT | btmt for btmt in {idaapi.BTMT_LNGDBL, idaapi.BTMT_SPECFLT})
+        selected = [t for t in cls.typeinfo_inverted if cls.typeinfo_inverted[t] in variable]
+        [cls.typeinfo_inverted.pop(f) for f in selected]
         cls.typeinfo_inverted.update(typeinfo_inverted)
 
         # Now we need to create the table for our pointers.
@@ -505,6 +524,41 @@ class typemap(object):
         integering = idaapi.BT_VOID | idaapi.BTMT_SIZE48 if bits < 64 else idaapi.BT_UNK | idaapi.BTMT_SIZE48
         cls.typeinfo_inverted[int] = integering
         cls.typeinfo_inverted[chr] = idaapi.BTMT_CHAR | idaapi.BT_INT8
+
+        # Next we will go through and assign the floating-point types which can
+        # overlap with one another depending on the compiler. Like before, we
+        # instantiate and use them to get the actual size from the database.
+        for btmt in [idaapi.BTMT_SPECFLT, idaapi.BTMT_LNGDBL, idaapi.BTMT_DOUBLE, idaapi.BTMT_FLOAT]:
+            size = tinfo.size(idaapi.tinfo_t(btmt | idaapi.BT_FLOAT))
+            if size > 0:
+                cls.typeinfo_inverted[float, size] = btmt | idaapi.BT_FLOAT
+            continue
+
+        # Then we can start updating the sized pythonic types so that we can
+        # give priority to the disassembler types over the compiler ones.
+        cls.typeinfo_inverted[int, 1] = idaapi.BTMT_SIZE12 | idaapi.BT_VOID
+        cls.typeinfo_inverted[int, 2] = idaapi.BTMT_SIZE12 | idaapi.BT_UNK
+        cls.typeinfo_inverted[int, 4] = idaapi.BTMT_SIZE48 | idaapi.BT_VOID
+        cls.typeinfo_inverted[int, 8] = idaapi.BTMT_SIZE48 | idaapi.BT_UNK
+        cls.typeinfo_inverted[int, 16] = idaapi.BTMT_SIZE128 | idaapi.BT_VOID
+
+        # Next we do the signed pythonic types. Signedness is only available
+        # when using the compiler types, so we use `idaapi.BT_INT` for them.
+        cls.typeinfo_inverted[int, -1] = idaapi.BTMT_SIGNED | idaapi.BT_INT8
+        cls.typeinfo_inverted[int, -2] = idaapi.BTMT_SIGNED | idaapi.BT_INT16
+        cls.typeinfo_inverted[int, -4] = idaapi.BTMT_SIGNED | idaapi.BT_INT32
+        cls.typeinfo_inverted[int, -8] = idaapi.BTMT_SIGNED | idaapi.BT_INT64
+        cls.typeinfo_inverted[int, -16] = idaapi.BTMT_SIGNED | idaapi.BT_INT128
+
+        # Now we do the boolean pythonic types to avoid any overlapping ones.
+        cls.typeinfo_inverted[bool, 1] = idaapi.BTMT_BOOL1 | idaapi.BT_BOOL
+        if bits < 64:
+            cls.typeinfo_inverted[bool, 2] = idaapi.BTMT_BOOL2 | idaapi.BT_BOOL
+        else:
+            cls.typeinfo_inverted[bool, 8] = idaapi.BTMT_BOOL8 | idaapi.BT_BOOL
+        cls.typeinfo_inverted[bool, 4] = idaapi.BTMT_BOOL4 | idaapi.BT_BOOL
+
+        # Finally we can finish by doing the character-based pythonic types.
         cls.typeinfo_inverted[chr, 1] = idaapi.BTMT_CHAR | idaapi.BT_INT8
         cls.typeinfo_inverted[chr, 2] = idaapi.BTMT_SIZE12 | idaapi.BT_UNK
         cls.typeinfo_inverted[chr, 4] = idaapi.BTMT_SIZE48 | idaapi.BT_VOID
