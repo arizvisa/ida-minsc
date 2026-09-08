@@ -9179,8 +9179,11 @@ class get(object):
     @utils.multicase()
     @classmethod
     def type(cls):
-        '''Return the pythonic type for the current address.'''
-        return cls.type(ui.current.address())
+        '''Return the pythonic type for the current selection or address.'''
+        address, selection = ui.current.address(), ui.current.selection()
+        if operator.eq(*(interface.address.head(ea) for ea in selection)):
+            return cls.type(ui.current.address())
+        return cls.type(*selection)
     @utils.multicase(ea=internal.types.integer)
     @classmethod
     def type(cls, ea):
@@ -9189,6 +9192,27 @@ class get(object):
         flags, info, size = interface.address.flags(ea), idaapi.opinfo_t(), interface.address.size(ea)
         ok = idaapi.get_opinfo(ea, idaapi.OPND_ALL, flags, info) if idaapi.__version__ < 7.0 else idaapi.get_opinfo(info, ea, idaapi.OPND_ALL, flags)
         return interface.typemap.dissolve(flags, info.tid if ok else idaapi.BADADDR, size, offset=ea)
+    @utils.multicase(bounds=interface.bounds_t)
+    @classmethod
+    def type(cls, bounds):
+        '''Return the pythonic type for the address within the given `bounds`.'''
+        start, stop = bounds
+        return cls.type(start, stop)
+    @utils.multicase(location=interface.location_t)
+    @classmethod
+    def type(cls, location):
+        '''Return the pythonic type for the item at the specified `location`.'''
+        offset, size = location
+        return cls.type(offset, offset + size)
+    @utils.multicase(start=internal.types.integer, stop=internal.types.integer)
+    @classmethod
+    def type(cls, start, stop):
+        '''Return the pythonic type from the address `start` to `stop`.'''
+        left, right = sorted([start, stop])
+        ea = interface.address.head(start if start < stop else start - 1, warn=True)
+        flags, info, size = interface.address.flags(ea), idaapi.opinfo_t(), right - left
+        ok = idaapi.get_opinfo(ea, idaapi.OPND_ALL, flags, info) if idaapi.__version__ < 7.0 else idaapi.get_opinfo(info, ea, idaapi.OPND_ALL, flags)
+        return interface.typemap.dissolve(flags, info.tid if ok else idaapi.BADADDR, size, offset=left)
     @utils.multicase(name=internal.types.string)
     @classmethod
     def type(cls, name, *suffix):
