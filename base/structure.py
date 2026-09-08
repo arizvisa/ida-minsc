@@ -1187,3 +1187,94 @@ class members(object):
     def tags(cls):
         '''Return the tag names used by all of the members from structures within the database.'''
         return internal.tags.reference.members.usage()
+
+    @utils.multicase(tag=internal.types.string)
+    @classmethod
+    @utils.string.decorate_arguments('tag', 'And', 'Or', 'require', 'requires', 'required', 'include', 'includes', 'included')
+    def select(cls, structures, tag, *required, **boolean):
+        '''Query the members from the specified `structures` for the given `tag` and any others that may be `required`.'''
+        res = {tag} | {item for item in required}
+        boolean['required'] = {item for item in boolean.get('required', [])} | res
+        return cls.select(structures, **boolean)
+    @utils.multicase()
+    @classmethod
+    def select(cls, structures, **boolean):
+        """Query the members from the specified `structures` for the tags in `boolean` and yield a tuple for each matching member along with selected tags and values.
+
+        If `require` is given as an iterable of tag names then require that each returned member uses them.
+        If `include` is given as an iterable of tag names then include the tags for each returned member if available.
+        """
+        boolean = {key : ({item for item in value} if isinstance(value, types.unordered) else {value}) for key, value in boolean.items()}
+        membersnamespace = internal.structure.members if idaapi.__version__ < 8.5 else internal.structure.v9members
+
+        # First we will need to figure out what the user wants us to search for.
+        if isinstance(structures, internal.types.unordered):
+            iterable = (structure for structure in structures)
+        elif hasattr(structures, '__iter__'):
+            iterable = (structure for structure in structures)
+        else:
+            iterable = [structures]
+
+        # Now we iterate through whatever the user provided us.
+        sids, duplicates = [], {sid for sid in []}
+        for structure in iterable:
+            if isinstance(structure, internal.structure.structure_t):
+                sid = interface.tinfo.identifier(structure.ptr) if isinstance(structure.ptr, idaapi.tinfo_t) else structure.ptr.id
+            elif isinstance(structure, idaapi.tinfo_t):
+                sid = interface.tinfo.identifier(structure.ptr)
+            elif isinstance(structure, internal.structure.structuretypes):
+                sid = structure.ptr.id
+            elif isinstance(structure, internal.structure.members_t):
+                owner = structure.owner
+                sid = interface.tinfo.identifier(owner.ptr) if isinstance(owner.ptr, idaapi.tinfo_t) else owner.ptr.id
+            elif isinstance(structure, internal.types.integer):
+                sptr = internal.structure.by_index(structure)
+                sid = interface.tinfo.identifier(sptr) if isinstance(sptr, idaapi.tinfo_t) else sptr.id
+            else:
+                continue
+
+            # If we haven't collected this structure yet, then go and add it.
+            if sid not in duplicates:
+                sids.append(sid), duplicates.add(sid)
+            continue
+
+        # Now we need to just go through all of the sids and select the tags.
+        included, required = ({item for item in itertools.chain(*(boolean.get(B, []) for B in Bs))} for Bs in [['include', 'included', 'includes', 'Or'], ['require', 'required', 'requires', 'And']])
+        for sid in sids:
+            iterable = internal.tags.select.structure(sid, required, included) if boolean else internal.tags.select.structure(sid)
+            for mid, res in iterable:
+                mowner, mindex, mptr = membersnamespace.by_identifier(sid, mid)
+                owner = internal.structure.new(mowner, 0)
+                yield member_t(owner, mindex), res
+            continue
+        return
+    @utils.multicase(tag=internal.types.string)
+    @classmethod
+    @utils.string.decorate_arguments('tag', 'And', 'Or', 'require', 'requires', 'required', 'include', 'includes', 'included')
+    def select(cls, tag, *required, **boolean):
+        '''Query the structure members from the database for the given `tag` and any others that may be `required`.'''
+        res = {tag} | {item for item in required}
+        boolean['required'] = {item for item in boolean.get('required', [])} | res
+        return cls.select(**boolean)
+    @utils.multicase()
+    @classmethod
+    def select(cls, **boolean):
+        """Query the structure members from the database for the tags in `boolean` and yield a tuple for each matching member along with selected tags and values.
+
+        If `require` is given as an iterable of tag names then require that each returned member uses them.
+        If `include` is given as an iterable of tag names then include the tags for each returned member if available.
+        """
+        boolean = {key : ({item for item in value} if isinstance(value, types.unordered) else {value}) for key, value in boolean.items()}
+        membersnamespace = internal.structure.members if idaapi.__version__ < 8.5 else internal.structure.v9members
+        included, required = ({item for item in itertools.chain(*(boolean.get(B, []) for B in Bs))} for Bs in [['include', 'included', 'includes', 'Or'], ['require', 'required', 'requires', 'And']])
+
+        # Figure out whether we are selecting any tags or specific ones.
+        selection = internal.tags.select.owners(required, included) if boolean else internal.tags.select.owners()
+        for sid, res in selection:
+            iterable = internal.tags.select.structure(sid, required, included) if boolean else internal.tags.select.structure(sid)
+            for mid, res in iterable:
+                mowner, mindex, mptr = membersnamespace.by_identifier(sid, mid)
+                owner = internal.structure.new(mowner, 0)
+                yield member_t(owner, mindex), res
+            continue
+        return
