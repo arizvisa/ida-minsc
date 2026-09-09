@@ -4209,6 +4209,14 @@ class name(object):
         'j_'
     ]
 
+    # various character sets that compose parts of the name.
+    __numeric_characters = frozenset('0123456789')
+    __hexadecimal_characters__ = frozenset('0123456789abcdefABCDEF')
+    __alphaupper_characters = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    __alphalower_characters = frozenset('abcdefghijklmnopqrstuvwxyz')
+    __alpha_characters = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz')
+    __itanium_characters = frozenset('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+
     @classmethod
     def demangle(cls, string, flags=False):
         """Demangle the specified `string` using the given `flags`.
@@ -4319,7 +4327,7 @@ class name(object):
             index, length = 2, len(body)
             while index < length:
                 position = scan = index + 1 if body[index : index + 1] == 'n' else index
-                while scan < length and body[scan].isdigit():
+                while scan < length and body[scan] in cls.__numeric_characters:
                     scan += 1
                 if scan > position and body[scan : scan + 1] == '_':
                     index = scan + 1
@@ -4342,7 +4350,7 @@ class name(object):
             character = body[index]
             if character == 'E':
                 break
-            elif character.isdigit():
+            elif character in cls.__numeric_characters:
                 index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
                 continue
             elif character == 'S':
@@ -4357,11 +4365,11 @@ class name(object):
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index = cls.__skip_closure(body, index)
                 continue
-            elif character == 'C' and index + 1 < length and body[index + 1].isdigit():
+            elif character == 'C' and index + 1 < length and body[index + 1] in cls.__numeric_characters:
                 return 'constructor', 'constructor'
             elif character == 'C' and index + 1 < length and body[index + 1] == 'I':
                 return 'constructor', 'constructor'
-            elif character == 'D' and index + 1 < length and body[index + 1].isdigit():
+            elif character == 'D' and index + 1 < length and body[index + 1] in cls.__numeric_characters:
                 return 'destructor', 'destructor'
             elif body[index : index + 2] in cls.__operator_itanium:
                 key = body[index : index + 2]
@@ -4376,22 +4384,20 @@ class name(object):
     def __skip_source_name(cls, body, index):
         '''Skip the template name in the specified `body` from the given `index`.'''
         length, start = len(body), index
-        while index < length and body[index].isdigit():
+        while index < length and body[index] in cls.__numeric_characters:
             index += 1
         if index == start:
             return start
         index += int(body[start : index])
         while index < length and body[index] == 'B':
             next = index + 1
-            while next < length and body[next].isdigit():
+            while next < length and body[next] in cls.__numeric_characters:
                 next += 1
             if next == index + 1:
                 break
             index = next + int(body[index + 1 : next])
         return index
 
-    __itanium_characters = frozenset('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-    __numeric_characters = frozenset('0123456789')
     @classmethod
     def __skip_template_parameter(cls, body, index):
         '''Skip the template-parameter in the specified `body` from the given `index`.'''
@@ -4446,7 +4452,7 @@ class name(object):
             index += 1
         while index < length and body[index] != 'E':
             character = body[index]
-            if character.isdigit():
+            if character in cls.__numeric_characters:
                 index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
             elif character == 'S':
                 index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
@@ -4470,7 +4476,7 @@ class name(object):
     def __skip_closure(cls, body, index):
         '''Skip the closure-type in the specified `body` from the given `index`.'''
         length, index = len(body), cls.__skip_to_expression_sentinel(body, index + 2)
-        while index < length and body[index].isdigit():
+        while index < length and body[index] in cls.__numeric_characters:
             index += 1
         if body[index : index + 1] == '_':
             index += 1
@@ -4483,7 +4489,7 @@ class name(object):
         character = body[index : index + 1]
         if character == 'N':
             index = cls.__skip_nested(body, index)
-        elif character.isdigit():
+        elif character in cls.__numeric_characters:
             index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
         elif character == 'S':
             index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
@@ -4514,7 +4520,7 @@ class name(object):
             return index
 
         index += 1
-        while index < length and body[index].isdigit():
+        while index < length and body[index] in cls.__numeric_characters:
             index += 1
         return index
 
@@ -4526,7 +4532,7 @@ class name(object):
             return index
         elif character in {'P', 'R', 'O', 'K', 'V', 'r', 'C', 'G'}:
             return cls.__skip_argument(body, index + 1)
-        elif character.isdigit():
+        elif character in cls.__numeric_characters:
             return cls.__skip_template_group(body, cls.__skip_source_name(body, index))
         elif character == 'N':
             return cls.__skip_nested(body, index)
@@ -4606,9 +4612,9 @@ class name(object):
             index = cls.__skip_substitution(body, index)
         elif character == 'T':
             index = cls.__skip_template_parameter(body, index)
-        elif character.isdigit():
+        elif character in cls.__numeric_characters:
             index = cls.__skip_source_name(body, index)
-        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1].isdigit():
+        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in cls.__numeric_characters:
             index += 2
         elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] == 'I':
             index += 2
