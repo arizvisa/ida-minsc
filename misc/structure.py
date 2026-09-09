@@ -7401,7 +7401,7 @@ class members(object):
         # And now the very last thing we need to do is to update the member
         # with any metadata such as comments, type information, etc.
         for offset, id, packed in results:
-            opinfo, _, _, tinfo, comments = packed
+            opinfo, flag, nbytes, tinfo, comments = packed
 
             # Grab the member using the identifer we saved when we first added each member.
             mptr_fullname_owner = idaapi.get_member_by_id(id)
@@ -7421,6 +7421,8 @@ class members(object):
             # Apply any type information that we were able to snag to the newly
             # created member. We stray from the default `SET_MEMTI_COMPATIBLE`
             # to the `SET_MEMTI_USERTI` option to ensure it is user-specified.
+            MS_xTYPE = idaapi.MS_0TYPE | idaapi.MS_1TYPE
+            FF_xOFF = idaapi.FF_0OFF | idaapi.FF_1OFF
 
             # XXX: we should catch any exceptions raised here so that we don't
             #      interrupt the application of type information and other
@@ -7428,6 +7430,12 @@ class members(object):
             if tinfo and tinfo.get_size() != idaapi.BADSIZE:
                 setflags = getattr(idaapi, 'SET_MEMTI_USERTI', 0)
                 res = member.set_typeinfo(mptr, tinfo, flags=setflags)
+
+            # If we were given a reference, then removing its type normalizes
+            # it to a pointer, so we also need to update its reference again.
+            elif not tinfo and flag & MS_xTYPE == FF_xOFF:
+                res = member.remove_typeinfo(mptr)
+                interface.address.update_refinfo(mptr.id, flag)
 
             # If there wasn't any type information packed, then just remove it
             # so that the disassembler doesn't try to compiler-type it.
@@ -7438,6 +7446,11 @@ class members(object):
             # busted size and is completely invalid. So, let's complain bout it.
             else:
                 logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Refusing to update the type information for member ({:#x}) at {:s} of {:s} ({:#x}) with a type ({!s}) containing a bad size ({:#x}).".format('.'.join([__name__, cls.__name__]), sptr.id, slice_description, layout_description, offset_description, mptr.id, "index {:d}".format(offset) if union(sptr) else "offset {:+#x}".format(base + offset), 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', sptr.id, "{!s}".format(tinfo), tinfo.get_size()))
+
+            # If the current one has a reference, then we need to reapply the
+            # member opinfo since changing the type drops any reference info.
+            if tinfo and flag & MS_xTYPE == FF_xOFF and not idaapi.set_member_type(sptr, mptr.soff, flag, opinfo, nbytes):
+                logging.warning(u"{:s}.layout_setslice({:#x}, {!s}, {:s}{:s}) : Unable to reapply the reference information for the member ({:#x}) at {:s} of {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sptr.id, slice_description, layout_description, offset_description, mptr.id, "index {:d}".format(offset) if union(sptr) else "offset {:+#x}".format(base + offset), 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', sptr.id))
 
             # Apply any comments that we might've needed to copy.
             for repeatable, string in enumerate(comments):
