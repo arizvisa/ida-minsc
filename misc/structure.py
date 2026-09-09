@@ -1691,6 +1691,18 @@ class member(object):
         elif not cls.remove_typeinfo(mptr):
             raise E.DisassemblerError(u"{:s}.set_type({:#x}, {!s}{:s}) : Unable to remove the type information ({!r}) from the specified {:s} member \"{:s}\" ({:#x}).".format('.'.join([__name__, cls.__name__]), mid, type, ", {:#x}".format(*map(int, offset)) if offset else '', type, 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', utils.string.escape(utils.string.of(fullname), '"'), mid))
 
+        # If the type is a signed integer, then apply the signed type for each
+        # of its elements so that the type information agrees with its flags.
+        t, width = interface.typemap.inverted.get(flag & interface.typemap.FF_MASK, (None, 0))
+        if flag & idaapi.FF_SIGN and (t, -width) in interface.typemap.typeinfo_inverted:
+            ptype = t, -width
+            if nbytes > width:
+                count, extra = divmod(nbytes, width) if width else (width, 0)
+                resolved = interface.typemap.resolvetype([ptype, count])
+            else:
+                resolved = interface.typemap.resolvetype(ptype)
+            old = cls.set_typeinfo(mid, resolved)
+
         # XXX: On older versions of the disassembler, the structure might not have been "saved" and
         #      required us to race the member out of the database and re-verify.. To be fair, it
         #      only happened when modifying in bulk. However, we're now avoiding that entirely.
