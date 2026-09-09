@@ -391,7 +391,12 @@ class typemap(object):
         else:
             Fis_32bit =  idaapi.inf_is_32bit if hasattr(idaapi, 'inf_is_32bit') else idaapi.inf_is_32bit_or_higher
             bits = 64 if idaapi.inf_is_64bit() else 32 if Fis_32bit else 16
-        if bits is None: return
+
+        # If we couldn't figure out the bits, then leave. Afterwards grab the
+        # compiler settings so that we can determine the type sizes.
+        if bits is None:
+            return
+        cc = database.compiler()
 
         # Assign the default types so that they correspond to the word size.
         typemap.integermap[None] = typemap.integermap[int, bits // 8]
@@ -399,11 +404,19 @@ class typemap(object):
         typemap.ptrmap[None] = typemap.ptrmap[type, bits // 8]
         typemap.stringmap[None] = typemap.stringmap[str]
 
-        # Update the local types map with the default integer sizes.
-        typemap.typeinfo_integers[idaapi.BT_INT] = int, tinfo.size(idaapi.tinfo_t(idaapi.BT_INT))
-        typemap.typeinfo_integers[idaapi.BTMT_UNSIGNED | idaapi.BT_INT] = int, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_UNSIGNED | idaapi.BT_INT))
-        typemap.typeinfo_integers[idaapi.BTMT_SIGNED | idaapi.BT_INT] = int, -tinfo.size(idaapi.tinfo_t(idaapi.BTMT_SIGNED | idaapi.BT_INT))
+        # Update the local types map with the default integer sizes from the
+        # compiler, and falling back to the type information if none was found.
+        csize, flag = cc.size_i if cc else 0, idaapi.BT_INT
+        for sign, btmt in [(1, 0), (+1, idaapi.BTMT_UNSIGNED), (-1, idaapi.BTMT_SIGNED)]:
+            if csize:
+                size = csize
+            elif bits < 64:
+                size = tinfo.size(idaapi.tinfo_t(flag | btmt)) or 4
+            else:
+                size = tinfo.size(idaapi.tinfo_t(flag | btmt)) or 8
+            typemap.typeinfo_integers[flag | btmt] = int, sign * size
 
+        # Next we can do the booleans by trusting bitness and the compiler type.
         if bits < 64:
             typemap.typeinfo_booleans[idaapi.BTMT_BOOL2 | idaapi.BT_BOOL] = bool, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL2 | idaapi.BT_BOOL))
             typemap.typeinfo_integers[idaapi.BTMT_BOOL2 | idaapi.BT_BOOL] = int, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL2 | idaapi.BT_BOOL))
@@ -411,11 +424,21 @@ class typemap(object):
             typemap.typeinfo_booleans[idaapi.BTMT_BOOL8 | idaapi.BT_BOOL] = bool, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL8 | idaapi.BT_BOOL))
             typemap.typeinfo_integers[idaapi.BTMT_BOOL8 | idaapi.BT_BOOL] = int, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_BOOL8 | idaapi.BT_BOOL))
 
+        csize, flag = cc.size_b if cc else 0, idaapi.BT_BOOL
+        typemap.typeinfo_booleans[flag] = bool, csize or tinfo.size(idaapi.tinfo_t(flag)) or 1
+        typemap.typeinfo_integers[flag] = bool, csize or tinfo.size(idaapi.tinfo_t(flag)) or 1
+
         # Figure out the default size for a long double and special float.
-        typemap.typeinfo_floats[idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT))
-        typemap.typeinfo_integers[idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_LNGDBL | idaapi.BT_FLOAT))
-        typemap.typeinfo_floats[idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT))
-        typemap.typeinfo_integers[idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT] = float, tinfo.size(idaapi.tinfo_t(idaapi.BTMT_SPECFLT | idaapi.BT_FLOAT))
+        csize, flag = cc.size_ldbl if cc else 0, idaapi.BT_FLOAT | idaapi.BTMT_LNGDBL
+        typemap.typeinfo_floats[flag] = float, csize or tinfo.size(idaapi.tinfo_t(flag)) or 8
+        typemap.typeinfo_integers[flag] = float, csize or tinfo.size(idaapi.tinfo_t(flag)) or 8
+
+        flag = idaapi.BT_FLOAT | idaapi.BTMT_SPECFLT
+        phflag = idaapi.ph_get_flag() if hasattr(idaapi, 'ph_get_flag') else idaapi.ph.flag
+        tbyte = idaapi.ph_get_tbyte_size() if hasattr(idaapi, 'ph_get_tbyte_size') else idaapi.ph.tbyte_size
+        csize = tbyte if phflag & idaapi.PR_USE_TBYTE else 2
+        typemap.typeinfo_floats[flag] = float, csize or tinfo.size(idaapi.tinfo_t(flag))
+        typemap.typeinfo_integers[flag] = float, csize or tinfo.size(idaapi.tinfo_t(flag))
 
         # Now we go ahead and create the inverted tables that will be used to
         # look up the data type information using a pythonic type. To start out,
@@ -529,9 +552,9 @@ class typemap(object):
         # overlap with one another depending on the compiler. Like before, we
         # instantiate and use them to get the actual size from the database.
         for btmt in [idaapi.BTMT_SPECFLT, idaapi.BTMT_LNGDBL, idaapi.BTMT_DOUBLE, idaapi.BTMT_FLOAT]:
-            size = tinfo.size(idaapi.tinfo_t(btmt | idaapi.BT_FLOAT))
-            if size > 0:
-                cls.typeinfo_inverted[float, size] = btmt | idaapi.BT_FLOAT
+            if idaapi.BT_FLOAT | btmt in cls.typeinfo_floats:
+                t = cls.typeinfo_floats[idaapi.BT_FLOAT | btmt]
+                cls.typeinfo_inverted[t] = idaapi.BT_FLOAT | btmt
             continue
 
         # Then we can start updating the sized pythonic types so that we can
