@@ -4751,9 +4751,11 @@ class localtypesmonitor_state(object):
         if sid == idaapi.BADADDR:
             logging.info(u"{:s}.removed({:d}) : An invalid identifier ({:#x}) was found in the cache for the type at ordinal {:d}.".format('.'.join([__name__, self.__class__.__name__]), ordinal, self.structureid[ordinal], ordinal))
 
-        # Clear the specified ordinal out of all of our dictionaries.
+        # Clear the specified ordinal out of all our dictionaries. This includes
+        # the member indices and offsets that I forgot to do when I wrote this.
         res, sid, comment = (Fget_from_dict(structure) for structure in [self.structurecache, self.structureid, self.structurecomment])
-        return sid, res, comment, Fget_from_dict(self.memberindexcache)
+        memberindices, memberoffsets = (Fget_from_dict(members) for members in [self.memberindexcache, self.memberoffsetcache])
+        return sid, res, comment, memberindices
 
     def synchronize(self, ordinal):
         '''Update the cache for the members belonging to the type specified by `ordinal`.'''
