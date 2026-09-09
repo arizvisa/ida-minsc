@@ -1815,6 +1815,31 @@ class member(object):
         if original is None:
             return None
 
+        # If the member type is a reference, then we need to figure out the type
+        # of reference it is so that we can clear it but retain the reference.
+        elif mptr.flag & idaapi.MS_0TYPE == idaapi.FF_0OFF:
+            flag, offset, msize = mptr.flag, mptr.soff, idaapi.get_member_size(mptr)
+
+            # Now we figure out the pythonic type with the reference or db size.
+            _, size = interface.typemap.inverted[flag & interface.typemap.FF_MASKSIZE]
+            nbytes, _ = divmod(interface.database.bits(), 8)
+            element = type if size == nbytes else (type, size)
+
+            # Then we can grab the opinfo so that we can reuse it after we apply
+            # the pythonic type to the type for the selected member.
+            opinfo = idaapi.opinfo_t()
+            ok = idaapi.retrieve_member_info(mptr, opinfo) if idaapi.__version__ < 7.0 else idaapi.retrieve_member_info(opinfo, mptr)
+
+            # Start by resolving the pythonic type, and then we can apply it.
+            count, _ = divmod(msize, size)
+            pointer = interface.typemap.resolvetype([element, count] if msize > size else element)
+            result = cls.set_typeinfo(mptr, pointer, 0)
+
+            # Now we can reapply the reference that the pointer type dropped.
+            if ok and not idaapi.set_member_type(sptr, offset, flag, opinfo, msize):
+                raise E.DisassemblerError(u"{:s}.remove_typeinfo({:#x}) : Unable to reapply the reference information to the {:s} member \"{:s}\" after modifying its type to \"{:s}\".".format('.'.join([__name__, cls.__name__]), mid, 'union' if union(sptr) else 'frame' if frame(sptr) else 'structure', utils.string.escape(utils.string.of(fullname), '"'), utils.string.escape("{!s}".format(pointer), '"')))
+            return result
+
         # Next we'll need to reduce the specified type to a native type so that
         # way it appears that we've removed the type from the specified member.
         # Once reduced, we just need to apply it and then return the result.
