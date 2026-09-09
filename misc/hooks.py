@@ -4633,6 +4633,11 @@ class localtypesmonitor_state(object):
         '''Return the cached comment for the type specified by `ordinal` or an empty string.'''
         return self.structurecomment.get(ordinal, '')
 
+    def cachedordinal(self, name):
+        '''Return the cached ordinal for the type with the specified `name`.'''
+        iterable = (ordinal for ordinal, cached in self.structurecache.items() if cached == name)
+        return next(iterable, 0)
+
     def name(self, ordinal):
         '''Return the current name of the type specified by `ordinal`.'''
         tinfo = self.get_type(ordinal)
