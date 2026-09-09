@@ -7164,6 +7164,17 @@ class members(object):
                 opinfo, tinfo, comments = idaapi.opinfo_t(), None, []
                 opinfo.tid = typeid
 
+                # If it's a signed integer, then use the signed type for each
+                # of its elements so the type information agrees with its flag.
+                t, width = interface.typemap.inverted.get(flag & interface.typemap.FF_MASK, (None, 0))
+                count, extra = divmod(nbytes, width) if width else (width, 0)
+                signed = (t, -width)
+                if flag & idaapi.FF_SIGN and signed in interface.typemap.typeinfo_inverted:
+                    resolved = [signed, count] if nbytes > width else signed
+                else:
+                    resolved = tinfo
+                tinfo = None if resolved is None else interface.typemap.resolvetype(resolved)
+
             # If it's an integer, then this is just a size and nothing else.
             else:
                 opinfo, flag, nbytes, tinfo, comments = None, 0, mptr, None, []
