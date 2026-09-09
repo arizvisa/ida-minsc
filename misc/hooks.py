@@ -5243,19 +5243,24 @@ class localtypesmonitor_84(object):
         ltc, event, state = cls.table['LTC_DELETED'], 'LTC_DELETED', __import__('hook').localtypesmonitor
         logging.debug(u"{:s}.local_type_deleted({!s}, {!s}) : Received local type change event of type {:s}({:d}) for the type at ordinal {:d} of the local type library.".format('.'.join([__name__, cls.__name__]), "{!s}".format(ordinal) if ordinal is None else "{!r}".format(ordinal), "{!s}".format(name) if name is None else "{!r}".format(name), event, cls.table[event], ordinal))
 
-        # Figure out the correct ordinal number for the type. If the ordinal
-        # isn't set, then we figure it out by searching for the name.
+        # Figure out the correct ordinal number for the type. Since the ordinal
+        # was already removed, the missing ordinal or name comes from the cache.
         if not ordinal:
-            oldordinal, oldname = interface.tinfo.by_name(name), name
+            oldordinal, oldname = state.cachedordinal(name), name
         elif not name:
             type = interface.tinfo.for_ordinal(ordinal)
-            oldordinal, oldname = ordinal, utils.string.of(type.get_type_name())
+            oldordinal, oldname = ordinal, state.cachedname(ordinal)
         else:
             oldordinal, oldname = ordinal, name
 
+        # If the ordinal wasn't set and the library still has a type with the
+        # name, then the event was for another name like an enumeration member.
+        if not ordinal and interface.tinfo.by_name(name):
+            return logging.debug(u"{:s}.local_type_deleted({!s}, {!s}) : Ignoring the removal of the name \"{:s}\" since a type with the same name still exists in the local type library.".format('.'.join([__name__, cls.__name__]), "{!s}".format(ordinal) if ordinal is None else "{!r}".format(ordinal), "{!s}".format(name) if name is None else "{!r}".format(name), utils.string.escape(oldname, '"')))
+
         # First check that we've cached this type. The only time the type isn't
         # cached is if it's a type we don't support (enumeration).
-        if not state.cached(oldordinal):
+        elif not state.cached(oldordinal):
             return logging.debug(u"{:s}.local_type_deleted({!s}, {!s}) : Ignoring the removal of a non-cached type at ordinal {:d} of the local type library named \"{:s}\".".format('.'.join([__name__, cls.__name__]), "{!s}".format(ordinal) if ordinal is None else "{!r}".format(ordinal), "{!s}".format(name) if name is None else "{!r}".format(name), oldordinal, utils.string.escape(oldname, '"')))
 
         # Now we can update our data cache, and log what just happened.
@@ -5284,6 +5289,11 @@ class localtypesmonitor_84(object):
         else:
             newordinal, newname = ordinal, name
 
+        # If the type isn't cached, then we're not tracking it. A type from
+        # a removed type or another library (without an ordinal) is not cached.
+        if not state.cached(newordinal):
+            return logging.debug(u"{:s}.local_type_edited({!s}, {!s}) : Ignoring the modification of a non-cached type at ordinal {:d} of the local type library named \"{:s}\".".format('.'.join([__name__, cls.__name__]), "{!s}".format(ordinal) if ordinal is None else "{!r}".format(ordinal), "{!s}".format(name) if name is None else "{!r}".format(name), newordinal, utils.string.escape(newname, '"')))
+
         # We need to create a callback that executes in the ui thread since this
         # hook can be dispatched before the members for the local type actually
         # get a type id allocated to them. After getting the member changes and
@@ -5307,7 +5317,7 @@ class localtypesmonitor_84(object):
         # Start out by processing the type in case it was renamed or changed.
         # Once we're done, we can go ahead and update its name and comment.
         cls.type_updater(ltc, newordinal)
-        oldname, oldcomment = state.renamed(ordinal), state.commented(ordinal)
+        oldname, oldcomment = state.renamed(newordinal), state.commented(newordinal)
 
         # Afterwards we tell the disassembler to dispatch to our callback so
         # that it can check if any of its members have changed and safely grab
