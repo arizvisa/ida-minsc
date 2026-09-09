@@ -4376,9 +4376,29 @@ class name(object):
                 operator = cls.__operator_itanium[key]
                 if operator == 'operator<cast>':
                     return 'cast', None
+                trailing = cls.__skip_itanium_abi_tags(body, index + 2)
+                if body[trailing : trailing + 1] == 'I':
+                    return 'template-operator', operator
                 return 'operator', operator
             break
         return 'plain', None
+
+    @classmethod
+    def __skip_itanium_abi_tags(cls, body, index):
+        '''Skip the Itanium ABI-tags in the specified `body` from the given `index`.'''
+        length = len(body)
+        while body[index : index + 1] == 'B':
+            scan = index + 1
+            while scan < length and body[scan] in cls.__numeric_characters__:
+                scan += 1
+
+            # if we didn't find any integers, then we can abort the loop.
+            if scan == index + 1:
+                break
+
+            # otherwise, we can decode the integer and try the next iteration.
+            index = scan + int(body[index + 1 : scan])
+        return index
 
     @classmethod
     def __skip_source_name(cls, body, index):
