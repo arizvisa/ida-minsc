@@ -5265,7 +5265,7 @@ class address(object):
     def update_refinfo(cls, ea, flag):
         '''This updates the refinfo for the identifer given by `ea` according to the provided `flag`.'''
         get_refinfo = (lambda ri, ea, opnum: idaapi.get_refinfo(ea, opnum, ri)) if idaapi.__version__ < 7.0 else idaapi.get_refinfo
-        set_refinfo, opmasks = idaapi.set_refinfo, [idaapi.FF_0OFF, idaapi.FF_1OFF]
+        set_refinfo, masks = idaapi.set_refinfo, [(idaapi.MS_0TYPE, idaapi.FF_0OFF), (idaapi.MS_1TYPE, idaapi.FF_1OFF)]
 
         # Refinfo seems to be relevant to a given operand, but users really only
         # apply types to addresse unless it's an explicit operand type. So, what
@@ -5280,8 +5280,7 @@ class address(object):
         if dsize in typemap.inverted:
             ptype, (_, size) = type, typemap.inverted[dsize]
             ritype = ptype, size
-            ptrmask, _ = typemap.ptrmap[ritype]
-            operands = [index for index, opmask in enumerate(opmasks) if dtype & ptrmask & opmask]
+            operands = [opnum for opnum, (mask, ff) in enumerate(masks) if dtype & mask == ff]
 
         # Anything else means that there's no references to update. If the flags say
         # that it is a string, then we already know that there's nothing to update.
@@ -5297,13 +5296,34 @@ class address(object):
             logging.warning(u"{:s}.update_refinfo({:#x}, {:#x}) : Unable to determine a default reference type for the given size ({:d}).".format('.'.join([__name__, cls.__name__]), ea, flag, size))
             return 0
 
+        # Structure members keep their reference in the type that is synced with
+        # their structure which isn't updated by `idaapi.set_refinfo`. So, we
+        # have to re-apply the type to the member ourselves.
+        packed = ()
+        if hasattr(idaapi, 'get_member_by_id') and idaapi.get_member_by_id(ea):
+            packed = idaapi.get_member_by_id(ea) if node.identifier(ea) else ()
+
+        # If we got a member that contains a reference with operands, then we
+        # reapply its type so that we can initialize its `idaapi.refinfo_t`.
+        if len(operands) > 0 and packed:
+            mptr, _, sptr = packed
+            opinfo, nbytes = idaapi.opinfo_t(), idaapi.get_member_size(mptr)
+            opinfo.ri.init(typemap.refinfomap[ritype])
+
+            # Now we can reapply the type to the member using the operand
+            # information that is initialized with the correct refinfo.
+            api = internal.utils.pycompat.fullname(idaapi.set_member_type)
+            if not idaapi.set_member_type(sptr, mptr.soff, flag, opinfo, nbytes):
+                logging.warning(u"{:s}.update_refinfo({:#x}, {:#x}) : The api call to `{:s}(sptr={:#x}, offset={:#x}, flag={:#x}, ri={:d}, nbytes={:d})` returned failure.".format('.'.join([__name__, cls.__name__]), ea, flag, api, sptr.id, mptr.soff, flag, typemap.refinfomap[ritype], nbytes))
+            return len(operands)
+
         # Now we can choose our type from the refinfomap, and apply it to each
         # operand in our list of operands that we just resolved. The set_refinfo
         # api should _never_ fail, so we only log warnings if they do.
-        api = [set_refinfo.__module__, set_refinfo.__name__] if hasattr(set_refinfo, '__module__') else [set_refinfo.__name__]
+        api = internal.utils.pycompat.fullname(set_refinfo)
         for opnum in operands:
             if not set_refinfo(ea, opnum, typemap.refinfomap[ritype]):
-                logging.warning(u"{:s}.update_refinfo({:#x}, {:#x}) : The api call to `{:s}(ea={:#x}, n={:d}, ri={:d})` returned failure.".format('.'.join([__name__, cls.__name__]), ea, flag, '.'.join(api), ea, opnum, typemap.refinfomap[ritype]))
+                logging.warning(u"{:s}.update_refinfo({:#x}, {:#x}) : The api call to `{:s}(ea={:#x}, n={:d}, ri={:d})` returned failure.".format('.'.join([__name__, cls.__name__]), ea, flag, api, ea, opnum, typemap.refinfomap[ritype]))
             continue
 
         # FIXME: figure out how to update the ui so that it references the new
