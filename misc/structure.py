@@ -7672,6 +7672,15 @@ class members(object):
             where = "index {:d}".format(realindex) if is_union else "offset {:#x}{:s}".format(realoffset, "{:+#x}".format(nbytes) if nbytes else '')
             raise E.MemberNotFoundError(u"{:s}.add({:#x}, {:s}, {!s}, {:s}{:s}) : Unable to find the recently created member \"{:s}\" at {!s} of the specified {:s} ({:#x}).".format('.'.join([__name__, cls.__name__]), sptr.id, name_description, type_description, location_description, offset_description, utils.string.escape(newname, '"'), where, 'union' if is_union else 'frame' if is_frame else 'structure', sptr.id))
 
+        # If we were given a signed integer, then use the signed type for each
+        # of its elements so that the type information agrees with the flags.
+        t, width = interface.typemap.inverted.get(flag & interface.typemap.FF_MASK, (None, 0))
+        count, extra = divmod(nbytes, width) if width else (width, 0)
+        signed = (t, -width) if tinfo is None else ()
+        if signed and flag & idaapi.FF_SIGN and (t, -width) in interface.typemap.typeinfo_inverted:
+            resolved = [signed, count] if nbytes > width else signed
+            tinfo = interface.typemap.resolvetype(resolved)
+
         # If we were given a tinfo_t for the type, then we need to apply it to
         # the newly-created member. Our size should already be correct, so we
         # can just apply the typeinfo in a non-destructive (compatible) manner.
