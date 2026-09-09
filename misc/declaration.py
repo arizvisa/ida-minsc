@@ -11,8 +11,13 @@ import functools, operator, itertools, logging, builtins
 import bisect, re, zlib, string as _string
 logging = logging.getLogger(__name__)
 
-import internal, idaapi
+import internal, idaapi, ida, ctypes
 from internal import utils, exceptions, types
+
+# Update the signatures for declaration-related functionality from `ida`.
+if hasattr(ida, 'demangle_name'):
+    ida.demangle_name.restype = ctypes.c_int32
+    ida.demangle_name.argtypes = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int
 
 ### c declaration stuff
 def function(ea):
