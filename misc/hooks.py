@@ -5482,8 +5482,13 @@ class localtypesmonitor_84(object):
         # Grab all the old information about the type, and then go ahead and add
         # it so that we can grab its current information for processing. We'll
         # also figure out which type id it uses.
-        newsid, newname, newcomment, newmembers = state.added(ordinal, True)
-        sid = oldsid if newsid == idaapi.BADADDR else newsid
+        sid, newname, newcomment, newmembers = state.added(ordinal, True)
+
+        # If the type doesn't have an identifier, then there's nothing to tag.
+        if sid == idaapi.BADADDR:
+            return sid, newname, newcomment, newmembers
+
+        # Now we can grab the tags that are currently applied to the type.
         available = internal.tags.reference.structure.get(sid)
 
         # First check its type, we only support structures and unions atm.
@@ -5496,18 +5501,18 @@ class localtypesmonitor_84(object):
 
         # Now check if we need to add a tag for the name or its type.
         if not cls.is_name_general(ordinal, tinfo, newname):
-            logging.debug(u"{:s}.type_added({:d}, {:d}) : Addition of type at ordinal {:d} ({:#x}) with the name \"{!s}\" resulted in adding the implicit name tag.".format('.'.join([__name__, cls.__name__]), ltc, ordinal, ordinal, newsid, utils.string.escape(newname, '"')))
+            logging.debug(u"{:s}.type_added({:d}, {:d}) : Addition of type at ordinal {:d} ({:#x}) with the name \"{!s}\" resulted in adding the implicit name tag.".format('.'.join([__name__, cls.__name__]), ltc, ordinal, ordinal, sid, utils.string.escape(newname, '"')))
             internal.tags.reference.structure.increment(sid, '__name__') if '__name__' not in available else ()
 
         # Now we can go ahead and decode its comments if it has any.
         newtags = internal.comment.decode(newcomment)
         if newtags:
-            logging.debug(u"{:s}.type_added({:d}, {:d}) : Addition of type at ordinal {:d} ({:#x}) required {:d} additional tag{:s} ({!s}).".format('.'.join([__name__, cls.__name__]), ltc, ordinal, ordinal, newsid, len(newtags), '' if len(newtags) == 1 else 's', sorted(newtags)))
+            logging.debug(u"{:s}.type_added({:d}, {:d}) : Addition of type at ordinal {:d} ({:#x}) required {:d} additional tag{:s} ({!s}).".format('.'.join([__name__, cls.__name__]), ltc, ordinal, ordinal, sid, len(newtags), '' if len(newtags) == 1 else 's', sorted(newtags)))
             cls.update_type_comments(sid, {}, newtags)
 
         # Grab the tags that were applied, and log what we added.
         modified = internal.tags.reference.structure.get(sid)
-        logging.debug(u"{:s}.type_added({:d}, {:d}) : Finished added the tags ({!s}) for the new type at ordinal {:d} named \"{:s}\" ({:#x}).".format('.'.join([__name__, cls.__name__]), ltc, ordinal, sorted(modified), ordinal, utils.string.escape(newname, '"'), newsid))
+        logging.debug(u"{:s}.type_added({:d}, {:d}) : Finished added the tags ({!s}) for the new type at ordinal {:d} named \"{:s}\" ({:#x}).".format('.'.join([__name__, cls.__name__]), ltc, ordinal, sorted(modified), ordinal, utils.string.escape(newname, '"'), sid))
 
         # That was it, all we need to do now is update the members. We do this
         # by formatting them as a list of changes so that we can hand them off
