@@ -5828,6 +5828,18 @@ class mangled(object):
         return ()
 
     @classmethod
+    def resolve(cls, string, range):
+        '''Return the encoding from the mangled `string` that the back-references within the given `range` resolve to.'''
+        undecorated = name.stripped(string)
+        if not undecorated:
+            return ''
+        elif undecorated.startswith('?'):
+            return cls.microsoft.resolve(undecorated, range)
+        elif undecorated.startswith(('_Z', '__Z')):
+            return cls.itanium.resolve(undecorated, range)
+        return ''
+
+    @classmethod
     def access(cls, string):
         '''Decode the member access-scope from the specified mangled `string`.'''
         undecorated = name.stripped(string)
@@ -5988,6 +6000,32 @@ class mangled(object):
                 result.append(((start + offset, stop + offset), item.kind, item.value))
             queue.extend(item.children[::-1] or ())
         return result
+
+    @classmethod
+    def substitution_references(cls, string):
+        '''Return the range, type, and resolved locator for every back-reference in the specified mangled `string`.'''
+        undecorated = name.stripped(string)
+        if undecorated.startswith('?'):
+            references, resolved = cls.microsoft.substitution_references(undecorated), cls.microsoft.resolved(undecorated)
+            kinds = {'type': 'type-backref', 'scope': 'backref'}
+        elif undecorated.startswith(('_Z', '__Z')):
+            references, resolved = cls.itanium.substitution_references(undecorated), cls.itanium.resolved(undecorated)
+            kinds = {'type': 'substitution'}
+        else:
+            references, resolved, kinds = [], {}, {}
+
+        # grab the resolved antecedent from each back-reference as a contained
+        # locator for the domain and encoding, or capture it as a raw token.
+        iterable = [(kind, resolved.get(interval, ('type', token)), (), interval) for interval, kind, token in references]
+
+        # the resolver also covers back-references nested in types and in name
+        # scopes that the decoder does not list, so surface those as well.
+        extra, listed = [], {interval for interval, _, _ in references}
+        for range, (domain, encoding) in sorted(resolved.items()):
+            if range not in listed:
+                extra.append((kinds.get(domain, 'substitution'), (domain, encoding), (), range))
+            continue
+        return [cls.reference(*reference) for reference in itertools.chain(iterable, extra)]
 
     @classmethod
     def _rtti_(cls, string):
@@ -6209,6 +6247,8 @@ class mangled(object):
         __argument_qualifier_prefixes = frozenset('PROKVrCG')
         __template_parameter_declarations = frozenset('ynktp')
         __template_parameter_introducers = frozenset({'Ty', 'Tn', 'Tk', 'Tt', 'Tp'})
+        __resolve_sequence_digits = frozenset(itertools.chain(name.__numeric_characters__, name.__alphaupper_characters__))
+        __resolve_standard_abbreviations = frozenset('tabsiod')
 
         # the builtin literal types that render without a cast, the
         # floating-point types that render their encoded bits in brackets, and
@@ -6890,6 +6930,648 @@ class mangled(object):
             return result
 
         @classmethod
+        def substitution_references(cls, string):
+            '''Return the range, type, and token of each substitution reference in the specified Itanium-mangled `string`.'''
+            tags = {'substitution', 'backref', 'type-backref'}
+            encoding = cls.__itanium_entity_encoding(string)
+            offset = len(string) - len(encoding)
+
+            # lex the encoding-name and gather the substitutions in the name
+            # and in any of the template arguments that the name carries.
+            branch = cls._skip_encoding_name_(encoding, 0)
+            if not branch:
+                return []
+            result = mangled._collect_leaves(branch, tags, offset)
+
+            # walk each argument of the bare-function-type that follows the
+            # name, gathering any substitutions used by the parameter list.
+            _, cursor = branch.interval
+            while 0 <= cursor < len(encoding):
+                skip, argument = cls._skip_argument_(encoding, cursor)
+                if not argument or skip <= cursor:
+                    break
+                result.extend(mangled._collect_leaves(argument, tags, offset))
+                cursor = skip
+            return result
+
+        @classmethod
+        def __resolve_sequence(cls, value):
+            '''Return the antecedent-table index that the back-reference `value` names.'''
+            center = value[+1 : -1]
+
+            # check if we should uncuddle the given back-reference index.
+            if value[:1] == 'S':
+                body = center
+            elif value[-1:] == '_':
+                body = center
+            else:
+                return -1
+
+            # a bare "S_" is zero, otherwise the base-36 number plus one.
+            if not body:
+                return 0
+            elif all(character in cls.__resolve_sequence_digits for character in body):
+                return int(body, 36) + 1
+            return -1
+
+        @classmethod
+        def __resolve_antecedent(cls, table, index):
+            '''Return the type-form and prefix-form encodings for the antecedent `table` entry at the given `index`.'''
+            if 0 <= index < len(table):
+                _, type_form, prefix_form = table[index]
+            else:
+                _, type_form, prefix_form = (), '', ''
+
+            # a prefix-only antecedent uses its prefix form, and a nested type
+            # unwraps its nested-name delimiters to recover the inner encoding.
+            if prefix_form:
+                return type_form, prefix_form
+            elif type_form[:1] == 'N' and type_form[-1:] == 'E':
+                return type_form, type_form[1 : -1]
+            return type_form, type_form
+
+        @classmethod
+        def __resolve_group(cls, encoding, group, table, sites, resolved):
+            '''Resolve the template-argument `group` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            if group and group.kind == 'template-arguments':
+                pass
+            else:
+                return ''
+
+            # resolve each argument of the group into its own piece, then wrap
+            # the joined pieces as the group once every one of them resolved.
+            pieces = []
+            for argument in group.children:
+                inner = argument.children[0] if argument.children else ()
+                pieces.append(cls.__resolve_type(encoding, inner, table, sites, resolved) if inner else '')
+            return "I{:s}E".format(''.join(pieces)) if all(pieces) else ''
+
+        @classmethod
+        def __resolve_component(cls, encoding, component, position, table, sites):
+            '''Resolve the nested-name `component` at the given `position` of `encoding`, resolving any back-reference against `table` and recording its usage in `sites`.'''
+            start, stop = component.interval
+            lead, following = encoding[start : start + 2]
+
+            # the optional template-argument group is the second child, whose
+            # start bounds the name part of the component when it is present.
+            group, children = (), component.children
+            if len(children) > 1:
+                group = children[1]
+            left, _ = group.interval if group else (stop, stop)
+
+            # the name part ends at the template-argument group start, or at
+            # the first child's stop, or at the component end when it has none.
+            _, head = children[0].interval if children else (stop, stop)
+            point = left if group else head
+
+            # a first-position back-reference resolves against the table in its
+            # prefix form, so the next component skips its registration.
+            if position == 0 and lead == 'S' and following not in cls.__resolve_standard_abbreviations:
+                type_form, prefix_form = cls.__resolve_antecedent(table, cls.__resolve_sequence(encoding[start : point]))
+                sites[(start, point)] = type_form
+                return prefix_form, True, group
+
+            # a leading template-parameter is out of scope but still consumes a
+            # lexer slot, so register an empty placeholder to stay aligned.
+            elif position == 0 and lead == 'T':
+                table.append(((start, point), '', ''))
+                return '', True, group
+
+            # a first-position standard-abbreviation such as "St" or "Sa" is
+            # itself a verbatim back-reference that registers no antecedent.
+            elif position == 0 and lead == 'S':
+                return encoding[start : point], True, group
+            return encoding[start : point], False, group
+
+        @classmethod
+        def __resolve_nested(cls, encoding, node, table, sites, resolved):
+            '''Resolve the nested-name `node` of `encoding`, registering its component prefixes in `table`, usages in `sites`, and the `resolved` forms.'''
+            components = node.children
+            if not components:
+                return ''
+
+            # the first component start anchors each nested-name prefix span.
+            content_start, _ = components[0].interval
+            pieces, position, back_reference = [], 0, False
+            for component in components:
+                start, stop = component.interval
+
+                # skip the leading internal-linkage "L" the walker split off,
+                # since the lexer folds it onto the name that follows it.
+                if not component.children and encoding[start : stop] == 'L':
+                    continue
+
+                # the walker splits a template-argument group off a constructor
+                # or operator, registering the base prefix before the group.
+                if len(component.children) == 1 and component.children[0].kind == 'template-arguments':
+                    if position > 0 and not back_reference:
+                        prefix = ''.join(pieces)
+                        table.append(((content_start, start), "N{:s}E".format(prefix), prefix))
+
+                    # resolve the template-argument group the walker split off.
+                    pieces.append(cls.__resolve_group(encoding, component.children[0], table, sites, resolved))
+                    back_reference, position = False, position + 1
+                    continue
+
+                # register the accumulated prefix before each later component.
+                if position > 0 and not back_reference:
+                    prefix = ''.join(pieces)
+                    table.append(((content_start, start), "N{:s}E".format(prefix), prefix))
+
+                # resolve the component to its piece, learning whether it was a
+                # back-reference and whether a template group trails it.
+                piece, back_reference, group = cls.__resolve_component(encoding, component, position, table, sites)
+
+                # the base prefix registers before its template-argument group,
+                # matching the registration order that the lexer itself uses.
+                if group:
+                    if not back_reference:
+                        left, _ = group.interval
+                        prefix = ''.join(itertools.chain(pieces, [piece]))
+                        table.append(((content_start, left), "N{:s}E".format(prefix), prefix))
+
+                    # resolve the trailing template-argument group now.
+                    arguments = cls.__resolve_group(encoding, group, table, sites, resolved)
+                    piece = "{:s}{:s}".format(piece, arguments) if piece and arguments else ''
+                    back_reference = False
+
+                # append the finished piece and advance the component position.
+                pieces.append(piece)
+                position += 1
+            return "N{:s}E".format(''.join(pieces)) if all(pieces) else ''
+
+        @classmethod
+        def __resolve_qualified(cls, encoding, node, table, sites, resolved):
+            '''Resolve the cv, reference, or pointer qualified-argument `node` of `encoding`, coalescing cv-runs as the lexer does and registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            qualifier = children[0].value
+            inner = children[1] if len(children) > 1 else ()
+            start, stop = node.interval
+
+            # a run of cv-qualifiers registers once, so descend the nested cv
+            # wrappers down to the first non-cv base before registering it.
+            if qualifier in cls.__cv_qualifier_characters:
+                base = inner
+                while base and base.kind == 'qualified-argument' and base.children[0].value in cls.__cv_qualifier_characters:
+                    base = base.children[1] if len(base.children) > 1 else ()
+
+                # resolve the first non-cv base the run descended to.
+                inner = cls.__resolve_type(encoding, base, table, sites, resolved)
+                left, _ = base.interval if base else (stop, stop)
+                form = "{:s}{:s}".format(encoding[start : left], inner) if inner else ''
+                table.append((node.interval, form, ''))
+                return form
+
+            # a pointer or a reference each registers once, and a reference
+            # placed over another reference collapses into a single reference.
+            inner_form = cls.__resolve_type(encoding, inner, table, sites, resolved)
+            if not inner_form:
+                table.append((node.interval, '', ''))
+                return ''
+
+            # build the qualifier form, collapsing a reference placed over
+            # another reference into one, as the mangling rules require.
+            if qualifier == 'P':
+                form = "P{:s}".format(inner_form)
+            elif qualifier in cls.__ref_qualifiers and inner_form[:1] in cls.__ref_qualifiers:
+                form = "{:s}{:s}".format('R' if qualifier == 'R' or inner_form[:1] == 'R' else 'O', inner_form[1:])
+            else:
+                form = "{:s}{:s}".format(qualifier, inner_form)
+
+            # register the completed qualifier form as the antecedent.
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_named(cls, encoding, node, table, sites, resolved):
+            '''Resolve the named-type `node` of `encoding` (a source-name with an optional template-argument group), registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+
+            # the base source-name is the component's first child.
+            node = children[0]
+            left, right = node.interval
+            if len(children) < 2:
+                table.append((node.interval, node.value, node.value))
+                return node.value
+
+            # the base registers first, then the whole template-id registers.
+            start, stop = node.interval
+            table.append(((start, right), node.value, node.value))
+            arguments = cls.__resolve_group(encoding, children[1], table, sites, resolved)
+            form = "{:s}{:s}".format(node.value, arguments) if arguments else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_standard(cls, encoding, node, table, sites, resolved):
+            '''Resolve the "St" std-type `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            start, stop = node.interval
+
+            # a std-type carries an optional named-type whose base combines the
+            # "St" abbreviation with the source-name that immediately follows.
+            children = node.children
+            named = children[1] if len(children) > 1 else ()
+
+            # a std-abbreviation with no decomposable name is self-contained.
+            if not named or named.kind != 'named-type':
+                form = encoding[start : stop]
+                table.append((node.interval, form, form))
+                return form
+
+            # the std base, which is the "St" abbreviation and then a
+            # source-name, registers before the whole template-id does.
+            node = named.children[0]
+            left, right = node.interval
+            base = encoding[start : right]
+            if len(named.children) < 2:
+                table.append((node.interval, base, base))
+                return base
+
+            # register the std base before its template-argument group.
+            table.append(((start, right), base, base))
+            arguments = cls.__resolve_group(encoding, named.children[1], table, sites, resolved)
+            form = "{:s}{:s}".format(base, arguments) if arguments else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_substitution(cls, encoding, node, table, sites, resolved):
+            '''Resolve the substitution-type `node` of `encoding` (a numbered back-reference or a standard-abbreviation), registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            leaf = children[0]
+            start, stop = node.interval
+
+            # a standard-abbreviation is predefined, so a bare one registers
+            # nothing while an instantiation of it registers exactly once.
+            if leaf.value[:1] == 'S' and leaf.value[1 : 2] in cls.__resolve_standard_abbreviations:
+                sites[leaf.interval] = leaf.value
+                if len(children) < 2:
+                    return leaf.value
+
+                # resolve the std-abbreviation's template-argument group.
+                arguments = cls.__resolve_group(encoding, children[1], table, sites, resolved)
+                form = "{:s}{:s}".format(leaf.value, arguments) if arguments else ''
+                table.append((node.interval, form, ''))
+                return form
+
+            # a numbered back-reference resolves against the table-so-far.
+            type_form, prefix_form = cls.__resolve_antecedent(table, cls.__resolve_sequence(leaf.value))
+            sites[leaf.interval] = type_form
+
+            # a bare substitution reuses its antecedent and registers nothing.
+            if len(children) < 2:
+                return type_form
+
+            # a substitution used as a template name wraps itself as a nested
+            # template-id and registers that whole wrapped form exactly once.
+            arguments = cls.__resolve_group(encoding, children[1], table, sites, resolved)
+            form = "N{:s}{:s}E".format(prefix_form, arguments) if prefix_form and arguments else ''
+            table.append((node.interval, form, "{:s}{:s}".format(prefix_form, arguments) if form else ''))
+            return form
+
+        @classmethod
+        def __resolve_member(cls, encoding, node, table, sites, resolved):
+            '''Resolve the pointer-to-member `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            klass = cls.__resolve_type(encoding, children[1], table, sites, resolved) if len(children) > 1 else ''
+            member = cls.__resolve_type(encoding, children[2], table, sites, resolved) if len(children) > 2 else ''
+            form = "M{:s}{:s}".format(klass, member) if klass and member else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_vendor(cls, encoding, node, table, sites, resolved):
+            '''Resolve the vendor-extended type `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            source = children[1] if len(children) > 1 else ()
+            inner = cls.__resolve_type(encoding, children[2], table, sites, resolved) if len(children) > 2 else ''
+            start, stop = source.interval if source else (0, 0)
+            source = encoding[start : stop] if source else ''
+            form = "U{:s}{:s}".format(source, inner) if source and inner else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_array(cls, encoding, node, table, sites, resolved):
+            '''Resolve the array-type `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            element = cls.__resolve_type(encoding, children[1], table, sites, resolved) if len(children) > 1 else ''
+            start, stop = children[0].interval
+            form = "{:s}{:s}".format(encoding[start : stop], element) if element else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_function(cls, encoding, node, table, sites, resolved):
+            '''Resolve the function-type leaf `node` of `encoding` by re-driving the argument walker, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            start, stop = node.interval
+
+            # start walking the function-type just past its "F" marker.
+            cursor, pieces = start + 1, ['F']
+            if encoding[cursor : cursor + 1] == 'Y':
+                pieces.append('Y')
+                cursor += 1
+
+            # decode the return type and each parameter type by re-driving the
+            # per-argument walker once for every type that the function lists.
+            while cursor < stop and not {encoding[cursor], encoding[cursor : cursor + 2]} & {'E', 'RE', 'OE'}:
+                inner_stop, inner = cls._skip_argument_(encoding, cursor)
+                if not inner or inner_stop <= cursor:
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be resolved due to it being unsupported.".format('.'.join([__name__, cls.__name__]), encoding, cursor, 'function-inner'))
+
+                # resolve each decoded return or parameter type into a piece.
+                pieces.append(cls.__resolve_type(encoding, inner, table, sites, resolved))
+                cursor = inner_stop
+
+            # copy any trailing ref-qualifier, then require the terminator.
+            while cursor < stop and encoding[cursor] in cls.__ref_qualifiers:
+                pieces.append(encoding[cursor])
+                cursor += 1
+
+            # the function-type leaf must close with its "E" terminator.
+            if encoding[cursor : cursor + 1] != 'E':
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be resolved due to it being unsupported.".format('.'.join([__name__, cls.__name__]), encoding, cursor, 'function-terminator'))
+
+            # append the terminator and join the pieces into the form.
+            pieces.append('E')
+            form = ''.join(pieces) if all(pieces) else ''
+            table.append((node.interval, form, ''))
+            return form
+
+        @classmethod
+        def __resolve_pack(cls, encoding, node, table, sites, resolved):
+            '''Resolve the pack-expansion `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            children = node.children
+            if len(children) > 1:
+                inner = cls.__resolve_type(encoding, children[1], table, sites, resolved)
+                return "Dp{:s}".format(inner) if inner else ''
+            return ''
+
+        @classmethod
+        def __resolve_argument_pack(cls, encoding, node, table, sites, resolved):
+            '''Resolve the argument-pack `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            pieces = []
+            for member in node.children:
+                inner = member.children[0] if member.children else ()
+                pieces.append(cls.__resolve_type(encoding, inner, table, sites, resolved) if inner else '')
+            return "J{:s}E".format(''.join(pieces)) if all(pieces) else ''
+
+        @classmethod
+        def __resolve_literal(cls, encoding, node, table, sites, resolved):
+            '''Resolve the literal `node` of `encoding`, registering antecedents in `table`, usages in `sites`, and the `resolved` forms.'''
+            start, stop = node.interval
+
+            # a builtin-typed or child-less literal is self-contained.
+            children = node.children
+            if not children or children[0].kind in {'builtin', 'builtin2'}:
+                return encoding[start : stop]
+
+            # an external-name literal threads its substitutions into the outer
+            # table, which this walk cannot replay, so abort the symbol.
+            if children[0].kind == 'mangled-name':
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be resolved due to it being unsupported.".format('.'.join([__name__, cls.__name__]), encoding, start, 'external-name-literal'))
+
+            # resolve the literal's type, keeping the trailing value text.
+            node = children[0]
+            form = cls.__resolve_type(encoding, node, table, sites, resolved)
+            if form:
+                left, right = node.interval
+                return "L{:s}{:s}".format(form, encoding[right : stop])
+            return ''
+
+        @classmethod
+        def __resolve_template_parameter(cls, encoding, node, table, sites, resolved):
+            '''Register in `table` the lexer substitution slots that the template-parameter `node` of `encoding` occupies, threading `sites` and `resolved` through its template arguments.'''
+            children = node.children
+            if len(children) > 1:
+                table.append((children[0].interval, '', ''))
+                cls.__resolve_group(encoding, children[1], table, sites, resolved)
+                table.append((node.interval, '', ''))
+
+            # a lone template-parameter with no arguments still occupies one
+            # lexer slot, so register a single empty placeholder in the table.
+            else:
+                table.append((node.interval, '', ''))
+            return ''
+
+        @classmethod
+        def __resolve_type(cls, encoding, node, table, sites, resolved):
+            '''Resolve the type `node` of `encoding`, registering antecedents in `table`, back-reference usages in `sites`, and the `resolved` forms.'''
+            if not node:
+                return ''
+
+            # a builtin registers nothing and is already self-contained.
+            kind = node.kind
+            if kind in {'builtin', 'builtin2'}:
+                return node.value
+            elif kind == 'qualified-argument':
+                form = cls.__resolve_qualified(encoding, node, table, sites, resolved)
+            elif kind == 'named-type':
+                form = cls.__resolve_named(encoding, node, table, sites, resolved)
+            elif kind == 'std-type':
+                form = cls.__resolve_standard(encoding, node, table, sites, resolved)
+            elif kind == 'substitution-type':
+                form = cls.__resolve_substitution(encoding, node, table, sites, resolved)
+            elif kind == 'nested-name':
+                form = cls.__resolve_nested(encoding, node, table, sites, resolved)
+                prefix_form = form[1 : -1] if form[:1] == 'N' and form[-1:] == 'E' else ''
+                table.append((node.interval, form, prefix_form))
+            elif kind == 'pointer-to-member':
+                form = cls.__resolve_member(encoding, node, table, sites, resolved)
+            elif kind == 'vendor-type':
+                form = cls.__resolve_vendor(encoding, node, table, sites, resolved)
+            elif kind == 'array-type':
+                form = cls.__resolve_array(encoding, node, table, sites, resolved)
+            elif kind == 'function-type':
+                form = cls.__resolve_function(encoding, node, table, sites, resolved)
+            elif kind == 'pack-expansion':
+                form = cls.__resolve_pack(encoding, node, table, sites, resolved)
+            elif kind == 'argument-pack':
+                form = cls.__resolve_argument_pack(encoding, node, table, sites, resolved)
+            elif kind == 'literal':
+                form = cls.__resolve_literal(encoding, node, table, sites, resolved)
+            elif kind == 'template-parameter-type':
+                form = cls.__resolve_template_parameter(encoding, node, table, sites, resolved)
+
+            # a local-name, expression, or other opaque leaf cannot be
+            # decomposed for its own substitutions, so abort the symbol.
+            else:
+                start, stop = node.interval
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be resolved due to it being unsupported.".format('.'.join([__name__, cls.__name__]), encoding, start, "type:{:s}".format(kind)))
+
+            # record every resolved form under its node interval so that a
+            # later back-reference to that same type can recover the form.
+            if form:
+                resolved[node.interval] = form
+            return form
+
+        @classmethod
+        def __resolve_build(cls, encoding):
+            '''Build the ordered antecedent table over the itanium `encoding` for its encoding-name and signature arguments.'''
+            table, sites, resolved = [], {}, {}
+
+            # skip a leading internal-linkage "L", then locate the
+            # encoding-name so its end is known even if resolution aborts.
+            offset = 1 if encoding[:1] == 'L' else 0
+            name = cls._skip_encoding_name_(encoding, offset)
+            if not name:
+                return {}, {}, [], -1, 0
+            _, point = name.interval
+
+            # replay the encoding-name registrations, then resolve each
+            # signature argument, aborting when an opaque construct raises.
+            forms, cursor = [], offset
+            try:
+                children = name.children
+                if children and children[0].kind == 'nested-name':
+                    cls.__resolve_nested(encoding, children[0], table, sites, resolved)
+
+                # a bare template-id standing as the encoding-name registers
+                # its base name first, then resolves its argument group.
+                elif len(children) > 1 and children[1].kind == 'template-arguments':
+                    node = children[0]
+                    left, right = node.interval
+                    base = encoding[left : right]
+                    table.append((node.interval, base, base))
+                    cls.__resolve_group(encoding, children[1], table, sites, resolved)
+
+                # a local-name encoding, marked by a leading "Z", hides
+                # substitutions this walk cannot replay, so abort the symbol.
+                elif not children and encoding[offset : offset + 1] == 'Z':
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be resolved due to it being unsupported.".format('.'.join([__name__, cls.__name__]), encoding, offset, 'local-name'))
+
+                # walk the signature arguments after the encoding-name.
+                cursor = point
+                while 0 <= cursor < len(encoding) and encoding[cursor] != 'E':
+                    stop, argument = cls._skip_argument_(encoding, cursor)
+
+                    # stop at an argument that cannot be walked or advance,
+                    # pushing the cursor past the encoding to end the walk.
+                    if argument and stop > cursor:
+                        forms.append(((cursor, stop), cls.__resolve_type(encoding, argument, table, sites, resolved)))
+                        cursor = stop
+                    else:
+                        cursor = len(encoding)
+                    continue
+                return resolved, sites, forms, point, len(encoding)
+
+            # an unalignable construct stops the walk, but each use-site before
+            # it only refers backwards, so keep them and report how far it got.
+            except internal.exceptions.UnsupportedCapability:
+                iterable = itertools.chain(sites, resolved)
+                iterable = (itertools.chain([cursor], (right for _, right in iterable)))
+                return resolved, sites, forms, point, max(iterable)
+            return resolved, sites, forms, point, len(encoding)
+
+        @classmethod
+        def resolve(cls, string, range):
+            '''Return the self-contained encoding that the back-references within `range` of the Itanium-mangled `string` resolve to.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            _, encoding = cls.resolved(string).get((start, stop), ('', ''))
+            return encoding
+
+        @classmethod
+        def resolved(cls, string):
+            '''Return the resolved locator of every back-reference usage in the Itanium-mangled `string`, keyed by interval as ``substitution_references`` emits them.'''
+            result, encoding = {}, cls.__itanium_entity_encoding(string)
+            if encoding:
+                _, sites, _, _, _ = cls.__resolve_build(encoding)
+            else:
+                sites = {}
+
+            # shift each resolved usage from encoding coordinates back to
+            # whole-string coordinates, tagging it with the "type" domain.
+            Ftranslate = functools.partial(operator.add, len(string) - len(encoding))
+            for range, form in sites.items():
+                if form:
+                    result[tuple(map(Ftranslate, range))] = ('type', form)
+                continue
+            return result
+
+        __regex_substitution_pattern = re.compile(r'S[0-9A-Z]*_')
+        @classmethod
+        def contained(cls, string, range=()):
+            '''Return the fragment within the given `range` of the specified Itanium-mangled `string` with its back-references made self-contained, or an empty string when one of them cannot be.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            Ffilterwith = lambda left, right: lambda range: (lambda minimum, maximum: left <= minimum and maximum <= right)(*range)
+
+            # gather the fragment of the string and its entity encoding,
+            # returning the fragment if no itanium encoding was found in it.
+            fragment, encoding = string[start : stop], cls.__itanium_entity_encoding(string)
+            if not encoding:
+                return fragment
+
+            # resolve the encoding, then shift the range into the coordinates
+            # that each use-site and resolved node of the walk is recorded in.
+            offset = len(string) - len(encoding)
+            resolved, sites, _, _, visited = cls.__resolve_build(encoding)
+            start, stop = map(functools.partial(operator.add, -offset), [start, stop])
+
+            # a walk that stopped before the end of the range never reached the
+            # rest, so a back-reference there cannot be made self-contained.
+            unvisited = fragment[max(visited - start, 0):] if stop > visited else ''
+            if cls.__regex_substitution_pattern.search(unvisited):
+                return ''
+
+            # gather each use-site in the range, refuse the range when one was
+            # never resolved, and sort the others so they splice right to left.
+            Fsorted = lambda range: tuple(itertools.chain(range, [sites[range]]))
+            insides = sorted(filter(Ffilterwith(start, stop), sites), key=Fsorted)
+            if not all(sites[range] for range in insides):
+                return ''
+            elif not insides:
+                return fragment
+
+            # gather the resolved nodes and sort them to get every use-site.
+            Fsorted = lambda node: tuple(itertools.chain(node[:1], node[1], node[-1:]))
+            Fnode = lambda range: (operator.sub(*range[::-1]), range, resolved[range])
+            nodes = sorted(map(Fnode, filter(Ffilterwith(start, stop), resolved)), key=Fsorted)
+
+            # splice every use-site or innermost node to its resolved encoding.
+            edits, unique = [], {item for item in []}
+            for range in insides:
+                enclosing = [(span, node) for _, span, node in nodes if Ffilterwith(*span)(range)]
+
+                # check the form to figure out which key to use.
+                form = sites[range]
+                if form[:1] != 'N':
+                    key = range, form
+                elif form[-1:] != 'E':
+                    key = range, form
+                elif range in resolved:
+                    key = range, form
+                elif enclosing:
+                    key = next(node for node in enclosing)
+                else:
+                    return ''
+
+                # keep each edit once, since several use-sites can share the
+                # innermost resolved node that encloses all of them at once.
+                if key not in unique:
+                    unique.add(key)
+                    edits.append(key)
+                continue
+
+            # keep the outermost edits, the longest first at each start, and
+            # drop every edit that sits nested inside a longer one before it.
+            Fsorted = lambda edit: (lambda range, *_: (min(range), operator.sub(*range)))(*edit)
+            outermost, point = [], start
+            for range, form in sorted(edits, key=Fsorted):
+                left, right = range
+                if left >= point:
+                    outermost.append((range, form))
+                    point = right
+                continue
+
+            # splice every edit to its resolved encoding, right to left, so the
+            # earlier offsets stay valid while the later ones are replaced.
+            Ftranslate = functools.partial(operator.add, -start)
+            for range, form in outermost[::-1]:
+                left, right = map(Ftranslate, range)
+                fragment = ''.join([fragment[:left], form, fragment[right:]])
+            return fragment
+
+        @classmethod
         def _local_(cls, string):
             '''Decode the outermost local-scope and its branch from the encoding in the specified Itanium-mangled `string`.'''
             undecorated, nullbranch = name.stripped(string), ()
@@ -7060,10 +7742,11 @@ class mangled(object):
             elif not cls.__integral_type(typed):
                 return ()
 
-            # the type is referenced as encoded, and the value is kept signed.
+            # the type is made self-contained so that the reference to it can
+            # still be materialized on its own, and the value is kept signed.
             value = -int(number) if negative else +int(number)
-            left, right = typed.interval
-            return 'literal', ('type', string[left : right]), tuple([value]), path
+            contained = cls.contained(string, typed.interval)
+            return 'literal', ('type', contained), tuple([value]), path
 
         @classmethod
         def template_references(cls, string):
@@ -7082,8 +7765,8 @@ class mangled(object):
                 elif inner.kind == 'literal':
                     typed = inner.children[0] if getattr(inner, 'children', []) else None
                     if typed and typed.kind not in {'literal-value', 'mangled-name'}:
-                        left, right = typed.interval
-                        references.append(('type', ('type', stripped[left : right]), (), (argument, 0)))
+                        contained = cls.contained(stripped, typed.interval)
+                        references.append(('type', ('type', contained), (), (argument, 0)))
                     continue
                 elif inner.kind == 'expression':
                     continue
@@ -7093,15 +7776,15 @@ class mangled(object):
                         record = cls.__integer_reference(stripped, element, (argument, index))
 
                         # if we couldn't get an integer reference then just add
-                        # a reference to it as a type sliced from the encoding.
+                        # a reference to the member as a contained type.
                         if not record:
-                            left, right = member.interval
-                            record = ('type', ('type', stripped[left : right]), (), (argument, index))
+                            contained = cls.contained(stripped, member.interval)
+                            record = ('type', ('type', contained), (), (argument, index))
                         references.append(record)
                     continue
                 else:
-                    left, right = child.interval
-                    references.append(('type', ('type', stripped[left : right]), (), tuple([argument])))
+                    contained = cls.contained(stripped, child.interval)
+                    references.append(('type', ('type', contained), (), tuple([argument])))
                 continue
             return references
 
@@ -11563,6 +12246,558 @@ class mangled(object):
             return cls.__special_name_qualifiers(string)
 
         @classmethod
+        def substitution_references(cls, string):
+            '''Return the range, type, and token of each back-reference in the specified Microsoft-mangled `string`.'''
+            tags = {'substitution', 'backref', 'type-backref'}
+            length = len(string)
+
+            # the qualified name carries the name back-references, so lex it
+            # from just past the operator code or from the leading "?".
+            start = cls.__skip_operator(string) if string[1 : 2] == '?' else 1
+            result = []
+            if 0 <= start:
+                qualified = cls._skip_qualified_name_(string, start)
+                iterable = mangled._collect_leaves(qualified, tags) if qualified else []
+                result.extend(iterable)
+
+            # the function type information carries the type back-references,
+            # so we need to walk each type until the parameter terminator.
+            boundary = cls.__boundary(string)
+            if 0 <= boundary < length:
+                cursor = cls.__skip_function_class(string, boundary)
+                while 0 <= cursor < length and string[cursor] not in {'@', 'Z'}:
+                    skip, decoded = cls._skip_type_(string, cursor)
+                    if decoded and cursor < skip:
+                        result.extend(mangled._collect_leaves(decoded, tags))
+                    else:
+                        break
+                    cursor = skip
+                return result
+            return result
+
+        @classmethod
+        def contained(cls, string, range):
+            '''Return the fragment within the given `range` of the specified Microsoft-mangled `string` with each inner back-reference spliced into its contained encoding.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            fragment, undecorated = string[start : stop], name.stripped(string)
+            if not undecorated.startswith('?'):
+                return fragment
+
+            # gather each inner back-reference use-site that falls within the
+            # range, sorted so that the splicing runs from right to left.
+            _, sites, _, _, _, visited = cls.__resolve_build(undecorated)
+            iterable = ((bounds, domain, form) for bounds, (domain, form) in sites.items())
+            filtered = ((left, right, domain, form) for (left, right), domain, form in iterable if left >= start and right <= stop)
+            insides = sorted(filtered)
+
+            # a walk that stopped inside the range never resolved what follows,
+            # so the range is refused when a back-reference might be there.
+            if stop > visited and cls.__unresolved(string, (start, stop), visited, insides):
+                return ''
+
+            # a scope back-reference shares the fragment's chain terminator, so
+            # splice its component without the resolved form's terminator.
+            Ftranslate = functools.partial(operator.add, -start)
+            for left, right, domain, form in insides[::-1]:
+                left, right = map(Ftranslate, [left, right])
+                piece = form[:-1] if domain == 'scope' else form
+                lfragment, rfragment = fragment[:left], fragment[right:]
+                fragment = ''.join([lfragment, piece, rfragment])
+            return fragment
+
+        @classmethod
+        def __unresolved(cls, string, range, visited, spliced):
+            '''Return whether the given `range` of the Microsoft-mangled `string` holds a back-reference that a walk which stopped at the index `visited` could not have resolved, and that would not resolve the same within a carrier when the use-sites in `spliced` are spliced into it.'''
+            start, stop = range
+            point, node = cls._skip_type_(string, start)
+
+            # a range that is not one type cannot be lexed into its leaves, so
+            # any digit in the part that the walk never visited refuses it.
+            if point != stop or not node:
+                iterable = string[max(start, visited) : stop]
+                return any(character in cls.__numeric_characters for character in iterable)
+
+            # a template in the range scopes the back-references of its own
+            # arguments, so only the ones outside of it can refer elsewhere.
+            complete, exposed, queue = True, [], [node]
+            while queue:
+                item = queue.pop()
+                _, right = item.interval
+                if item.kind == 'template' or right <= visited:
+                    continue
+
+                # a symbol enclosing a local scope shares the tables around it,
+                # so its own back-references are gathered along with the rest.
+                elif item.kind in {'backref', 'type-backref'}:
+                    exposed.append((item.kind, item.value))
+                elif item.kind == 'enclosing':
+                    lexed, references = cls.__exposed(item.value)
+                    complete, exposed = complete and lexed, exposed + references
+                queue.extend(item.children)
+
+            # a splice registers a name that the scope never held, which shifts
+            # every back-reference after it, so only an unspliced range aligns.
+            if not exposed:
+                return not complete
+            elif not complete or spliced:
+                return True
+            return not cls.__aligned(string, range, exposed)
+
+        @classmethod
+        def __exposed(cls, string):
+            '''Return whether the Microsoft-mangled `string` lexes completely as a symbol, and the kind and token for each of its back-references that is not scoped by one of its templates.'''
+            length = len(string)
+            point = cls.__skip_operator(string) if string[1 : 2] == '?' else 1
+            qualified = cls._skip_qualified_name_(string, point) if 0 <= point else ()
+            trees = [qualified] if qualified else []
+
+            # walk each type of the signature until the parameter terminator.
+            boundary = cls.__boundary(string)
+            cursor = cls.__skip_function_class(string, boundary) if 0 <= boundary < length else -1
+            while 0 <= cursor < length and string[cursor] not in {'@', 'Z'}:
+                skip, decoded = cls._skip_type_(string, cursor)
+                if not decoded or skip <= cursor:
+                    break
+                trees.append(decoded)
+                cursor = skip
+
+            # the symbol is lexed completely only when its signature walk ended
+            # at the terminator of the parameters rather than at a failure.
+            complete = bool(qualified) and string[cursor : cursor + 1] in {'@', 'Z'}
+
+            # collect each back-reference that no template of it scopes, with
+            # those of any symbol that encloses one of the local scopes in it.
+            exposed, queue = [], trees[:]
+            while queue:
+                item = queue.pop()
+                if item.kind == 'template':
+                    continue
+                elif item.kind in {'backref', 'type-backref'}:
+                    exposed.append((item.kind, item.value))
+                elif item.kind == 'enclosing':
+                    lexed, references = cls.__exposed(item.value)
+                    complete, exposed = complete and lexed, exposed + references
+                queue.extend(item.children)
+            return complete, exposed
+
+        @classmethod
+        def __aligned(cls, string, range, references):
+            '''Return whether the back-references in `references` resolve the same within a carrier as within the scope around the template argument at the specified `range` of the Microsoft-mangled `string`.'''
+            indices = [cls.__numeric_characters[token] for kind, token in references if kind == 'backref']
+            typed = any(kind == 'type-backref' for kind, _ in references)
+            scope = cls.__argument_scope(string, range)
+            names, types = scope if scope else (-1, -1)
+
+            # the carrier holds its own name and no types before the range, so
+            # the scope can only hold its basename, which nothing may refer to.
+            if indices and names != 1:
+                return False
+            elif indices and min(indices) < 1:
+                return False
+            return not typed or types == 0
+
+        @classmethod
+        def __argument_lists(cls, string, index):
+            '''Return the seed and the arguments of each template argument list of the symbol at the given `index` of the Microsoft-mangled `string`.'''
+            symbol, lists = string[index:], []
+
+            # the leaf template opens its scope empty for an operator, and with
+            # its basename otherwise, which is how every other template opens.
+            if symbol.startswith('??$'):
+                _, branch = cls._template_(symbol)
+                children = branch.children if branch else ()
+                iterable = (cls._skip_type_(string, index + left) for left, _ in (child.interval for child in children))
+                lists.append((0 if symbol[3 : 4] == '?' else 1, [node for _, node in iterable]))
+
+            # gather the arguments of every other template in the name, and the
+            # lists of each symbol that encloses one of the local scopes in it.
+            point = cls.__skip_operator(symbol) if symbol[1 : 2] == '?' else 1
+            qualified = cls._skip_qualified_name_(string, index + point) if 0 <= point else ()
+            queue = list(itertools.chain([qualified] if qualified else [], *(arguments for _, arguments in lists)))
+            while queue:
+                item = queue.pop()
+                if not item:
+                    continue
+                elif item.kind == 'template':
+                    lists.append((1, [argument.children[0] if argument.children else () for argument in item.children[1:]]))
+                elif item.kind == 'enclosing':
+                    left, _ = item.interval
+                    lists.extend(cls.__argument_lists(string, left))
+                queue.extend(item.children)
+            return lists
+
+        @classmethod
+        def __argument_scope(cls, string, range=()):
+            '''Return the number of names and types that the scope has before the template argument at the given `range` of the Microsoft-mangled `string`.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+            # count what each earlier argument registers into the shared scope.
+            for seed, arguments in cls.__argument_lists(string, 0):
+                intervals = [argument.interval if argument else () for argument in arguments]
+                if (start, stop) not in intervals:
+                    continue
+
+                # only the arguments before the range fill its scope, so every
+                # one of them must have been lexed before its scope is counted.
+                index = intervals.index((start, stop))
+                if not all(arguments[:index]):
+                    return ()
+
+                # count the names registered by each earlier argument, refusing
+                # any scope where one of them has names that cannot be counted.
+                counts = [cls.__registered(argument) for argument in arguments[:index]]
+                if any(count < 0 for count in counts):
+                    return ()
+
+                # the scope holds the seed with the earlier names, and one type
+                # per multi-character argument, both capped like their tables.
+                iterable = (argument.interval for argument in arguments[:index])
+                names = seed + sum(counts)
+                types = sum(1 for left, right in iterable if right - left > 1)
+                return tuple(min(items, cls.__backref_cap) for items in [names, types])
+            return ()
+
+        @classmethod
+        def __registered(cls, node):
+            '''Return the number of names that the type `node` registers into the scope that it is decoded in.'''
+            count, queue = 0, [node]
+
+            # a fragment or a template registers one name, while a local scope
+            # or a function type registers some that cannot be told apart here.
+            while queue:
+                item = queue.pop()
+                if item.kind in {'fragment', 'template', 'anonymous'}:
+                    count += 1
+                elif item.kind == 'local-scope' or 'function' in item.kind:
+                    return -1
+                elif item.kind == 'template':
+                    pass
+                else:
+                    queue.extend(item.children)
+                continue
+            return count
+
+        @classmethod
+        def __resolve_template(cls, string, node, resolved, sites):
+            '''Resolve the template `node` of `string` in a fresh back-reference scope, registering usages in `sites` and the `resolved` forms.'''
+            children = node.children
+            start, stop = children[0].interval
+            basename = string[start : stop]
+
+            # template arguments decode in a scope of their own that begins
+            # with the basename, which leaves the tables around them alone.
+            names, types = ["{:s}@".format(basename)], []
+            pieces = ['?$', basename, '@']
+            for argument in children[1:]:
+                inner = argument.children[0] if argument.children else ()
+                piece = cls.__resolve_type(string, inner, names, types, resolved, sites) if inner else ''
+
+                # register each multi-character template argument as a type.
+                start, stop = argument.interval
+                if piece and stop - start > 1 and len(types) < cls.__backref_cap:
+                    types.append(piece)
+                pieces.append(piece)
+            return ''.join(pieces) if all(pieces) else ''
+
+        @classmethod
+        def __resolve_qualified(cls, string, node, names, types, resolved, sites):
+            '''Resolve the qualified-name `node` of `string`, registering name fragments in `names`, types in `types`, usages in `sites`, and the `resolved` forms.'''
+            pieces = []
+            for component in node.children:
+                start, stop = component.interval
+                kind = component.kind
+                if kind == 'backref':
+                    index = int(string[start : stop])
+
+                    # decline when the name back-reference is out of range.
+                    if not 0 <= index < len(names):
+                        return ''
+                    sites[component.interval] = ('scope', "{:s}@".format(names[index]))
+                    pieces.append(names[index])
+
+                # a name fragment registers and contributes its own text.
+                elif kind == 'fragment':
+                    fragment = string[start : stop + 1]
+                    if len(names) < cls.__backref_cap:
+                        names.append(fragment)
+                    pieces.append(fragment)
+
+                # a template component resolves and registers as one name.
+                elif kind == 'template':
+                    template = cls.__resolve_template(string, component, resolved, sites)
+                    if not template:
+                        return ''
+
+                    # register the resolved template name for later reuse.
+                    if len(names) < cls.__backref_cap:
+                        names.append("{:s}@".format(template))
+                    pieces.append("{:s}@".format(template))
+
+                # an anonymous name keeps its literal text and any trailing
+                # marker, then registers like an ordinary fragment.
+                elif kind == 'anonymous':
+                    fragment = string[start : stop + 1] if string[stop : stop + 1] == '@' else string[start : stop]
+                    if len(names) < cls.__backref_cap:
+                        names.append(fragment)
+                    pieces.append(fragment)
+
+                # a local scope embeds a nested function whose fragments
+                # register into the outer table, unreplayable here, so abort.
+                elif kind == 'local-scope':
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'local-scope'))
+                else:
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, "qualified:{:s}".format(kind)))
+                continue
+
+            # the resolved name ends with the qualified-name terminator.
+            return "{:s}@".format(''.join(pieces))
+
+        @classmethod
+        def __resolve_cv(cls, string, node, names, types, resolved, sites):
+            '''Resolve the cv-qualified type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            children = node.children
+            start, stop = node.interval
+            if len(children) > 1:
+                inner = cls.__resolve_type(string, children[1], names, types, resolved, sites)
+                return "{:s}{:s}".format(string[start : start + 2], inner)
+            return ''
+
+        @classmethod
+        def __resolve_named(cls, string, node, names, types, resolved, sites):
+            '''Resolve the class, struct, union, or enum type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            children = node.children
+            key, name_node = children[0], children[1] if len(children) > 1 else ()
+            start, stop = key.interval
+            if name_node and name_node.kind == 'qualified-name':
+                chain = cls.__resolve_qualified(string, name_node, names, types, resolved, sites)
+                return "{:s}{:s}".format(string[start : stop], chain) if chain else ''
+            return ''
+
+        @classmethod
+        def __resolve_pointer(cls, string, node, names, types, resolved, sites):
+            '''Resolve the data pointer type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            children = node.children
+            start, stop = children[0].interval
+            if len(children) >= 3 and children[1].kind == 'cv-class':
+                cv_start, cv_stop = children[1].interval
+                pointee = cls.__resolve_type(string, children[2], names, types, resolved, sites)
+                return "{:s}{:s}{:s}".format(string[start : stop], string[cv_start : cv_stop], pointee) if pointee else ''
+            raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'function-pointer'))
+
+        @classmethod
+        def __resolve_array(cls, string, node, names, types, resolved, sites):
+            '''Resolve the array type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            children = node.children
+            start, stop = children[0].interval
+            if len(children) > 1:
+                element = cls.__resolve_type(string, children[1], names, types, resolved, sites)
+                return "{:s}{:s}".format(string[start : stop], element) if element else ''
+            return ''
+
+        @classmethod
+        def __resolve_nttp(cls, string, node, names, types, resolved, sites):
+            '''Resolve the non-type template-parameter `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            start, stop = node.interval
+
+            # an integer, empty, or embedded-symbol NTTP is self-contained.
+            if node.kind in {'nttp-integer', 'nttp-empty', 'nttp-symbol'}:
+                return string[start : stop]
+
+            # an abstract-function-type NTTP, marked by "$$A6", registers its
+            # own signature's names and types into the surrounding tables, and
+            # this walk cannot replay them, so abort the symbol.
+            if node.kind == 'nttp-function-pointer':
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'nttp-function-pointer'))
+
+            # a reference or modified NTTP pairs a leading tag with an optional
+            # inner value that is resolved and appended after the tag.
+            iterable = (child for child in node.children)
+            tag, rest = next(iterable), tuple(iterable)
+            inner = rest[0] if rest else ()
+
+            # slice the tag text, then resolve the inner value.
+            left, right = tag.interval if tag else (start, start)
+            inner_form = cls.__resolve_type(string, inner, names, types, resolved, sites) if inner else ''
+            if inner_form:
+                return "{:s}{:s}".format(string[left : right], inner_form)
+            raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'nttp'))
+
+        @classmethod
+        def __resolve_type(cls, string, node, names, types, resolved, sites):
+            '''Resolve the type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            if not node:
+                return ''
+
+            # dispatch each type node by its kind to a resolver.
+            kind = node.kind
+            start, stop = node.interval
+            if kind == 'type-backref':
+                index = int(string[start : stop])
+                if not 0 <= index < len(types):
+                    return ''
+                sites[node.interval] = ('type', types[index])
+                form = types[index]
+            elif kind in {'primitive', 'extended-primitive'}:
+                form = node.value
+            elif kind == 'cv-type':
+                form = cls.__resolve_cv(string, node, names, types, resolved, sites)
+            elif kind in {'class-type', 'enum-type'}:
+                form = cls.__resolve_named(string, node, names, types, resolved, sites)
+            elif kind == 'pointer-type':
+                form = cls.__resolve_pointer(string, node, names, types, resolved, sites)
+            elif kind == 'array-type':
+                form = cls.__resolve_array(string, node, names, types, resolved, sites)
+            elif kind.startswith('nttp'):
+                form = cls.__resolve_nttp(string, node, names, types, resolved, sites)
+            elif kind == 'member-pointer-type':
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'member-pointer'))
+            else:
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, "type:{:s}".format(kind)))
+
+            # record each resolved type form under its node interval.
+            if form:
+                resolved[node.interval] = form
+            return form
+
+        @classmethod
+        def __resolve_leaf(cls, string, resolved, sites):
+            '''Resolve the arguments of the template from the Microsoft-mangled `string` naming the leaf symbol in a back-reference scope of their own, registering usages in `sites` and the `resolved` forms.'''
+            _, branch = cls._template_(string)
+            operator = string[3 : 4] == '?'
+
+            # the arguments are only located for a named template, or for an
+            # operator template whose operator code is a single character.
+            if not branch or operator and string[4 : 5] == '_':
+                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, 3, 'leaf-template'))
+
+            # an operator code is never memorized, so only a named template
+            # seeds the fresh scope of its arguments with its own basename.
+            separator = string.find('@', 3)
+            basename = '' if operator else string[3 : separator]
+            names, types = ["{:s}@".format(basename)] if basename else [], []
+
+            # walk each argument with the type walker, refusing one that the
+            # walker does not end at the same place as the template ends it.
+            for argument in branch.children:
+                start, stop = argument.interval
+                point, node = cls._skip_type_(string, start)
+                if point != stop or not node:
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'leaf-argument'))
+
+                # resolve the argument, registering it as a type when longer
+                # than one character in the same way a scope template does.
+                form = cls.__resolve_type(string, node, names, types, resolved, sites)
+                if form and stop - start > 1 and len(types) < cls.__backref_cap:
+                    types.append(form)
+                continue
+
+        @classmethod
+        def __resolve_build(cls, string):
+            '''Build the two MSVC back-reference tables over the qualified name and signature of `string`.'''
+            names, types, resolved, sites = [], [], {}, {}
+
+            # reject a symbol that does not begin with the microsoft "?".
+            if not string.startswith('?'):
+                return {}, {}, [], -1, -1, 0
+
+            # skip past a leading operator name when the symbol opens with a
+            # second "?", otherwise begin just after the first.
+            start = cls.__skip_operator(string) if string[1 : 2] == '?' else 1
+            if start < 0:
+                return {}, {}, [], -1, -1, 0
+
+            # locate the qualified name that follows the operator.
+            name_node = cls._skip_qualified_name_(string, start)
+            if not name_node:
+                return {}, {}, [], -1, -1, 0
+            _, after = name_node.interval
+            length = len(string)
+
+            # a walk that stops early reports how far it got, which is the end
+            # of the furthest use-site or resolved type that it has recorded.
+            Fvisited = lambda: max(itertools.chain([0], (right for _, right in itertools.chain(sites, resolved))))
+
+            # resolve the qualified name, then the signature, where an opaque
+            # construct raises UnsupportedCapability to abort the whole symbol.
+            forms, sig_start, cursor = [], -1, -1
+            try:
+                # the arguments of a template naming the symbol have a scope of
+                # their own, and the template is never memorized as a name.
+                if string.startswith('??$'):
+                    cls.__resolve_leaf(string, resolved, sites)
+                cls.__resolve_qualified(string, name_node, names, types, resolved, sites)
+
+                # a data symbol is a storage-class digit then a single type.
+                if string[after : after + 1] in cls.__data_storage_classes:
+                    stop, type_node = cls._skip_type_(string, after + 1)
+                    form = cls.__resolve_type(string, type_node, names, types, resolved, sites) if type_node and stop > after + 1 else ''
+                    return resolved, sites, [((after + 1, stop), form)], after + 1, stop, length if form else Fvisited()
+
+                # a function symbol skips past the function-class to its return
+                # type or the "@" terminator.
+                cursor = cls.__skip_function_class(string, after)
+                if cursor < 0:
+                    return resolved, sites, [], -1, -1, Fvisited()
+                sig_start = cursor
+
+                # a constructor or destructor keeps its "@" no-return marker.
+                if string[cursor : cursor + 1] == '@':
+                    cursor += 1
+                    sig_start = cursor
+
+                # any other return type is resolved and emitted but never
+                # registered as a back-reference.
+                else:
+                    stop, type_node = cls._skip_type_(string, cursor)
+                    form = cls.__resolve_type(string, type_node, names, types, resolved, sites) if type_node and stop > cursor else ''
+                    forms.append(((cursor, stop), form))
+                    cursor = stop if stop > cursor else length
+
+                # each parameter type registers into the type table when it is
+                # longer than a single back-reference.
+                while 0 <= cursor < length and string[cursor] not in {'@', 'Z'}:
+                    stop, type_node = cls._skip_type_(string, cursor)
+                    if stop <= cursor or not type_node:
+                        break
+
+                    # resolve the parameter type, registering it as a
+                    # back-reference when it is longer than a single character.
+                    form = cls.__resolve_type(string, type_node, names, types, resolved, sites)
+                    if stop - cursor > 1 and form and len(types) < cls.__backref_cap:
+                        types.append(form)
+
+                    # record the parameter's interval with its resolved form.
+                    forms.append(((cursor, stop), form))
+                    cursor = stop
+
+            # an unalignable construct stops the walk, but each use-site before
+            # it only refers backwards, so keep them and report how far it got.
+            except internal.exceptions.UnsupportedCapability:
+                return resolved, sites, [], -1, -1, Fvisited()
+
+            # the walk got through the whole signature only if every form was
+            # resolved and it stopped at the terminator of the parameters.
+            if all(form for _, form in forms) and string[cursor : cursor + 1] in {'@', 'Z'}:
+                return resolved, sites, forms, sig_start, cursor, length
+            return resolved, sites, forms, sig_start, cursor, Fvisited()
+
+        @classmethod
+        def resolve(cls, string, range):
+            '''Return the encoding that the back-reference within the given `range` of the Microsoft-mangled `string` resolves to.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            _, encoding = cls.resolved(string).get((start, stop), ('', ''))
+            return encoding
+
+        @classmethod
+        def resolved(cls, string):
+            '''Return the resolved locator of every back-reference usage in the Microsoft-mangled `string` as a substitution reference.'''
+            undecorated = name.stripped(string)
+            if undecorated and undecorated.startswith('?'):
+                _, sites, _, _, _, _ = cls.__resolve_build(undecorated)
+                return {interval: locator for interval, locator in sites.items()}
+            return {}
+
+        @classmethod
         def _local_(cls, string):
             '''Decode the outermost local-scope and its branch from the specified Microsoft-mangled `string`.'''
             undecorated, nullbranch = name.stripped(string), ()
@@ -11715,27 +12950,6 @@ class mangled(object):
             return references
 
         @classmethod
-        def __standalone_type(cls, string, range):
-            '''Return whether the integral type at the given `range` of the Microsoft-mangled `string` holds no back-references.'''
-            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-
-            # a builtin type has no name, and an enumeration spells its name
-            # only after the code that its underlying integer type is given.
-            if '@' not in string[start : stop]:
-                return True
-            elif string[start : start + 1] == 'W':
-                qualified = cls._skip_qualified_name_(string, start + 2)
-            else:
-                qualified = mangled.branch()
-
-            # each component must be a plain fragment, as a back-reference or a
-            # template may depend on a name that the standalone type lacks.
-            if qualified and qualified.children:
-                iterable = (child.kind for child in qualified.children)
-                return all(kind == 'fragment' for kind in iterable)
-            return False
-
-        @classmethod
         def __integer_reference(cls, string, range, path):
             '''Return the reference to the integer that is the non-type template argument of `string` at the given `range` under the template-argument `path`.'''
             start, stop = range if isinstance(range, tuple) and range else (0, len(string))
@@ -11757,10 +12971,9 @@ class mangled(object):
             elif index != stop:
                 return ()
 
-            # only a deduced integer encodes the type that it is cast to, kept
-            # when it holds no back-reference that would resolve elsewhere.
-            standalone = deduced and cls.__standalone_type(string, (start + 2, point))
-            typed = string[start + 2 : point] if standalone else ''
+            # only a deduced integer encodes the type that it is cast to, which
+            # is made self-contained so its back-references resolve in place.
+            typed = cls.contained(string, (start + 2, point)) if deduced else ''
             return 'literal', ('type', typed), tuple([value]), path
 
         @classmethod
@@ -11773,7 +12986,7 @@ class mangled(object):
             if string[start : start + 1] == '$':
                 record = cls.__integer_reference(string, (start, stop), path)
             else:
-                record = ('type', ('type', string[start : stop]), (), path)
+                record = ('type', ('type', cls.contained(string, (start, stop))), (), path)
             references = [record] if record else []
 
             # descend into a nested template for the given argument.
