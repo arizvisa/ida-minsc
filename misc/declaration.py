@@ -4025,99 +4025,25 @@ class name(object):
         getattr(idaapi, 'MNG_SHORT_U',   0x00200000),
     ]
 
-    # microsoft operator tables.
-    __operator_microsoft_single = {
-        '0': 'constructor',
-        '1': 'destructor',
-        '2': 'operator new',
-        '3': 'operator delete',
-        '4': 'operator=',
-        '5': 'operator>>',
-        '6': 'operator<<',
-        '7': 'operator!',
-        '8': 'operator==',
-        '9': 'operator!=',
-        'A': 'operator[]',
-        'B': 'operator<cast>',
-        'C': 'operator->',
-        'D': 'operator*',
-        'E': 'operator++',
-        'F': 'operator--',
-        'G': 'operator-',
-        'H': 'operator+',
-        'I': 'operator&',
-        'J': 'operator->*',
-        'K': 'operator/',
-        'L': 'operator%',
-        'M': 'operator<',
-        'N': 'operator<=',
-        'O': 'operator>',
-        'P': 'operator>=',
-        'Q': 'operator,',
-        'R': 'operator()',
-        'S': 'operator~',
-        'T': 'operator^',
-        'U': 'operator|',
-        'V': 'operator&&',
-        'W': 'operator||',
-        'X': 'operator*=',
-        'Y': 'operator+=',
-        'Z': 'operator-=',
-    }
+    # tokens that we can use to parse an unmangled string.
+    __unmangled_tokens__ = ['()', '<>', '[]', '{}', "`'", ' ', ',', '*', '&', ['::']]
 
-    __operator_microsoft_underscored = {
-        '0': 'operator/=',
-        '1': 'operator%=',
-        '2': 'operator>>=',
-        '3': 'operator<<=',
-        '4': 'operator&=',
-        '5': 'operator|=',
-        '6': 'operator^=',
-        '7': 'vftable',
-        '8': 'vbtable',
-        '9': 'vcall',
-        'A': 'typeof',
-        'B': 'local static guard',
-        'C': 'string',
-        'D': 'vbase destructor',
-        'E': 'vector deleting destructor',
-        'F': 'default constructor closure',
-        'G': 'scalar deleting destructor',
-        'H': 'vector constructor iterator',
-        'I': 'vector destructor iterator',
-        'J': 'vector vbase constructor iterator',
-        'K': 'virtual displacement map',
-        'L': 'eh vector constructor iterator',
-        'M': 'eh vector destructor iterator',
-        'N': 'eh vector vbase constructor iterator',
-        'O': 'copy constructor closure',
-        'P': 'udt returning',
-        'R': 'RTTI',
-        'S': 'local vftable',
-        'T': 'local vftable constructor closure',
-        'U': 'operator new[]',
-        'V': 'operator delete[]',
-        'X': 'placement delete closure',
-        'Y': 'placement delete[] closure',
-    }
+    # prefixes to strip in order to get at the mangled name.
+    __prefixes__ = [
+        '__imp_load_',
+        '__imp_stub_',
+        '__imp__',
+        '__imp_',
+        '_imp_',
+        '__delayLoadHelper2@',
+        'j_'
+    ]
 
-    __operator_microsoft_dunderscored = {
-        'A': 'managed vector constructor iterator',
-        'B': 'managed vector destructor iterator',
-        'C': 'eh vector copy constructor iterator',
-        'D': 'eh vector vbase copy constructor iterator',
-        'E': 'dynamic initializer for',
-        'F': 'dynamic atexit destructor for',
-        'G': 'vector copy constructor iterator',
-        'H': 'vector vbase copy constructor iterator',
-        'I': 'managed vector copy constructor iterator',
-        'J': 'local static thread guard',
-        'K': 'operator ""',
-        'L': 'co_await',
-    }
+    # regular expressions for different parts of the name.
+    __regex_bare_function__ = re.compile(r'^(?:_|@)?[^@]+@@?\d+$')
 
-    # Itanium operator tables.
-    __operator_itanium = {
+    # Itanium operator table.
+    __operator_itanium__ = {
         'nw': 'operator new',
         'na': 'operator new[]',
         'dl': 'operator delete',
@@ -4171,51 +4097,371 @@ class name(object):
         'aw': 'co_await',
     }
 
-    # mangled kinds for code types.
-    __microsoft_code_kinds = {
-        'vcall',
+    # Microsoft operator tables.
+    __operator_microsoft_single__ = {
+        '0': 'constructor',
+        '1': 'destructor',
+        '2': 'operator new',
+        '3': 'operator delete',
+        '4': 'operator=',
+        '5': 'operator>>',
+        '6': 'operator<<',
+        '7': 'operator!',
+        '8': 'operator==',
+        '9': 'operator!=',
+        'A': 'operator[]',
+        'B': 'operator<cast>',
+        'C': 'operator->',
+        'D': 'operator*',
+        'E': 'operator++',
+        'F': 'operator--',
+        'G': 'operator-',
+        'H': 'operator+',
+        'I': 'operator&',
+        'J': 'operator->*',
+        'K': 'operator/',
+        'L': 'operator%',
+        'M': 'operator<',
+        'N': 'operator<=',
+        'O': 'operator>',
+        'P': 'operator>=',
+        'Q': 'operator,',
+        'R': 'operator()',
+        'S': 'operator~',
+        'T': 'operator^',
+        'U': 'operator|',
+        'V': 'operator&&',
+        'W': 'operator||',
+        'X': 'operator*=',
+        'Y': 'operator+=',
+        'Z': 'operator-=',
     }
 
-    # mangled kinds for data types.
-    __microsoft_data_kinds = {
+    __operator_microsoft_underscored__ = {
+        '0': 'operator/=',
+        '1': 'operator%=',
+        '2': 'operator>>=',
+        '3': 'operator<<=',
+        '4': 'operator&=',
+        '5': 'operator|=',
+        '6': 'operator^=',
+        '7': 'vftable',
+        '8': 'vbtable',
+        '9': 'vcall',
+        'A': 'typeof',
+        'B': 'local static guard',
+        'C': 'string',
+        'D': 'vbase destructor',
+        'E': 'vector deleting destructor',
+        'F': 'default constructor closure',
+        'G': 'scalar deleting destructor',
+        'H': 'vector constructor iterator',
+        'I': 'vector destructor iterator',
+        'J': 'vector vbase constructor iterator',
+        'K': 'virtual displacement map',
+        'L': 'eh vector constructor iterator',
+        'M': 'eh vector destructor iterator',
+        'N': 'eh vector vbase constructor iterator',
+        'O': 'copy constructor closure',
+        'P': 'udt returning',
+        'R': 'RTTI',
+        'S': 'local vftable',
+        'T': 'local vftable constructor closure',
+        'U': 'operator new[]',
+        'V': 'operator delete[]',
+        'X': 'placement delete closure',
+        'Y': 'placement delete[] closure',
+    }
+
+    __operator_microsoft_dunderscored__ = {
+        'A': 'managed vector constructor iterator',
+        'B': 'managed vector destructor iterator',
+        'C': 'eh vector copy constructor iterator',
+        'D': 'eh vector vbase copy constructor iterator',
+        'E': 'dynamic initializer for',
+        'F': 'dynamic atexit destructor for',
+        'G': 'vector copy constructor iterator',
+        'H': 'vector vbase copy constructor iterator',
+        'I': 'managed vector copy constructor iterator',
+        'J': 'local static thread guard',
+        'K': 'operator ""',
+        'L': 'co_await',
+        'M': 'operator<=>',
+    }
+
+    # mangled kinds for code and data types.
+    __itanium_code_kinds__ = frozenset()
+
+    __itanium_data_kinds__ = {
+        'V': (idaapi.FF_DATA, 'vtable'),
+        'T': (idaapi.FF_DATA, 'vtt'),
+        'I': (idaapi.FF_DATA, 'typeinfo for'),
+        'S': (idaapi.FF_DATA, 'typeinfo name for'),
+        'C': (idaapi.FF_DATA, 'construction vtable for'),
+        'A': (idaapi.FF_DATA, 'template parameter object for'),
+        'W': (idaapi.FF_CODE, 'thread-local wrapper routine for'),
+        'H': (idaapi.FF_CODE, 'thread-local initialization routine for'),
+        'h': (idaapi.FF_CODE, 'non-virtual thunk to'),
+        'v': (idaapi.FF_CODE, 'virtual thunk to'),
+    }
+
+    __microsoft_code_kinds__ = frozenset({
+        'vcall',
+    })
+
+    __microsoft_data_kinds__ = frozenset({
         'vftable',
         'vbtable',
         'local vftable',
         'string',
         'RTTI',
         'udt returning',
+    })
+
+    # labels for different itanium constructors/destructors
+    __itanium_structor_labels__ = {
+        'C1': 'complete',
+        'C2': 'base',
+        'C3': 'complete-allocating',
+        'C4': 'complete',
+        'C5': 'base',
+        'CI1': 'complete-inheriting',
+        'CI2': 'base-inheriting',
+        'CI3': 'complete-inheriting',
+        'D0': 'deleting',
+        'D1': 'complete',
+        'D2': 'base',
+        'D4': 'complete',
+        'D5': 'base',
     }
 
-    __itanium_data_kinds = {
-        'V': (idaapi.FF_DATA, 'vtable'),
-        'T': (idaapi.FF_DATA, 'vtt'),
-        'I': (idaapi.FF_DATA, 'typeinfo'),
-        'S': (idaapi.FF_DATA, 'typeinfo-name'),
-        'C': (idaapi.FF_DATA, 'construction-vtable'),
-        'W': (idaapi.FF_CODE, 'tls-wrapper'),
-        'H': (idaapi.FF_CODE, 'tls-init'),
-        'h': (idaapi.FF_CODE, 'non-virtual-thunk'),
-        'v': (idaapi.FF_CODE, 'virtual-thunk'),
+    # character sets for lexing.
+    __numeric_characters__ = frozenset('0123456789')
+    __hexadecimal_characters__ = frozenset('0123456789abcdefABCDEF')
+    __alphaupper_characters__ = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    __alphalower_characters__ = frozenset('abcdefghijklmnopqrstuvwxyz')
+
+    # composite character sets.
+    __microsoft_characters__ = frozenset(itertools.chain(__alphaupper_characters__, __alphalower_characters__))
+    __itanium_characters__ = frozenset(itertools.chain(__numeric_characters__, __alphaupper_characters__))
+
+    # the atbash body encodes a digit as "Z" for zero down to "Q" for nine.
+    __precompiled_digits = {character : str(digit) for digit, character in enumerate('ZYXWVUTSRQ')}
+
+    # These are our operator tables that are used for mapping unparsable
+    # operators into parsable ones (slugs). We aim for semantics preservation.
+    __operators__ = {
+        'constructor':                                      'constructor',
+        'destructor':                                       'destructor',
+
+        'string':                                           'string',
+        'typeof':                                           'typeof',
+        'vftable':                                          'vftable',
+        'vbtable':                                          'vbtable',
+        'vtable':                                           'vftable',
+        'vtt':                                              'vtt',
+        'vcall':                                            'vcall',
+        'co_await':                                         'co_await',
+
+        'operator new':                                     'operator_new',
+        'operator new[]':                                   'operator_new_array',
+        'operator delete':                                  'operator_delete',
+        'operator delete[]':                                'operator_delete_array',
+        'placement delete closure':                         'placement_delete_closure',
+        'placement delete[] closure':                       'placement_delete_array_closure',
+
+        'udt returning':                                    'udt_returning',
+        'virtual displacement map':                         'vdispmap',
+        'copy constructor closure':                         'copy_constructor_closure',
+        'default constructor closure':                      'default_constructor_closure',
+        'dynamic atexit destructor for':                    'dynamic_atexit_',
+        'dynamic initializer for':                          'initializer_',
+        'scalar deleting destructor':                       'scalar_deleting_destructor',
+        'vbase destructor':                                 'vbase_destructor',
+        'vector constructor iterator':                      '__vec_ctor_iter',
+        'vector copy constructor iterator':                 '__vec_copy_ctor_iter',
+        'vector deleting destructor':                       '__vec_deleting_dtor',
+        'vector destructor iterator':                       '__vec_dtor_iter',
+        'vector vbase constructor iterator':                '__vec_vbase_ctor_iter',
+        'vector vbase copy constructor iterator':           '__vec_vbase_copy_ctor_iter',
+
+        'operator+':                                        'operator_add',
+        'operator+=':                                       'operator_add_assign',
+        'operator&&':                                       'operator_and',
+        'operator=':                                        'operator_assign',
+        'operator&':                                        'operator_band',
+        'operator&=':                                       'operator_band_assign',
+        'operator~':                                        'operator_bnot',
+        'operator|':                                        'operator_bor',
+        'operator|=':                                       'operator_bor_assign',
+        'operator^':                                        'operator_bxor',
+        'operator^=':                                       'operator_bxor_assign',
+        'operator()':                                       'operator_call',
+        'operator<cast>':                                   'operator_cast',
+        'operator,':                                        'operator_comma',
+        'operator--':                                       'operator_decrement',
+        'operator/':                                        'operator_divide',
+        'operator/=':                                       'operator_divide_assign',
+        'operator==':                                       'operator_equal',
+        'operator>':                                        'operator_greater',
+        'operator>=':                                       'operator_greaterequal',
+        'operator++':                                       'operator_increment',
+        'operator<':                                        'operator_less',
+        'operator<=':                                       'operator_lessequal',
+        'operator ""':                                      'operator_literal',
+        'operator""':                                       'operator_literal',
+        'operator*':                                        'operator_multiply',
+        'operator*=':                                       'operator_multiply_assign',
+        'operator!':                                        'operator_not',
+        'operator!=':                                       'operator_notequal',
+        'operator||':                                       'operator_or',
+        'operator->':                                       'operator_pointer',
+        'operator->*':                                      'operator_pointer_member',
+        'operator%':                                        'operator_remainder',
+        'operator%=':                                       'operator_remainder_assign',
+        'operator<<':                                       'operator_shiftleft',
+        'operator<<=':                                      'operator_shiftleft_assign',
+        'operator>>':                                       'operator_shiftright',
+        'operator>>=':                                      'operator_shiftright_assign',
+        'operator<=>':                                      'operator_spaceship',
+        'operator[]':                                       'operator_subscript',
+        'operator-':                                        'operator_subtract',
+        'operator-=':                                       'operator_subtract_assign',
+        'operator?':                                        'operator_ternary',
+
+        'eh vector constructor iterator':                   'eh::__vec_ctor_iter',
+        'eh vector copy constructor iterator':              'eh::__vec_copy_ctor_iter',
+        'eh vector destructor iterator':                    'eh::__vec_dtor_iter',
+        'eh vector vbase constructor iterator':             'eh::__vec_vbase_ctor_iter',
+        'eh vector vbase copy constructor iterator':        'eh::__vec_vbase_copy_ctor_iter',
+
+        'local static guard':                               'local::static_guard',
+        'local static thread guard':                        'local::static_thread_guard',
+        'local vftable':                                    'local::vftable',
+        'local vftable constructor closure':                'local::vftable_constructor_closure',
+
+        'managed vector constructor iterator':              'managed::__vec_ctor_iter',
+        'managed vector copy constructor iterator':         'managed::__vec_copy_ctor_iter',
+        'managed vector destructor iterator':               'managed::__vec_dtor_iter',
+
+        'typeinfo for':                                     'typeinfo',
+        'typeinfo name for':                                'typeinfo_name',
+        'guard variable for':                               'guard_variable',
+        'reference temporary for':                          'reference_temporary',
+        'construction vtable for':                          'construction_vtable',
+        'template parameter object for':                    'template_parameter_object',
+        'transaction clone for':                            'transaction_clone',
+        'thread-local initialization routine for':          'tls_init',
+        'thread-local wrapper routine for':                 'tls_wrapper',
+
+        # Now we can define all the mappings for the different thunk types.
+        'non-virtual thunk to':                             'static_thunk',
+        'virtual thunk to':                                 'thunk',
+        'covariant return thunk to':                        'covariant_return',
+
+        # All of the RTTI types supported by the Microsoft-mangling scheme.
+        'RTTI':                                             'rtti',
+        'RTTI Type Descriptor':                             'rtti_type_descriptor',
+        'RTTI Base Class Array':                            'rtti_base_array',
+        'RTTI Base Class Descriptor':                       'rtti_base_descriptor',
+        'RTTI Class Hierarchy Descriptor':                  'rtti_hierarchy_descriptor',
+        'RTTI Complete Object Locator':                     'rtti_locator',
     }
 
-    # prefixes to strip in order to get at the mangled name.
-    __prefixes = [
-        '__imp_load_',
-        '__imp_stub_',
-        '__imp__',
-        '__imp_',
-        '_imp_',
-        '__delayLoadHelper2@',
-        'j_'
+    __backticks__ = {
+        "`anonymous namespace'":                            'anonymous',
+        "`base-instance'":                                  'base_instance',
+        "`class constructor`":                              'class_constructor',
+        "`class destructor`":                               'class_destructor',
+        "`construction vtable for'":                        'construction_vtable',
+        "`copy constructor closure'":                       'copy_constructor_closure',
+        "`copy-region-'":                                   'copy_region_',
+        "`covariant return thunk to'":                      'covariant_return',
+        "`default constructor closure'":                    'default_constructor_closure',
+        "`dynamic atexit destructor for '":                 'dynamic_atexit_',
+        "`dynamic initializer for '":                       'initializer_',
+        "`eh vector constructor iterator'":                 'eh::__vec_ctor_iter',
+        "`eh vector copy constructor iterator'":            'eh::__vec_copy_ctor_iter',
+        "`eh vector destructor iterator'":                  'eh::__vec_dtor_iter',
+        "`eh vector vbase constructor iterator'":           'eh::__vec_vbase_ctor_iter',
+        "`eh vector vbase copy constructor iterator'":      'eh::__vec_vbase_copy_ctor_iter',
+        "`global constructor keyed to'":                    'global_constructor_',
+        "`global destructor keyed to'":                     'global_destructor_',
+        "`guard variable for'":                             'guard_variable',
+        "`local static destructor helper'":                 'local::static_destructor_helper',
+        "`local static guard'":                             'local::static_guard',
+        "`local static thread guard'":                      'local::static_thread_guard',
+        "`local vftable constructor closure'":              'local::vftable_constructor_closure',
+        "`local vftable'":                                  'local::vftable',
+        "`managed vector constructor iterator'":            'managed::__vec_ctor_iter',
+        "`managed vector copy constructor iterator'":       'managed::__vec_copy_ctor_iter',
+        "`managed vector destructor iterator'":             'managed::__vec_dtor_iter',
+        "`non-virtual thunk to'":                           'static_thunk',
+        "`omni callsig'":                                   'omni_callsig',
+        "`placement delete[] closure'":                     'placement_delete_array_closure',
+        "`placement delete closure'":                       'placement_delete_closure',
+        "`scalar deleting destructor'":                     'scalar_deleting_destructor',
+        "`static-initialization-fun'":                      'static_initialization',
+        "`static-termination-fun'":                         'static_termination',
+        "`string literal'":                                 'string_literal',
+        "`string'":                                         'string',
+        "`template-parameter'":                             'template_parameter',
+        "`template static data member constructor helper'": 'static_template_helper_constructor',
+        "`template static data member destructor helper'":  'static_template_helper_destructor',
+        "`temp-'":                                          'temp_',
+        "`transaction clone for'":                          'transaction_clone',
+        "`reference temporary for'":                        'reference_temporary',
+        "`template parameter object for'":                  'template_parameter_object',
+        "`thread-local initialization routine for'":        'tls_init',
+        "`thread-local wrapper routine for'":               'tls_wrapper',
+        "`typeinfo for'":                                   'typeinfo',
+        "`typeinfo name for'":                              'typeinfo_name',
+        "`typeof'":                                         'typeof',
+        "`udt returning'":                                  'udt_returning',
+        "`vbase destructor'":                               'vbase_destructor',
+        "`vbtable'":                                        'vbtable',
+        "`vcall'":                                          'vcall',
+        "`vector constructor iterator'":                    '__vec_ctor_iter',
+        "`vector copy constructor iterator'":               '__vec_copy_ctor_iter',
+        "`vector deleting destructor'":                     '__vec_deleting_dtor',
+        "`vector destructor iterator'":                     '__vec_dtor_iter',
+        "`vector vbase constructor iterator'":              '__vec_vbase_ctor_iter',
+        "`vector vbase copy constructor iterator'":         '__vec_vbase_copy_ctor_iter',
+        "`vftable'":                                        'vftable',
+        "`virtual-base-instance'":                          'vbaseinstance',
+        "`virtual-base-ptr'":                               'vbaseptr',
+        "`virtual displacement map'":                       'vdispmap',
+        "`virtual-fn-table-ptr-table'":                     'vfunctable_ptrt',
+        "`virtual-fn-table-ptr'":                           'vfunctable_ptr',
+        "`virtual thunk to'":                               'thunk',
+        "`vtable for'":                                     'vftable',
+        "`vtbl'":                                           'vtable',
+        "`VTT for'":                                        'vtt',
+
+        # runtime-type information
+        "`RTTI Type Descriptor'":                           'rtti_type_descriptor',
+        "`RTTI Base Class Descriptor'":                     'rtti_base_descriptor',
+        "`RTTI ":                                           'rtti_',
+        "`RTTI Base Class Descriptor at ()'":               'rtti_base_descriptor_',
+        "`RTTI Base Class Array'":                          'rtti_base_array',
+        "`RTTI Class Hierarchy Descriptor'":                'rtti_hierarchy_descriptor',
+        "`RTTI Complete Object Locator'":                   'rtti_locator',
+
+        # unknown
+        "`__vdthk__'": '__vdthk__',
+        "`adjustor{}'": 'adjustor',
+        "`vtordisp{}'": 'vtordisp',
+    }
+
+    __backtick_prefixes__ = [
+        "`dynamic atexit destructor for '",
+        "`RTTI Base Class Descriptor at ",
+        "`dynamic initializer for '",
+        "`RTTI ",
     ]
 
-    # various character sets that compose parts of the name.
-    __numeric_characters = frozenset('0123456789')
-    __hexadecimal_characters__ = frozenset('0123456789abcdefABCDEF')
-    __alphaupper_characters = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZ')
-    __alphalower_characters = frozenset('abcdefghijklmnopqrstuvwxyz')
-    __alpha_characters = frozenset('ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz')
-    __itanium_characters = frozenset('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ')
+    # Store the glyphs that interfere with parsing an unmangled operator.
+    __operator_glyphs__ = ['<=>', '<<=', '>>=', r'->\*', '<<', '>>', '<=', '>=', '->', '<', '>']
 
     @classmethod
     def demangle(cls, string, flags=False):
@@ -4227,7 +4473,13 @@ class name(object):
         """
         undecorated = cls.stripped(string)
         if not undecorated:
-            return None
+            return ''
+
+        # a precompiled-header symbol is not demangle-able by the disassembler, so
+        # render it as its decoded build path.
+        elif undecorated.startswith('__@@_PchSym_@') and cls.precompiled(string):
+            path, tag, version = cls.precompiled(string)
+            return path
 
         # Figure out whether we're using one of the default flags.
         if isinstance(flags, types.bool):
@@ -4240,17 +4492,49 @@ class name(object):
         # Now we can actually demangle the undecorated string.
         Fdemangle_name = idaapi.demangle_name2 if hasattr(idaapi, 'demangle_name2') else idaapi.demangle_name
         res = Fdemangle_name(utils.string.to(undecorated), flag)
-        return utils.string.of(res) or None
+        return utils.string.of(res) or ''
+
+    # now we need to define the mappings and related things that we will use to
+    # neutralize the glyphs that make unmangled strings hard to parse. we also
+    # need to clearly define what is considered an unmangled operator.
+    __regex_operator_glyphs = re.compile(r"\b({:s})({:s})".format(r'operator\s*', '|'.join(__operator_glyphs__)))
+    __regex_operator_spaces = re.compile(r'\boperator\s*""\s+(?=[A-Za-z_])')
+    __neutralize_angles__ = {ord('<'): 0x01, ord('>'): 0x02}
+    __neutralize_spaces__ = {ord(' '): 0x03, ord('\t'): 0x03, ord('\n'): 0x03}
+
+    @classmethod
+    def parse(cls, unmangled, tokens=__unmangled_tokens__):
+        '''Return a tuple containing the specified `unmangled` string and the token tree parsed from it with the given `tokens`.'''
+        string = unmangled
+
+        # First we define some functions for matching "operator" with their
+        # glyphs so that we can replace their angle-brackets with something we
+        # can ignore when parsing. Then we do the same for any whitespace found.
+        Funglyph = lambda match: ''.join([match.group(1), match.group(2).translate(cls.__neutralize_angles__)])
+        Funspace = lambda match: match.group().translate(cls.__neutralize_spaces__)
+
+        # Start by unglyphing the unmangled string and then we can unspace it.
+        unglyphed = cls.__regex_operator_glyphs.sub(Funglyph, string)
+        unspaced = cls.__regex_operator_spaces.sub(Funspace, unglyphed)
+
+        # Now that we've disposed of the hard characters, we can just parse it.
+        if unspaced:
+            order, tree, errors = token.parse(unglyphed, tokens)
+        else:
+            order, tree, errors = [], {}, []
+        return string, tree
 
     @classmethod
     def stripped(cls, string):
-        '''Strip all prefixes and suffixes that are unrelated to the unmangled string.'''
+        '''Strip all prefixes and suffixes that are unrelated to the unmangled `string`.'''
         string, changed = string or '', True
         while changed:
             changed = False
             while string[:1] == '.':
                 string, changed = string[1:], True
-            for prefix in cls.__prefixes:
+
+            # go through all the prefixes until we actually find one.
+            for prefix in cls.__prefixes__:
                 if string.startswith(prefix):
                     string, changed = string[len(prefix):], True
                     break
@@ -4266,6 +4550,15 @@ class name(object):
         return string
 
     @classmethod
+    def __is_bare_function(cls, string):
+        '''Return whether the name specified by `string` is a bare calling-convention decoration.'''
+        MANGLED_UNKNOWN = getattr(idaapi, 'MANGLED_UNKNOWN', 2)
+        if string and cls.__regex_bare_function__.match(string):
+            res = idaapi.get_mangled_name_type(utils.string.to(string))
+            return res != MANGLED_UNKNOWN
+        return False
+
+    @classmethod
     def scheme(cls, string):
         '''Return the type of mangling for the specified `string`.'''
         undecorated = cls.stripped(string)
@@ -4279,7 +4572,63 @@ class name(object):
             return 'rust'
         elif undecorated.startswith('_$s') or undecorated.startswith('$s') or undecorated.startswith('$S'):
             return 'swift'
+        elif undecorated.startswith('__@@_PchSym_@'):
+            return 'precompiled'
+        elif cls.__is_bare_function(undecorated):
+            return 'bare'
         return 'unknown'
+
+    @classmethod
+    def precompiled(cls, string):
+        '''Decode the precompiled-header build path, component tag, and version from the specified `string`.'''
+        undecorated, prefix = cls.stripped(string), '__@@_PchSym_@'
+        if not undecorated.startswith(prefix):
+            return ()
+
+        # the symbol is <prefix>@<version>@<body>@<tag>; peel the version, the
+        # encoded body, and the plaintext tag out of the remainder.
+        version, separator, rest = undecorated[len(prefix):].partition('@')
+        body, separator, tag = rest.partition('@')
+        if not separator:
+            return ()
+
+        # the body is an atbash cipher of the build path where an uppercase letter
+        # marks a separator (the "Pcf" trigraph, "K", and "F" a backslash, "L" a
+        # dot) or a digit ("Q" through "Z" as nine minus the letter), and a
+        # lowercase letter is a literal path character.
+        internal, decoded, index, length = cls.__precompiled_atbash(body), [], 0, len(body)
+        while index < length:
+            if internal[index : index + 3] == 'Pcf':
+                decoded.append('\\')
+                index += 3
+            elif internal[index] in {'K', 'F'}:
+                decoded.append('\\')
+                index += 1
+            elif internal[index] == 'L':
+                decoded.append('.')
+                index += 1
+            elif internal[index] in cls.__precompiled_digits:
+                decoded.append(cls.__precompiled_digits[internal[index]])
+                index += 1
+            else:
+                decoded.append(internal[index])
+                index += 1
+            continue
+        return ''.join(decoded), tag, version
+
+    @classmethod
+    def __precompiled_atbash(cls, string):
+        '''Return the given `string` with each letter mapped to its reverse-alphabet position.'''
+        result = []
+        for character in string:
+            if character in cls.__alphalower_characters__:
+                result.append(chr(ord('z') - (ord(character) - ord('a'))))
+            elif character in cls.__alphaupper_characters__:
+                result.append(chr(ord('Z') - (ord(character) - ord('A'))))
+            else:
+                result.append(character)
+            continue
+        return ''.join(result)
 
     @classmethod
     def operator(cls, string):
@@ -4287,48 +4636,301 @@ class name(object):
         undecorated = cls.stripped(string)
         if undecorated.startswith(('_Z', '__Z')):
             return cls.__itanium_operator(undecorated)
-        if not undecorated.startswith('??'):
+        if undecorated.startswith('?'):
+            return cls.__microsoft_operator(undecorated)
+
+        # the string is already demangled, so classify its leaf from the text.
+        parsed, tree = cls.parse(string)
+        verdict = unmangled.classify(parsed, tree)
+        if not verdict:
             return 'plain', None
-        remaining = undecorated[2:]
-        if remaining.startswith('$?'):
-            body = remaining[2:]
-            if body.startswith('_'):
-                label = cls.__operator_microsoft_underscored.get(body[1 : 2])
+
+        # unpack the classification and return the classification and segment.
+        kind, (left, right) = verdict
+        if kind == 'cast':
+            return 'cast', None
+        elif kind == 'operator':
+            return 'operator', parsed[left : right]
+        return kind, kind
+
+    @classmethod
+    def structor(cls, string):
+        '''Decode the constructor/destructor identity from the specified mangled `string`.'''
+        undecorated = cls.stripped(string)
+        if undecorated.startswith(('_Z', '__Z')):
+            return cls.__itanium_structor_identity(undecorated)
+        elif undecorated.startswith('?'):
+            return cls.__microsoft_structor_identity(undecorated)
+
+        # the string is already demangled, so classify its leaf from the text.
+        parsed, tree = cls.parse(string)
+        verdict = unmangled.classify(parsed, tree)
+        if verdict and verdict[0] in {'constructor', 'destructor'}:
+            return verdict[0], None
+        return ()
+    constructor = destructor = structor
+
+    @classmethod
+    def thunk(cls, string):
+        '''Decode the thunk identity from the specified mangled `string`.'''
+        undecorated = cls.stripped(string)
+        if undecorated.startswith(('_Z', '__Z')):
+            return cls.__itanium_thunk(undecorated)
+        elif undecorated.startswith('?'):
+            return cls.__microsoft_thunk(undecorated)
+        return ()
+
+    @classmethod
+    def is_template(cls, string):
+        '''Return whether the specified mangled `string` is a template specialization.'''
+        undecorated = cls.stripped(string)
+        if not undecorated:
+            return False
+        elif undecorated.startswith(('_Z', '__Z')):
+            return cls.__itanium_is_template(undecorated)
+        elif undecorated.startswith('?'):
+            return cls.__microsoft_is_template(undecorated)
+        return False
+
+    @classmethod
+    def classify(cls, string):
+        '''Classify the mangled `string` and return it as a tuple.'''
+        if not string:
+            return 'unknown', idaapi.FF_UNK, 'unknown'
+
+        # strip all of the symbol's decorations and hand it to the classifier
+        # corresponding to its mangling scheme.
+        undecorated = name.stripped(string)
+        if not undecorated:
+            return 'unknown', idaapi.FF_UNK, 'unknown'
+        elif undecorated[0] == '?':
+            return cls.__classify_microsoft(idaapi.BADADDR, string)
+        elif undecorated.startswith('_Z') or undecorated.startswith('__Z'):
+            return cls.__classify_itanium(idaapi.BADADDR, string)
+        elif undecorated.startswith('_R'):
+            return 'rust', idaapi.FF_CODE, 'rust-symbol'
+        elif undecorated.startswith('_$s') or undecorated.startswith('$s') or undecorated.startswith('$S'):
+            return 'swift', idaapi.FF_CODE, 'swift-symbol'
+        elif undecorated.startswith('__@@_PchSym_@'):
+            return 'precompiled', idaapi.FF_DATA, 'precompiled'
+        elif cls.__is_bare_function(undecorated):
+            return 'bare', idaapi.FF_CODE, 'function'
+        return 'unknown', idaapi.FF_UNK, 'unknown'
+
+    @classmethod
+    def __classify_itanium(cls, ea, string):
+        '''Classify the given Itanium-mangled `string` at the address specified by `ea`.'''
+        undecorated = cls.stripped(string)
+        remaining = undecorated[3:] if undecorated.startswith('__Z') else undecorated[2:]
+        if remaining.startswith('GV'):
+            flag, label = idaapi.FF_DATA, 'guard variable for'
+        elif remaining.startswith('GR'):
+            flag, label = idaapi.FF_DATA, 'reference temporary for'
+        elif remaining.startswith('GTt'):
+            flag, label = idaapi.FF_CODE, 'transaction clone for'
+        elif remaining.startswith('T') and len(remaining) > 1 and remaining[1] in cls.__itanium_data_kinds__:
+            flag, label = cls.__itanium_data_kinds__[remaining[1]]
+        elif remaining.startswith('T') and remaining[1 : 2] == 'c':
+            flag, label = idaapi.FF_CODE, 'covariant return thunk to'
+        else:
+            flag = label = None
+
+        # a recognized data or thunk prefix maps its spelling to the fine slug.
+        if label is not None:
+            return 'itanium', flag, cls.__operators__.get(label, label)
+
+        # an operator or structor leaf identifies a code symbol regardless of
+        # the address, so decode it and map its spelling to the fine slug.
+        kind, operator = cls.__itanium_operator(string)
+        if kind == 'cast':
+            operator = 'operator<cast>'
+        if kind in {'cast', 'operator', 'constructor', 'destructor', 'special', 'template-operator'}:
+            slug = cls.__operators__.get(operator, 'function')
+            return 'itanium', idaapi.FF_CODE, slug
+
+        # if we were given a bunk address, then we have no way to figure out its
+        # data type. But, we know how it's encoded and for what, so return that.
+        if ea == idaapi.BADADDR:
+            return 'itanium', idaapi.FF_UNK, 'encoded'
+
+        # we don't have any lexing capabilities, so we can just go ahead and
+        # check the flags at the given address to figure out what to return.
+        itemflags = internal.interface.address.flags(ea, idaapi.MS_CLS)
+        if itemflags == idaapi.FF_CODE:
+            return 'itanium', idaapi.FF_CODE, 'function'
+        elif itemflags == idaapi.FF_DATA:
+            return 'itanium', idaapi.FF_DATA, 'data'
+        elif itemflags == idaapi.FF_UNK:
+            pass
+        return 'itanium', idaapi.FF_UNK, 'encoded'
+
+    @classmethod
+    def __classify_microsoft(cls, ea, string):
+        '''Classify the Microsoft-mangled `string` from its mangled operator encoding.'''
+        undecorated = cls.stripped(string)
+        if undecorated.startswith('??'):
+            kind, operator = cls.__microsoft_operator(string)
+
+            # map an operator, conversion, or special-name spelling to its fine
+            # slug, keeping the hyphenated spelling when the table lacks it.
+            key = 'operator<cast>' if kind == 'cast' else operator
+            if key is None:
+                slug = None
             else:
-                label = cls.__operator_microsoft_single.get(body[:1])
-            return cls.__operator_information('template-operator', label)
-        if remaining.startswith('$'):
-            return 'template-function', None
-        if remaining.startswith('__'):
-            label = cls.__operator_microsoft_dunderscored.get(remaining[2 : 3])
-            return cls.__operator_information('special', label)
-        if remaining.startswith('_'):
-            label = cls.__operator_microsoft_underscored.get(remaining[1 : 2])
-            return cls.__operator_information('special', label)
-        label = cls.__operator_microsoft_single.get(remaining[:1])
-        return cls.__operator_information('operator', label)
+                spelling = operator.replace(' ', '-') if operator else 'cast'
+                slug = cls.__operators__.get(key, spelling)
+
+            # an RTTI structure refines its coarse slug using the
+            # subtype that the mangled encoding already decodes.
+            if operator == 'RTTI':
+                decoded = mangled.microsoft.rtti(string)
+                subtype = decoded[0] if decoded else None
+                slug = cls.__operators__.get(subtype, slug)
+
+            if kind == 'special' and operator in cls.__microsoft_data_kinds__:
+                return 'microsoft', idaapi.FF_DATA, slug or 'special'
+            elif kind == 'special' and operator in cls.__microsoft_code_kinds__:
+                return 'microsoft', idaapi.FF_CODE, slug or 'special'
+            elif not undecorated.endswith('Z'):
+                if kind == 'template-function':
+                    label = 'data'
+                else:
+                    label = slug or 'data'
+                return 'microsoft', idaapi.FF_DATA, label
+            elif kind == 'template-function':
+                return 'microsoft', idaapi.FF_CODE, 'function'
+            elif kind == 'special':
+                return 'microsoft', idaapi.FF_CODE, slug or 'special'
+            elif kind == 'cast':
+                return 'microsoft', idaapi.FF_CODE, slug
+            elif kind == 'template-operator':
+                return 'microsoft', idaapi.FF_CODE, slug
+            return 'microsoft', idaapi.FF_CODE, slug or kind
+        elif undecorated.endswith('Z'):
+            return 'microsoft', idaapi.FF_CODE, 'function'
+        return 'microsoft', idaapi.FF_DATA, 'data'
 
     @classmethod
     def __itanium_operator(cls, string):
         '''Decode the operator identity from the itanium encoding in the specified mangled `string`.'''
-        default, body = (~idaapi.FF_DATA, 0), string[3:] if string.startswith('__Z') else string[2:]
+        kind, label, body, index = cls.__itanium_unqualified_name(name.stripped(string))
+        return kind, label
 
-        if body.startswith('GV'):
-            return 'special', 'guard-variable'
-        elif body.startswith('GR'):
-            return 'special', 'reference-temporary'
-        elif body[:1] != 'T':
-            pass
-        elif cls.__itanium_data_kinds.get(body[1 : 2], default)[0] == idaapi.FF_DATA:
-            flag, kind = cls.__itanium_data_kinds[body[1]]
-            return 'special', kind
+    @classmethod
+    def __itanium_structor_identity(cls, string):
+        '''Decode the constructor/destructor identity from the specified Itanium-mangled `string`.'''
+        kind, label, body, index = cls.__itanium_unqualified_name(name.stripped(string))
+        if kind in {'constructor', 'destructor'}:
+            token = body[index : index + 3] if body[index + 1 : index + 2] == 'I' else body[index : index + 2]
+            return kind, cls.__itanium_structor_labels__.get(token)
+        return ()
 
+    @classmethod
+    def __thunk_number(cls, body, index, length):
+        '''Return the number in the thunk specified by `body` from the given `index` up to `length`.'''
+        negative = body[index : index + 1] == 'n'
+        start = scan = index + 1 if negative else index
+        while scan < length and body[scan] in cls.__numeric_characters__:
+            scan += 1
+
+        # if we scanned back to the beginning, then there isn't anything here.
+        if scan == start:
+            return None, index
+
+        # use the string to decode the slice into an integer and return it.
+        value = int(body[start : scan])
+        if negative:
+            return -value, scan
+        return +value, scan
+
+    @classmethod
+    def __thunk_call_offset(cls, body, index, length):
+        '''Return the call offset of the thunk specified by `body` from the given `index` up to `length`.'''
+        character = body[index : index + 1]
+        if character == 'h':
+            value, index = cls.__thunk_number(body, index + 1, length)
+            if value is None or body[index : index + 1] != '_':
+                return [], index
+            return [value], index + 1
+        elif character != 'v':
+            return [], index
+
+        # decode the first thunk number.
+        first, index = cls.__thunk_number(body, index + 1, length)
+        if first is None or body[index : index + 1] != '_':
+            return [], index
+
+        # decode the second thunk number.
+        second, index = cls.__thunk_number(body, index + 1, length)
+        if second is None or body[index : index + 1] != '_':
+            return [], index
+
+        # return both of them and the index following them.
+        return [first, second], index + 1
+
+    @classmethod
+    def __itanium_thunk(cls, string):
+        '''Decode the thunk identity from the specified Itanium-mangled `string`.'''
+        undecorated = name.stripped(string)
+        if not undecorated.startswith(('_Z', '__Z')):
+            return ()
+
+        # if it's not a thunk, then return a failure.
+        body = undecorated[3:] if undecorated.startswith('__Z') else undecorated[2:]
+        if body[:1] != 'T':
+            return ()
+
+        # figure out whether it's a virtual or non-virtual thunk.
+        introducer, length = body[1 : 2], len(body)
+        if introducer in {'h', 'v'}:
+            offsets, index = cls.__thunk_call_offset(body, 1, length)
+            if offsets and introducer == 'h':
+                return 'non-virtual', tuple(offsets)
+            elif offsets:
+                return 'virtual', tuple(offsets)
+            return ()
+
+        # if it's a covariant thunk, get both the offsets and combine them.
+        elif introducer == 'c':
+            first, index = cls.__thunk_call_offset(body, 2, length)
+            second, index = cls.__thunk_call_offset(body, index, length)
+            if first and second:
+                return 'covariant', tuple(first + second)
+            return ()
+        return ()
+
+    @classmethod
+    def __itanium_is_template(cls, string):
+        '''Return whether the specified Itanium-mangled `string` is a template specialization.'''
+        body = cls.__itanium_name_body(name.stripped(string))
+        if body:
+            return True if cls.__itanium_template_extent(body) else False
+        return False
+
+    @classmethod
+    def __itanium_name_body(cls, string):
+        '''Return the body of the name from the specified Itanium-mangled `string`.'''
+        body = string[3:] if string.startswith('__Z') else string[2:]
+        if body[:2] in {'GV', 'GR'}:
+            return ''
+
+        # if this name is data-special, then there is no body.
+        elif body[:1] == 'T' and body[1 : 2] in cls.__itanium_data_kinds__:
+            flag, kind = cls.__itanium_data_kinds__[body[1 : 2]]
+
+            # a data-special name has no body when its data-kind is a plain data
+            # flag, so blank the body for those kinds and keep it otherwise.
+            body = '' if flag == idaapi.FF_DATA else body
+
+        # if there is a thunk offset, then go ahead and skip past it.
         if body[:1] == 'T' and body[1 : 2] in {'h', 'v', 'c'}:
             index, length = 2, len(body)
             while index < length:
                 position = scan = index + 1 if body[index : index + 1] == 'n' else index
-                while scan < length and body[scan] in cls.__numeric_characters:
+                while scan < length and body[scan] in cls.__numeric_characters__:
                     scan += 1
+
+                # if we got an underscore, then we can skip it and continue.
                 if scan > position and body[scan : scan + 1] == '_':
                     index = scan + 1
                 else:
@@ -4336,52 +4938,151 @@ class name(object):
                 continue
             body = body[index:]
 
+        # if there is a local-name (entity), then we can skip past it.
         if body[:1] == 'Z':
             body = cls.__skip_local_entity(body)
 
-        if body.startswith('N'):
-            nested = body[1:]
-            while nested[:1] in {'r', 'V', 'K', 'R', 'O'}:
-                nested = nested[1:]
-            body = nested
+        # strip out the first character if this is an internal-linkage name.
+        if body[:1] == 'L':
+            body = body[1:]
+        return body
 
+    @classmethod
+    def __itanium_template_extent(cls, body):
+        '''Return a 2-tuple containing the segment for the template-arguments from the specified Itanium-mangled name body.'''
+        index, terminal_only = (1, False) if body.startswith('N') else (0, True)
+        while body[index : index + 1] in {'r', 'V', 'K', 'R', 'O'}:
+            index += 1
+        index += 2 if not terminal_only and body[index : index + 2] == 'St' else 0
+        length, extent = len(body), ()
+        while index < length and body[index] != 'E':
+            character = body[index]
+            if character in cls.__numeric_characters__:
+                following = cls.__skip_source_name(body, index)
+            elif character == 'S':
+                following = cls.__skip_substitution(body, index)
+            elif character == 'T':
+                following = cls.__skip_template_parameter(body, index)
+            elif character == 'U' and body[index + 1 : index + 2] == 'l':
+                index, extent = cls.__skip_closure(body, index), ()
+                if terminal_only:
+                    break
+                continue
+            elif body[index : index + 2] in cls.__operator_itanium__:
+                following = cls.__skip_itanium_abi_tags(body, index + 2)
+            elif character in {'C', 'D'} and body[index + 1 : index + 2] and (body[index + 1] in cls.__numeric_characters__ or body[index + 1] == 'I'):
+                following = index + 2
+            elif character == 'I':
+                index, extent = cls.__skip_template_group(body, index), ()
+                continue
+            else:
+                index, extent = index + 1, ()
+                if terminal_only:
+                    break
+                continue
+
+            # now we can skip the template group if at all necessary.
+            stop = cls.__skip_template_group(body, following) if body[following : following + 1] == 'I' else following
+            index, extent = stop, () if stop == following else (following, stop)
+
+            # if we're returning only the termina, then exit the loop now.
+            if terminal_only:
+                break
+            continue
+        return extent
+
+    @classmethod
+    def __itanium_unqualified_name(cls, string):
+        '''Return the location of the unqualified-name from the specified Itanium-mangled `string`.'''
+        default, body = (~idaapi.FF_DATA, 0), string[3:] if string.startswith('__Z') else string[2:]
+
+        # figure out which "special" type it is and return its location.
+        if body.startswith('GV'):
+            return 'special', 'guard variable for', body, 0
+        elif body.startswith('GR'):
+            return 'special', 'reference temporary for', body, 0
+        elif body[:1] != 'T':
+            pass
+        elif cls.__itanium_data_kinds__.get(body[1 : 2], default)[0] == idaapi.FF_DATA:
+            flag, kind = cls.__itanium_data_kinds__[body[1]]
+            return 'special', kind, body, 0
+
+        # it there is a thuk offset, then we just need to skip past it.
+        if body[:1] == 'T' and body[1 : 2] in {'h', 'v', 'c'}:
+            index, length = 2, len(body)
+            while index < length:
+                position = scan = index + 1 if body[index : index + 1] == 'n' else index
+                while scan < length and body[scan] in cls.__numeric_characters__:
+                    scan += 1
+
+                # if we got an underscore, then we can skip it and continue.
+                if scan > position and body[scan : scan + 1] == '_':
+                    index = scan + 1
+                else:
+                    break
+                continue
+            body = body[index:]
+
+        # if we hit a local-name (entity), then move on past it.
+        if body[:1] == 'Z':
+            body = cls.__skip_local_entity(body)
+
+        # if the name is nested, then skip any qualifiers it may have.
+        is_nested = True if body.startswith('N') else False
+        nested = body[1:] if is_nested else ''
+        while nested[:1] in {'r', 'V', 'K', 'R', 'O'}:
+            nested = nested[1:]
+        body = nested if is_nested else body
+
+        # now we enter a loop to walk past all the path components.
         index, length = 0, len(body)
         while index < length:
             character = body[index]
             if character == 'E':
                 break
-            elif character in cls.__numeric_characters:
+            elif character in cls.__numeric_characters__:
                 index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
-                continue
+                if is_nested:
+                    continue
+                break
             elif character == 'S':
+                scoped = is_nested or body[index : index + 2] == 'St'
                 index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
-                continue
+                if scoped:
+                    continue
+                break
             elif character == 'T':
                 index = cls.__skip_template_group(body, cls.__skip_template_parameter(body, index))
-                continue
+                if is_nested:
+                    continue
+                break
             elif character == 'I':
                 index = cls.__skip_template_group(body, index)
-                continue
+                if is_nested:
+                    continue
+                break
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index = cls.__skip_closure(body, index)
-                continue
-            elif character == 'C' and index + 1 < length and body[index + 1] in cls.__numeric_characters:
-                return 'constructor', 'constructor'
+                if is_nested:
+                    continue
+                break
+            elif character == 'C' and index + 1 < length and body[index + 1] in cls.__numeric_characters__:
+                return 'constructor', 'constructor', body, index
             elif character == 'C' and index + 1 < length and body[index + 1] == 'I':
-                return 'constructor', 'constructor'
-            elif character == 'D' and index + 1 < length and body[index + 1] in cls.__numeric_characters:
-                return 'destructor', 'destructor'
-            elif body[index : index + 2] in cls.__operator_itanium:
+                return 'constructor', 'constructor', body, index
+            elif character == 'D' and index + 1 < length and body[index + 1] in cls.__numeric_characters__:
+                return 'destructor', 'destructor', body, index
+            elif body[index : index + 2] in cls.__operator_itanium__:
                 key = body[index : index + 2]
-                operator = cls.__operator_itanium[key]
+                operator = cls.__operator_itanium__[key]
                 if operator == 'operator<cast>':
-                    return 'cast', None
-                trailing = cls.__skip_itanium_abi_tags(body, index + 2)
-                if body[trailing : trailing + 1] == 'I':
-                    return 'template-operator', operator
-                return 'operator', operator
+                    return 'cast', None, body, index
+                following = cls.__skip_itanium_abi_tags(body, index + 2)
+                if body[following : following + 1] == 'I':
+                    return 'template-operator', operator, body, index
+                return 'operator', operator, body, index
             break
-        return 'plain', None
+        return 'plain', None, body, index
 
     @classmethod
     def __skip_itanium_abi_tags(cls, body, index):
@@ -4404,17 +5105,25 @@ class name(object):
     def __skip_source_name(cls, body, index):
         '''Skip the template name in the specified `body` from the given `index`.'''
         length, start = len(body), index
-        while index < length and body[index] in cls.__numeric_characters:
+        while index < length and body[index] in cls.__numeric_characters__:
             index += 1
+
+        # if we didn't find any integers to decode, then abort.
         if index == start:
             return start
+
+        # decode the length from the body, and then scan for numbers.
         index += int(body[start : index])
         while index < length and body[index] == 'B':
             next = index + 1
-            while next < length and body[next] in cls.__numeric_characters:
+            while next < length and body[next] in cls.__numeric_characters__:
                 next += 1
+
+            # if we didn't find any, then we can abort.
             if next == index + 1:
                 break
+
+            # otherwise, we can decode the integer and try the next iteration.
             index = next + int(body[index + 1 : next])
         return index
 
@@ -4424,10 +5133,14 @@ class name(object):
         length, index = len(body), index + 1
         if body[index : index + 1] in {'s', 't', 'T', 'p', 'l'}:
             index += 1
-        while index < length and body[index] in cls.__itanium_characters:
+
+        # scan past any itanium-characters from the specified index.
+        while index < length and body[index] in cls.__itanium_characters__:
             index += 1
+
+        # if we hit an underscore, then we can skip past it.
         if body[index : index + 1] == '_':
-            index += 1
+            return index + 1
         return index
 
     @classmethod
@@ -4436,9 +5149,11 @@ class name(object):
         character, length = body[index + 1 : index + 2], len(body)
         if character == '_':
             return index + 2
-        if character in cls.__itanium_characters:
+
+        # if we found any itanium characters, then we can skip past them.
+        elif character in cls.__itanium_characters__:
             index += 1
-            while index < length and body[index] in cls.__itanium_characters:
+            while index < length and body[index] in cls.__itanium_characters__:
                 index += 1
             return index + 1
         return index + 2
@@ -4449,6 +5164,8 @@ class name(object):
         length = len(body)
         if index >= length or body[index] != 'I':
             return index
+
+        # now we skip each parameter from the template argument group.
         index += 1
         while index < length and body[index] != 'E':
             skip = cls.__skip_argument(body, index)
@@ -4470,9 +5187,11 @@ class name(object):
         length, index = len(body), index + 1
         while index < length and body[index] in {'r', 'V', 'K', 'R', 'O'}:
             index += 1
+
+        # next we skip past the types that can be found in a nested name.
         while index < length and body[index] != 'E':
             character = body[index]
-            if character in cls.__numeric_characters:
+            if character in cls.__numeric_characters__:
                 index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
             elif character == 'S':
                 index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
@@ -4482,25 +5201,24 @@ class name(object):
                 index = cls.__skip_template_group(body, index)
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index = cls.__skip_closure(body, index)
-            elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in ({'I'} | cls.__numeric_characters):
+            elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in ({'I'} | cls.__numeric_characters__):
                 index += 2
-            elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters:
+            elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters__:
                 index += 2
-            elif body[index : index + 2] in cls.__operator_itanium:
+            elif body[index : index + 2] in cls.__operator_itanium__:
                 index += 2
             else:
                 index += 1
+            continue
         return index + 1 if index < length else index
 
     @classmethod
     def __skip_closure(cls, body, index):
         '''Skip the closure-type in the specified `body` from the given `index`.'''
         length, index = len(body), cls.__skip_to_expression_sentinel(body, index + 2)
-        while index < length and body[index] in cls.__numeric_characters:
+        while index < length and body[index] in cls.__numeric_characters__:
             index += 1
-        if body[index : index + 1] == '_':
-            index += 1
-        return index
+        return index + 1 if body[index : index + 1] == '_' else index
 
     @classmethod
     def __skip_local_scope(cls, body, index):
@@ -4509,12 +5227,14 @@ class name(object):
         character = body[index : index + 1]
         if character == 'N':
             index = cls.__skip_nested(body, index)
-        elif character in cls.__numeric_characters:
+        elif character in cls.__numeric_characters__:
             index = cls.__skip_template_group(body, cls.__skip_source_name(body, index))
         elif character == 'S':
             index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
         elif character == 'L':
             index = cls.__skip_encoding_name(body, index + 1)
+
+        # finally we can skip past all the arguments afterwards.
         while index < length and body[index] != 'E':
             next = cls.__skip_argument(body, index)
             index = index + 1 if next <= index else next
@@ -4536,13 +5256,20 @@ class name(object):
         else:
             index = cls.__skip_argument(body, index)
 
-        if body[index : index + 1] != '_':
+        # a discriminator below 10 is a single digit following an underscore.
+        if body[index : index + 1] == '_' and body[index + 1 : index + 2] in cls.__numeric_characters__:
+            return index + 2
+
+        # any other discriminator is a number between "__" and "_", and a local
+        # name without one ends where its discriminator would have started.
+        elif body[index : index + 2] != '__':
             return index
 
-        index += 1
-        while index < length and body[index] in cls.__numeric_characters:
-            index += 1
-        return index
+        # a discriminator of 10 or more must be terminated by an underscore.
+        scan = index + 2
+        while scan < length and body[scan] in cls.__numeric_characters__:
+            scan += 1
+        return scan + 1 if scan > index + 2 and body[scan : scan + 1] == '_' else index
 
     @classmethod
     def __skip_argument(cls, body, index):
@@ -4615,9 +5342,142 @@ class name(object):
             while index < length and body[index] != '_':
                 index += 1
             return cls.__skip_argument(body, index + 1)
+        elif character == 'D' and body[index + 1 : index + 2] == 'F':
+            index += 2
+
+            # an extended floating-point type is a number and "_", "x", or "b".
+            while index < length and body[index] in cls.__numeric_characters__:
+                index += 1
+            return index + 1 if body[index : index + 1] in {'_', 'x', 'b'} else index
         elif character == 'D':
             return index + 2
         return index + 1
+
+    @classmethod
+    def __skip_encoding_name(cls, body, index):
+        '''Skip the Itanium-encoded name in the specified `body` from the given `index`.'''
+        character = body[index : index + 1]
+        if character == 'N':
+            return cls.__skip_nested(body, index)
+        elif character == 'Z':
+            return cls.__skip_local_name(body, index)
+        else:
+            index += 2 if body[index : index + 2] == 'St' else 0
+
+        # now we use the character to figure out the next thing to skip.
+        character = body[index : index + 1]
+        if character == 'S':
+            index = cls.__skip_substitution(body, index)
+        elif character == 'T':
+            index = cls.__skip_template_parameter(body, index)
+        elif character in cls.__numeric_characters__:
+            index = cls.__skip_source_name(body, index)
+        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in cls.__numeric_characters__:
+            index += 2
+        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] == 'I':
+            index += 2
+        elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters__:
+            index += 2
+        elif body[index : index + 2] in cls.__operator_itanium__:
+            index += 2
+        else:
+            return index
+        return cls.__skip_template_group(body, index)
+
+    @classmethod
+    def __skip_itanium_mangled(cls, string, stop):
+        '''Skip the Itanium-mangled `string` from its prefix until reaching the given `stop` and return the index where the skip ended.'''
+        index, length = 3 if string.startswith('__Z') else 2, len(string)
+        special = string[index : index + 2]
+
+        # a thunk is followed by its call offsets and then the encoding of its
+        # target, and a transactional clone by the encoding after its prefix.
+        if special in {'Th', 'Tv'}:
+            _, index = cls.__thunk_call_offset(string, index + 1, length)
+        elif special == 'Tc':
+            _, offset = cls.__thunk_call_offset(string, index + 2, length)
+            _, index = cls.__thunk_call_offset(string, offset, length)
+        elif special == 'GT':
+            index += 3
+
+        # a vtable, a VTT, or typeinfo is followed by its type, and a template
+        # parameter object is followed by the template argument that it is for.
+        if special in {'TV', 'TT', 'TI', 'TS', 'TA'}:
+            index = cls.__skip_argument(string, index + 2)
+
+        # a construction vtable is the type of the vtable, the offset of the
+        # subobject, and the type of the subobject that it is constructed for.
+        elif special == 'TC':
+            vtable = cls.__skip_argument(string, index + 2)
+            _, offset = cls.__thunk_number(string, vtable, length)
+            index = cls.__skip_argument(string, offset + 1)
+
+        # a guard variable, a reference temporary, or a thread-local routine is
+        # followed only by the name of the variable that it was created for.
+        elif special in {'GV', 'GR', 'TW', 'TH'}:
+            index = cls.__skip_encoding_name(string, index + 2)
+
+        # any other name is an encoding whose name may have internal linkage.
+        else:
+            index = cls.__skip_encoding_name(string, index + 1 if string[index : index + 1] == 'L' else index)
+
+        # the parameter types of a function follow its name until the given
+        # stop, unless the suffix of a compiler ends the mangling before then.
+        while index < stop and string[index : index + 1] != '.':
+            skip = cls.__skip_argument(string, index)
+            index = index + 1 if skip <= index else skip
+        return index
+
+    @classmethod
+    def __microsoft_operator(cls, string):
+        '''Decode the operator identity from the microsoft encoding in the specified mangled `string`.'''
+        undecorated = name.stripped(string)
+        if not undecorated.startswith('??'):
+            return 'plain', None
+
+        # figure out which operator type we will need to decode.
+        remaining = undecorated[2:]
+        if remaining.startswith('$?'):
+            body = remaining[2:]
+            if body.startswith('_'):
+                label = cls.__operator_microsoft_underscored__.get(body[1 : 2])
+            else:
+                label = cls.__operator_microsoft_single__.get(body[:1])
+            return cls.__operator_information('template-operator', label)
+
+        # if we start with a "$" then this is a template-function.
+        elif remaining.startswith('$'):
+            return 'template-function', None
+
+        # if it's underscore-prefixed, then this is a special-name.
+        elif remaining.startswith('__'):
+            label = cls.__operator_microsoft_dunderscored__.get(remaining[2 : 3])
+            return cls.__operator_information('special', label)
+
+        elif remaining.startswith('_'):
+            label = cls.__operator_microsoft_underscored__.get(remaining[1 : 2])
+            return cls.__operator_information('special', label)
+
+        # otherwise it's just a regular-old operator.
+        label = cls.__operator_microsoft_single__.get(remaining[:1])
+        return cls.__operator_information('operator', label)
+
+    @classmethod
+    def __microsoft_structor_identity(cls, string):
+        '''Decode the constructor/destructor identity from the specified Microsoft-mangled `string`.'''
+        kind, label = cls.__microsoft_operator(string)
+        return (kind, None) if kind in {'constructor', 'destructor'} else ()
+
+    @classmethod
+    def __microsoft_thunk(cls, string):
+        '''Decode the thunk identity from the specified Microsoft-mangled `string`.'''
+        return ()
+
+    @classmethod
+    def __microsoft_is_template(cls, string):
+        '''Return whether the specified Microsoft-mangled `string` is a template specialization.'''
+        undecorated = name.stripped(string)
+        return True if undecorated and undecorated.startswith('??$') else False
 
     @classmethod
     def __operator_information(cls, kind, label):
@@ -4635,99 +5495,6 @@ class name(object):
         elif label.startswith('operator'):
             return 'operator', label
         return 'special', label
-
-    @classmethod
-    def __skip_encoding_name(cls, body, index):
-        '''Skip the itanium-encoded name in the specified `body` from the given `index`.'''
-        character = body[index : index + 1]
-        if character == 'N':
-            return cls.__skip_nested(body, index)
-        elif character == 'Z':
-            return cls.__skip_local_name(body, index)
-        index += 2 if body[index : index + 2] == 'St' else 0
-        character = body[index : index + 1]
-        if character == 'S':
-            index = cls.__skip_substitution(body, index)
-        elif character == 'T':
-            index = cls.__skip_template_parameter(body, index)
-        elif character in cls.__numeric_characters:
-            index = cls.__skip_source_name(body, index)
-        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in cls.__numeric_characters:
-            index += 2
-        elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] == 'I':
-            index += 2
-        elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters:
-            index += 2
-        elif body[index : index + 2] in cls.__operator_itanium:
-            index += 2
-        else:
-            return index
-        return cls.__skip_template_group(body, index)
-
-    @classmethod
-    def classify(cls, ea, string):
-        '''Classify the mangled `string` at the address specified by `ea` and return it as a tuple.'''
-        if not string:
-            return 'unknown', idaapi.FF_UNK, 'unknown'
-        undecorated = cls.stripped(string)
-        if not undecorated:
-            return 'unknown', idaapi.FF_UNK, 'unknown'
-        if undecorated and undecorated[0] == '?':
-            return cls.__classify_microsoft(string, undecorated)
-        if undecorated.startswith('_Z') or undecorated.startswith('__Z'):
-            return cls.__classify_itanium(string, undecorated)
-        if undecorated.startswith('_R'):
-            return 'rust', idaapi.FF_CODE, 'rust-symbol'
-        if undecorated.startswith('_$s') or undecorated.startswith('$s') or undecorated.startswith('$S'):
-            return 'swift', idaapi.FF_CODE, 'swift-symbol'
-        return 'unknown', idaapi.FF_UNK, 'unknown'
-
-    @classmethod
-    def __classify_microsoft(cls, original, string):
-        '''Classify the specified microsoft-mangled `string`.'''
-        if string.startswith('??'):
-            kind, operator = cls.operator(original)
-            if kind == 'special' and operator in cls.__microsoft_data_kinds:
-                return 'microsoft', idaapi.FF_DATA, operator.replace(' ', '-') if operator else 'special'
-            elif kind == 'special' and operator in cls.__microsoft_code_kinds:
-                return 'microsoft', idaapi.FF_CODE, operator.replace(' ', '-') if operator else 'special'
-            elif not string.endswith('Z') and kind == 'template-function':
-                return 'microsoft', idaapi.FF_DATA, 'template-variable'
-            elif not string.endswith('Z'):
-                return 'microsoft', idaapi.FF_DATA, operator.replace(' ', '-') if operator else 'data'
-            elif kind == 'template-function':
-                return 'microsoft', idaapi.FF_CODE, 'template-function'
-            elif kind == 'special':
-                return 'microsoft', idaapi.FF_CODE, operator.replace(' ', '-') if operator else 'special'
-            elif kind == 'cast':
-                return 'microsoft', idaapi.FF_CODE, 'cast'
-            elif kind == 'template-operator':
-                return 'microsoft', idaapi.FF_CODE, 'templated-operator'
-            return 'microsoft', idaapi.FF_CODE, kind
-        elif string.endswith('Z'):
-            return 'microsoft', idaapi.FF_CODE, 'function'
-        return 'microsoft', idaapi.FF_DATA, 'data'
-
-    @classmethod
-    def __classify_itanium(cls, original, string):
-        '''Classify the specified itanium-mangled `string`.'''
-        remaining = string[3:] if string.startswith('__Z') else string[2:]
-        if remaining.startswith('GV'):
-            return 'itanium', idaapi.FF_DATA, 'guard-variable'
-        elif remaining.startswith('GR'):
-            return 'itanium', idaapi.FF_DATA, 'reference-temporary'
-        elif remaining.startswith('GTt'):
-            return 'itanium', idaapi.FF_CODE, 'transaction-clone'
-        elif remaining.startswith('T') and len(remaining) > 1 and remaining[1] in cls.__itanium_data_kinds:
-            flag, kind = cls.__itanium_data_kinds[remaining[1]]
-            return 'itanium', flag, kind
-        elif remaining.startswith('T') and remaining[1 : 2] == 'c':
-            return 'itanium', idaapi.FF_CODE, 'covariant-thunk'
-        body = remaining[1:] if remaining[:1] == 'L' else remaining
-        index = cls.__skip_encoding_name(body, 0)
-        if body[index:].strip('E'):
-            return 'itanium', idaapi.FF_CODE, 'function'
-        return 'itanium', idaapi.FF_DATA, 'data'
 
 class mangled(object):
     """
@@ -5050,7 +5817,7 @@ class mangled(object):
             substituted = re.sub(r'(?:\s+(?:const|volatile)|\s*&&?|\s*__ptr\d+)+$', '', trimmed).strip()
             result = "operator_cast_{:s}".format(cls.encode(substituted)) if substituted else 'operator_cast'
         elif kind in {'operator', 'template-operator'}:
-            result = "operator_{:s}".format(identifier or cls.encode(terminal))
+            result = identifier or "operator_{:s}".format(cls.encode(terminal))
         elif (kind, identifier) == ('special', 'rtti'):
             return cls.__rtti_map(terminal)
         elif kind in {'special'}:
