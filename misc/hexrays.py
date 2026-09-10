@@ -2209,6 +2209,41 @@ class snippet(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch the microcode from a snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), snippet, snippet.__class__))
 
     @classmethod
+    def get(cls, ranges, *flags):
+        '''Return the error code, the ``ida_hexrays.mba_t``, and error information generated from the boundaries specified in `ranges` with the given `flags` and requested `maturity` level.'''
+        failure = ida_hexrays.hexrays_failure_t()
+        if isinstance(ranges, idaapi.func_t):
+            mbr, additional, maturity = ida_hexrays.mba_ranges_t(ranges), [], ida_hexrays.MMAT_LVARS
+        elif isinstance(ranges, ida_hexrays.mba_ranges_t):
+            if hasattr(ranges, 'is_snippet') and ranges.is_snippet():
+                additional, maturity = ['DECOMP_NO_FRAME'], ida_hexrays.MMAT_GLBOPT3
+            elif getattr(ranges, 'pfn', None):
+                additional, maturity = [], ida_hexrays.MMAT_LVARS
+            else:
+                additional, maturity = ['DECOMP_NO_FRAME'], ida_hexrays.MMAT_GLBOPT3
+            mbr = ranges
+        elif isinstance(ranges, types.unordered):
+            vector = interface.range.vector(ranges)
+            mbr, additional, maturity = ida_hexrays.mba_ranges_t(vector), ['DECOMP_NO_FRAME'], ida_hexrays.MMAT_GLBOPT3
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.get({!r}) : Unable to determine the ranges for a microcode snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ranges, ranges.__class__))
+
+        # Figure out the default flags and maturity level if we weren't given
+        # them as the extra parameters.
+        iterable = (getattr(ida_hexrays, attribute, 0) for attribute in ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS'] + additional)
+        default_flags = functools.reduce(operator.or_, iterable, 0)
+        iterable = itertools.chain(flags, [default_flags, maturity][len(flags) - 2:])
+        [flags, mmat] = [item for item in iterable][:2]
+
+        # Now we can generate the microcode for the `mba_ranges_t`, and then
+        # we return it unless it failed.. in which case we return the failure.
+        mba = ida_hexrays.gen_microcode(mbr, failure, None, flags, mmat)
+        if failure.code == ida_hexrays.MERR_OK:
+            return ida_hexrays.MERR_OK, mba, ()
+        description = failure.desc()
+        return failure.code, None, (failure.errea, utils.string.of(description))
+
+    @classmethod
     def of(cls, ranges, *flags):
         '''Return an ``ida_hexrays.mba_t`` generated from the boundaries specified in `ranges` with the given `flags` and requested `maturity` level.'''
         failure = ida_hexrays.hexrays_failure_t()
