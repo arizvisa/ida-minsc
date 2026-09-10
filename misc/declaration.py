@@ -4514,7 +4514,7 @@ class name(object):
         elif character == 'S':
             index = cls.__skip_template_group(body, cls.__skip_substitution(body, index))
         elif character == 'L':
-            index = cls.__skip_argument(body, index)
+            index = cls.__skip_encoding_name(body, index + 1)
         while index < length and body[index] != 'E':
             next = cls.__skip_argument(body, index)
             index = index + 1 if next <= index else next
@@ -4552,7 +4552,7 @@ class name(object):
             return index
         elif character in {'P', 'R', 'O', 'K', 'V', 'r', 'C', 'G'}:
             return cls.__skip_argument(body, index + 1)
-        elif character in cls.__numeric_characters:
+        elif character in cls.__numeric_characters__:
             return cls.__skip_template_group(body, cls.__skip_source_name(body, index))
         elif character == 'N':
             return cls.__skip_nested(body, index)
@@ -4569,9 +4569,16 @@ class name(object):
         elif character == 'L':
             index += 1
             if body[index : index + 2] == '_Z' or body[index : index + 3] == '__Z':
-                index = cls.__skip_argument(body, index)
-            else:
-                index = cls.__skip_argument(body, index)
+                index += 3 if body[index : index + 3] == '__Z' else 2
+                index += 1 if body[index : index + 1] == 'L' else 0
+                index = cls.__skip_encoding_name(body, index)
+                while index < length and body[index] != 'E':
+                    skip = cls.__skip_argument(body, index)
+                    index = index + 1 if skip <= index else skip
+                return index + 1 if index < length else index
+
+            # continue skipping past the rest of the argument.
+            index = cls.__skip_argument(body, index)
             while index < length and body[index] != 'E':
                 index += 1
             return index + 1 if index < length else index
@@ -4597,6 +4604,17 @@ class name(object):
             return cls.__skip_argument(body, index + 2)
         elif character == 'D' and body[index + 1 : index + 2] in 'tT':
             return cls.__skip_to_expression_sentinel(body, index + 2)
+        elif character == 'D' and body[index + 1 : index + 2] == 'v':
+            index += 2
+            if body[index : index + 1] == '_':
+                index = cls.__skip_argument(body, index + 1)
+                index += 1 if body[index : index + 1] == '_' else 0
+                return cls.__skip_argument(body, index)
+
+            # scan past things until we get to a potential argument.
+            while index < length and body[index] != '_':
+                index += 1
+            return cls.__skip_argument(body, index + 1)
         elif character == 'D':
             return index + 2
         return index + 1
