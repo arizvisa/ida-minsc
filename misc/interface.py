@@ -14572,26 +14572,22 @@ class function(object):
     def name(cls, func):
         '''Return the unmangled name of the function at `func`.'''
         utils, get_name = internal.utils, functools.partial(idaapi.get_name, idaapi.BADADDR) if idaapi.__version__ < 7.0 else idaapi.get_name
-        MANGLED_CODE, MANGLED_DATA, MANGLED_UNKNOWN = getattr(idaapi, 'MANGLED_CODE', 0), getattr(idaapi, 'MANGLED_DATA', 1), getattr(idaapi, 'MANGLED_UNKNOWN', 2)
-        Fmangled_type = idaapi.get_mangled_name_type if hasattr(idaapi, 'get_mangled_name_type') else utils.fcompose(utils.frpartial(idaapi.demangle_name, 0), utils.fcondition(operator.truth)(0, MANGLED_UNKNOWN))
-        MNG_LONG_FORM = getattr(idaapi, 'MNG_LONG_FORM', 0x6400007)
 
-        # check to see if it's a runtime-linked function
+        # check to see if it's a runtime-linked function that we can demangle.
         rt, ea = addressOfRuntimeOrStatic(func)
         if rt:
-            name = get_name(ea)
-            mangled_name_type_t = Fmangled_type(name)
-            return utils.string.of(name) if mangled_name_type_t == MANGLED_UNKNOWN else utils.string.of(idaapi.demangle_name(name, MNG_LONG_FORM) or name)
+            fname = get_name(ea)
+            decoded = utils.string.of(fname)
+            return name.demangle(ea, decoded, True)
 
-        # otherwise it's a regular function, so try and get its name in a couple of ways
-        name = idaapi.get_func_name(ea)
-        if not name: name = get_name(ea)
-        if not name: name = idaapi.get_true_name(ea, ea) if idaapi.__version__ < 6.8 else idaapi.get_ea_name(ea, idaapi.GN_VISIBLE)
+        # otherwise it's a regular function, so get its name in a couple of ways
+        fname = idaapi.get_func_name(ea)
+        if not fname: fname = get_name(ea)
+        if not fname: fname = idaapi.get_true_name(ea, ea) if idaapi.__version__ < 6.8 else idaapi.get_ea_name(ea, idaapi.GN_VISIBLE)
 
-        # decode the string from IDA's UTF-8 and demangle it if we need to
-        # XXX: how does demangling work with utf-8? this would be implementation specific, no?
-        mangled_name_type_t = Fmangled_type(name)
-        return utils.string.of(name) if mangled_name_type_t == MANGLED_UNKNOWN else utils.string.of(idaapi.demangle_name(name, MNG_LONG_FORM) or name)
+        # decode the string from IDA's UTF-8 and demangle it if we need to.
+        decoded = utils.string.of(fname)
+        return name.demangle(ea, decoded, True)
 
     @classmethod
     def color(cls, func, *rgb):
