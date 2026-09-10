@@ -13456,6 +13456,28 @@ class xref(object):
         return cls.iterate(ea, idaapi.get_first_dref_from, idaapi.get_next_dref_from)
 
     @classmethod
+    def __has_raw_code_references(cls, ea):
+        '''Return whether the address `ea` has an outgoing code reference.'''
+        X = idaapi.xrefblk_t()
+        ok = X.first_from(ea, idaapi.XREF_ALL)
+        while ok:
+            if X.iscode and X.type != idaapi.fl_F:
+                return True
+            ok = X.next_from()
+        return False
+
+    @classmethod
+    def __has_raw_data_references(cls, ea):
+        '''Return whether the address `ea` has an outgoing data reference.'''
+        X = idaapi.xrefblk_t()
+        ok = X.first_from(ea, idaapi.XREF_ALL)
+        while ok:
+            if not X.iscode:
+                return True
+            ok = X.next_from()
+        return False
+
+    @classmethod
     def __promote_access(cls, target, ea, iscode, xrtype, *args):
         '''Promote the reference at the address `ea` with the `iscode` flag and `xrtype` to the correct type when it does not correspond to the specified `target`.'''
         filetype = database.filetype()
@@ -13464,15 +13486,23 @@ class xref(object):
 
         # PECOFF/ELF executables will miscategorize a branch inside a thunk as a
         # data-reference. So, we verify and hack the reference if it is.
-        elif filetype in {idaapi.f_PE, idaapi.f_ELF}:
-            if not instruction.is_branch(target):
-                res = (ea, iscode, xrtype) + args
-            elif idaapi.get_switch_info(target):
+        elif filetype in {idaapi.f_PE, idaapi.f_ELF} and instruction.is_branch(target):
+            if idaapi.get_switch_info(target):
                 res = (ea, iscode, xrtype) + args
             elif any(op.type == idaapi.o_mem for op in instruction.operands(target)):
                 res = (ea, True, idaapi.fl_JN) + args
             else:
                 res = (ea, iscode, xrtype) + args
+            return res
+
+        # Occasaionally, the same issue as above happens...but with a call.
+        elif filetype in {idaapi.f_PE, idaapi.f_ELF} and instruction.is_call(target):
+            if not any(op.type == idaapi.o_mem for op in instruction.operands(target)):
+                res = (ea, iscode, xrtype) + args
+            elif cls.__has_raw_code_references(target):
+                res = (ea, iscode, xrtype) + args
+            else:
+                res = (ea, True, idaapi.fl_CN) + args
             return res
 
         # Otherwise, there's nothing that needs to be fixe and we can return
