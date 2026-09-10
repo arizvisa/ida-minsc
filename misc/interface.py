@@ -14639,6 +14639,31 @@ class function(object):
             return
         return recurse(fn, *depth if depth else [-1])
 
+    @classmethod
+    def source(cls, candidates):
+        '''Yield the entry-point address of the unique functions in `candidates` that most likely calls the others.'''
+        candidates = {range.start(fn) for fn in map(cls.by, candidates)}
+
+        # count how many of the candidates call each other within the set to
+        # build a call-graph over the specified functions.
+        calls = {ea : 0 for ea in candidates}
+        for ea in candidates:
+            for _, target in cls.calls(ea):
+                if not isinstance(target, internal.types.integer):
+                    continue
+                elif not cls.has(target):
+                    continue
+                else:
+                    fn = cls.by(target)
+
+                # update the result with the number of calls per callee.
+                callee, _ = range.unpack(fn)
+                if callee in candidates and callee != ea:
+                    calls[callee] += 1
+                continue
+            continue
+        return (ea for ea in candidates if not calls[ea])
+
 def addressOfRuntimeOrStatic(func):
     """Used to determine if `func` is a statically linked address or a runtime-linked address.
 
