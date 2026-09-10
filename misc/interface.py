@@ -5958,7 +5958,7 @@ class address(object):
         # the name is mangled since a mangled name can be used to guess for it.
         if not ok and not (function.has(int(ea)) and range.start(function.by_address(int(ea))) == ea):
             realname, guessed = name.get(int(ea)), idaapi.guess_tinfo2(ea, idaapi.tinfo_t()) if idaapi.__version__ < 7.0 else idaapi.guess_tinfo(idaapi.tinfo_t(), ea)
-            return internal.declaration.demangle(realname) != realname and guessed != idaapi.GUESS_FUNC_FAILED
+            return name.mangled(ea, realname) != realname and guessed != idaapi.GUESS_FUNC_FAILED
         return ok
 
     @classmethod
