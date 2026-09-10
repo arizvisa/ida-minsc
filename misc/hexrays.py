@@ -2209,7 +2209,7 @@ class snippet(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch the microcode from a snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), snippet, snippet.__class__))
 
     @classmethod
-    def get(cls, ranges, *flags):
+    def of(cls, ranges, *flags):
         '''Return an ``ida_hexrays.mba_t`` generated from the boundaries specified in `ranges` with the given `flags` and requested `maturity` level.'''
         failure = ida_hexrays.hexrays_failure_t()
         if isinstance(ranges, idaapi.func_t):
@@ -2221,7 +2221,7 @@ class snippet(object):
             iterable = (mbr.ranges[index] for index in range(mbr.ranges.size()))
             bounds = [interface.range.bounds(area) for area in iterable]
         else:
-            raise exceptions.InvalidTypeOrValueError(u"{:s}.get({!r}) : Unable to determine the ranges for a microcode snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ranges, ranges.__class__))
+            raise exceptions.InvalidParameterError(u"{:s}.of({!r}) : Unable to determine the ranges for a microcode snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ranges, ranges.__class__))
 
         # Figure out the default flags and maturity level if we weren't given
         # them as the extra parameters.
@@ -2233,11 +2233,11 @@ class snippet(object):
         # Now we can generate the microcode for the `mba_ranges_t`, and then
         # check if it failed. Otherwise, we can just return it.
         mba = ida_hexrays.gen_microcode(mbr, failure, None, flags, mmat)
-        if hf.code != ida_hexrays.MERR_OK:
+        if failure.code != ida_hexrays.MERR_OK:
             iterable = map("{:s}".format, bounds)
             parameter = "[{:s}]".format(', '.join(iterable))
-            description = "{:#x} ({:s})".format(hf.errea, utils.string.of(hf.desc())) if hasattr(hf, 'desc') else "{:#x}".format(hf.errea)
-            raise exceptions.InvalidTypeOrValueError(u"{:s}.get({!s}) : Unable to generate the microcode for the specified ranges due to an error ({:d}) at {!s}.".format('.'.join([__name__, cls.__name__]), parameter, hf.code, description))
+            description = "{:#x} ({:s})".format(failure.errea, utils.string.of(failure.desc())) if hasattr(failure, 'desc') else "{:#x}".format(failure.errea)
+            raise exceptions.DecompilerError(u"{:s}.of({!s}) : Unable to generate the microcode for the specified ranges due to an error ({:#x}) at {!s}.".format('.'.join([__name__, cls.__name__]), parameter, failure.code, description))
         return mba
 
     @classmethod
