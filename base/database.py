@@ -5462,7 +5462,7 @@ class type(object):
         except E.InvalidTypeOrValueError as e:
             #logging.warning(u"{:s}.has({:#x}) : Unable to interpret the type information at address {:#x}.".format('.'.join([__name__, type.__name__]), ea, ea), exc_info=True)
             realname = interface.name.get(ea)
-            ok = internal.declaration.demangle(realname) != realname
+            ok = interface.name.mangled(ea, realname) != idaapi.FF_UNK
         return ok
     has_typeinfo = info = utils.alias(has, 'type')
 
