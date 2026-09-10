@@ -1376,11 +1376,11 @@ class address(object):
         # If we caught an exception, then the name from the type information could be
         # mangled and so we need to rip the type information directly out of the name.
         except internal.exceptions.InvalidTypeOrValueError:
-            demangled = declaration.demangle(aname)
+            demangled = interface.name.demangle(ea, aname)
 
             # if the demangled name is different from the actual name, then we need
             # to extract its result type and prepend it to the demangled name.
-            if demangled != aname and '__typeinfo__' in selected:
+            if interface.name.mangled(ea, aname) != idaapi.FF_UNK and '__typeinfo__' in selected:
                 res.setdefault('__typeinfo__', demangled)
 
         # Add the implicit color to the result dictionary if one was actually set.
