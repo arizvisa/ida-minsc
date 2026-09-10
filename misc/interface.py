@@ -1093,6 +1093,233 @@ class typemap(object):
 
         raise internal.exceptions.InvalidParameterError(u"{:s}.resolvetype({!s}) : Unable to resolve the given type ({!s}) to a corresponding native type.".format('.'.join([__name__, cls.__name__]), pythonType, pythonType))
 
+    # The following tables are used for the `resolvectype` function that
+    # follows. Their purpose is to allow converting a ctypes-specified object
+    # into a local type. A simple ctype is identified by its `_type_` attribute
+    # and its size. These types are scaled by the database or processor size.
+    ctypes_sizes = {
+        1: idaapi.BT_INT8,
+        2: idaapi.BT_INT16,
+        4: idaapi.BT_INT32,
+        8: idaapi.BT_INT64,
+        16: idaapi.BT_INT128,
+    }
+
+    ctypes_integers = {
+        'b': idaapi.BTMT_SIGNED,    'h': idaapi.BTMT_SIGNED,    'i': idaapi.BTMT_SIGNED,    'l': idaapi.BTMT_SIGNED,    'q': idaapi.BTMT_SIGNED,
+        'B': idaapi.BTMT_UNSIGNED,  'H': idaapi.BTMT_UNSIGNED,  'I': idaapi.BTMT_UNSIGNED,  'L': idaapi.BTMT_UNSIGNED,  'Q': idaapi.BTMT_UNSIGNED,
+    }
+
+    # The following tables are basically the unknown integers where the only
+    # things we know are their size specified as the number of bytes.
+    ctypes_unknowns = {
+        1:  idaapi.BTMT_SIZE12  | idaapi.BT_VOID,
+        2:  idaapi.BTMT_SIZE12  | idaapi.BT_UNK,
+        4:  idaapi.BTMT_SIZE48  | idaapi.BT_VOID,
+        8:  idaapi.BTMT_SIZE48  | idaapi.BT_UNK,
+        16: idaapi.BTMT_SIZE128 | idaapi.BT_VOID,
+    }
+
+    ctypes_characters = {
+        1: idaapi.BTMT_CHAR | idaapi.BT_INT8,
+        2: ctypes_unknowns[2],
+        4: ctypes_unknowns[4]
+    }
+
+    # Booleans types are then chosen using this table of candidates.
+    ctypes_booleans = {
+        '?': [idaapi.BTMT_BOOL1, idaapi.BTMT_BOOL2, idaapi.BTMT_BOOL4],
+        'v': [idaapi.BTMT_BOOL1, idaapi.BTMT_BOOL2, idaapi.BTMT_BOOL4],
+    }
+
+    # Floating-point types are chosen using the following table of candidates.
+    ctypes_floats = {
+        'f': [idaapi.BTMT_FLOAT, idaapi.BTMT_DOUBLE, idaapi.BTMT_LNGDBL, idaapi.BTMT_SPECFLT],
+        'd': [idaapi.BTMT_DOUBLE, idaapi.BTMT_LNGDBL, idaapi.BTMT_FLOAT, idaapi.BTMT_SPECFLT],
+        'g': [idaapi.BTMT_LNGDBL, idaapi.BTMT_SPECFLT, idaapi.BTMT_DOUBLE, idaapi.BTMT_FLOAT],
+    }
+
+    # Simple types that are pointers are mapped to the type that they point to.
+    ctypes_pointers = {
+        'P': idaapi.BT_VOID,
+        'O': idaapi.BT_VOID,
+        'z': ctypes_characters[1],
+        'Z': ctypes_characters[ctypes.sizeof(ctypes.c_wchar)],
+        'X': ctypes_characters[ctypes.sizeof(ctypes.c_wchar)],
+    }
+
+    @classmethod
+    def resolvectype(cls, type):
+        '''Convert the ctype specified by `type` into an ``idaapi.tinfo_t``.'''
+        t = type if isinstance(type, internal.types.type) else type.__class__
+
+        # Start checking if we got an array. We just need to convert its element
+        # type and use it with the length to get an array of that element type.
+        if issubclass(t, ctypes.Array) and hasattr(t, '_type_') and hasattr(t, '_length_'):
+            element, length, ti = cls.resolvectype(t._type_), t._length_, idaapi.tinfo_t()
+            if not ti.create_array(element, length):
+                raise internal.exceptions.DisassemblerError(u"{:s}.resolvectype({!r}) : Unable to create an array of type {!s} for the specified length ({:d}).".format('.'.join([__name__, cls.__name__]), type, tinfo.quoted(element), length))
+            return ti
+
+        # If we were given a pythonic array, then resolve its element to get its
+        # count and create an array. The element can be a ctype or a pythonic
+        # type which we can resolve with the `typemap.resolvetype` function
+        elif isinstance(type, internal.types.list):
+            element, count = [item for item in itertools.chain(type, [None, None])][:2]
+            if len(type) != 2:
+                raise internal.exceptions.InvalidParameterError(u"{:s}.resolvectype({!r}) : Unable to resolve the given list to an array due to it not having the right number of elements ({:d}).".format('.'.join([__name__, cls.__name__]), type, len(type)))
+            elif isinstance(count, internal.types.integer) and count >= 0:
+                [res, count] = type
+            else:
+                raise internal.exceptions.InvalidParameterError(u"{:s}.resolvectype({!r}) : Unable to resolve the given list to an array due to the number of elements being unsupported ({!s}).".format('.'.join([__name__, cls.__name__]), type, count))
+
+            # Now we and check if the element is a tinfo_t or a string type. If
+            # it's a string type, then we use `resolvetype` to figure it out.
+            iterable = itertools.chain(res if isinstance(res, internal.types.tuple) else [res], [None, None])
+            element, _ = [item for item in iterable][:2]
+            if element in (chr, str):
+                return cls.resolvetype(type)
+
+            # Now we need to distinguish between a ctype or a pythonic one. So
+            # we create a tuple of the supported base classes for ctypes.
+            bases = (ctypes._SimpleCData, ctypes.Array, ctypes._Pointer, ctypes._CFuncPtr, ctypes.Structure, ctypes.Union)
+
+            # Then we can extract the type and figure out how to resolve it.
+            rt = res if isinstance(res, internal.types.type) else res.__class__
+            if isinstance(res, internal.types.list):
+                element = cls.resolvectype(res)
+            elif issubclass(rt, bases):
+                element = cls.resolvectype(res)
+            else:
+                element = cls.resolvetype(res)
+
+            # Now we have an element type with which we can create an array.
+            ti = idaapi.tinfo_t()
+            if not ti.create_array(element, count):
+                raise internal.exceptions.DisassemblerError(u"{:s}.resolvectype({!r}) : Unable to create an array of type {!s} for the specified length ({:d}).".format('.'.join([__name__, cls.__name__]), type, tinfo.quoted(element), count))
+            return ti
+
+        # If we were given a pointer type, then we only need to convert the type
+        # it points to. We fall through to end of the function to create a type.
+        elif issubclass(t, ctypes._Pointer) and hasattr(t, '_type_'):
+            target = cls.resolvectype(t._type_)
+
+        # If we were given a function prototype from ctypes, the we actually
+        # handle that too by converting its result and arguments into a type.
+        elif issubclass(t, ctypes._CFuncPtr) and hasattr(t, '_flags_') and hasattr(t, '_restype_'):
+            restype = getattr(t, '_restype_', None) if t is type else getattr(type, 'restype', None)
+            argtypes = getattr(t, '_argtypes_', []) if t is type else getattr(type, 'argtypes', [])
+            funcflags, restype, argtypes = t._flags_, restype or None, argtypes or []
+
+            # We now need to figure out the calling convention by checking the
+            # flags. It turns out that `_FUNCFLAG_STDCALL` isn't always set, so
+            # we have to check despite falling back to "__stdcall" anyways.
+            if funcflags & ctypes._FUNCFLAG_CDECL:
+                cc = idaapi.CM_CC_CDECL
+            elif hasattr(ctypes, '_FUNCFLAG_STDCALL') and funcflags & ctypes._FUNCFLAG_STDCALL:
+                cc = idaapi.CM_CC_STDCALL
+            else:
+                cc = idaapi.CM_CC_STDCALL
+
+            # Start by converting all of the types we were given into `tinfo_t`.
+            argh = []
+            argh.append(idaapi.tinfo_t(idaapi.BT_VOID) if restype is None else cls.resolvectype(restype))
+            argh.extend(map(cls.resolvectype, argtypes))
+
+            # Create the `func_type_data_t` that is required for a function.
+            ftd = idaapi.func_type_data_t()
+            ftd.cc = cc
+            ftd.rettype = tinfo.copy(argh[0])
+
+            # Assign each resolved ctype into the function details.
+            ftd.resize(len(argtypes))
+            for index, argtype in enumerate(argtypes):
+                arg = ftd[index]
+                arg.name = arg.cmt = internal.utils.string.to('')
+                arg.type = tinfo.copy(argh[1 + index])
+
+            # Now we can use the function details to create the `tinfo_t`.
+            ti = idaapi.tinfo_t()
+            if not ti.create_func(ftd):
+                rettype = tinfo.quoted(argh.pop(0))
+                descriptions = map(tinfo.quoted, argh)
+                raise internal.exceptions.DisassemblerError(u"{:s}.resolvectype({!r}) : Unable to create a function type with the result {!s} and {:d} argument{:s} ({!s}).".format('.'.join([__name__, cls.__name__]), type, rettype, len(argh), '' if len(argh) == 1 else 's', ', '.join(descriptions)))
+
+            # However, a ctype function is actually a function pointer. So, we
+            # fall through so that we can wrap it and return it as a pointer.
+            target = ti
+
+        # If we didn't get a simple type yet, then we need to abort because
+        # we have no idea what ctype we were given and how we should process it.
+        elif not issubclass(t, ctypes._SimpleCData) or not hasattr(t, '_type_'):
+            raise internal.exceptions.InvalidParameterError(u"{:s}.resolvectype({!r}) : Unable to resolve the given type ({!s}) to a corresponding local type as it is not a valid type from the `ctypes` module.".format('.'.join([__name__, cls.__name__]), type, t))
+
+        # If we got a pointer type, then look up the code so that we can grab
+        # the target and pass it through so that we can figure out its size.
+        elif t._type_ in cls.ctypes_pointers:
+            code = cls.ctypes_pointers[t._type_]
+            target = idaapi.tinfo_t(code)
+
+        # Otherwise this is a simple type that we identify by its code and size.
+        else:
+            code, size = t._type_, ctypes.sizeof(t)
+
+            # Integers use the sign for their code with the basic type for their size.
+            if code in cls.ctypes_integers and size in cls.ctypes_sizes:
+                bt = cls.ctypes_sizes[size]
+                btmt = cls.ctypes_integers[code]
+                return idaapi.tinfo_t(bt | btmt)
+
+            # Characters use the same types as the pythonic `(chr, size)`.
+            elif code in {'c', 'u'} and size in cls.ctypes_characters:
+                return idaapi.tinfo_t(cls.ctypes_characters[size])
+
+            # Booleans use the boolean type with the same size. If there isn't
+            # one, then we use a signed integer since the booleans are signed.
+            elif code in cls.ctypes_booleans:
+                booleans = (idaapi.tinfo_t(idaapi.BT_BOOL | btmt) for btmt in cls.ctypes_booleans[code])
+
+                # Select the boolean matching the specified size. If we didn't
+                # find it, then check the unknowns or return it if found.
+                iterable = (ti for ti in booleans if tinfo.size(ti) == size)
+                ti = builtins.next(iterable, None)
+                if not ti and size in cls.ctypes_sizes:
+                    return idaapi.tinfo_t(idaapi.BTMT_SIGNED | cls.ctypes_sizes[size])
+                elif ti:
+                    return ti
+                raise internal.exceptions.InvalidParameterError(u"{:s}.resolvectype({!r}) : Unable to resolve the boolean type ({!s}) with the given code (\"{!s}\") and size ({:d}) for a corresponding local type.".format('.'.join([__name__, cls.__name__]), type, t, code, size))
+
+            # If the code specifies a floating-point, then collect the floats.
+            elif code in cls.ctypes_floats:
+                floats = (idaapi.tinfo_t(idaapi.BT_FLOAT | btmt) for btmt in cls.ctypes_floats[code])
+
+                # Select the type matching the specified size. If we couldn't
+                # find one, then check the unknowns and return it if found.
+                iterable = (ti for ti in floats if tinfo.size(ti) == size)
+                ti = builtins.next(iterable, None)
+                if not ti and size in cls.ctypes_unknowns:
+                    return idaapi.tinfo_t(cls.ctypes_unknowns[size])
+                elif ti:
+                    return ti
+
+                # Create an array of `_BYTE` for the specified size and return.
+                ti, element = idaapi.tinfo_t(), idaapi.tinfo_t(cls.ctypes_unknowns[1])
+                if not ti.create_array(element, size):
+                    raise internal.exceptions.DisassemblerError(u"{:s}.resolvectype({!r}) : Unable to create an array of the specified element type {!s} with the given length ({:d}).".format('.'.join([__name__, cls.__name__]), type, tinfo.quoted(element), size))
+                return ti
+            raise internal.exceptions.InvalidParameterError(u"{:s}.resolvectype({!r}) : Unable to resolve the given type ({!s}) with the given code (\"{!s}\") and size ({:d}) for a corresponding local type.".format('.'.join([__name__, cls.__name__]), type, t, code, size))
+
+        # Use the database to figure out the pointer size and then assign the
+        # pointer attribute so that the returned type is sized correctly.
+        size, extra = divmod(database.bits(), 8)
+        if size == 4:
+            attribute = '__ptr32'
+        elif size == 8:
+            attribute = '__ptr64'
+        else:
+            attribute = []
+        return tinfo.pointer(target, 0, attribute)
+
     @classmethod
     def update_refinfo(cls, identifier, flag):
         '''This updates the refinfo for the given `identifer` according to the provided `flag`.'''
