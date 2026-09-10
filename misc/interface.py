@@ -16934,6 +16934,16 @@ class name(object):
         return {MANGLED_CODE: idaapi.FF_CODE, MANGLED_DATA: idaapi.FF_DATA, MANGLED_UNKNOWN: idaapi.FF_UNK}.get(mangled_t, idaapi.FF_UNK)
 
     @classmethod
+    @internal.utils.string.decorate_arguments('string')
+    def demangle(cls, ea, string, *flags):
+        '''Return the demangled form of the specified `string` at the address `ea` using the optional `flags`.'''
+        [flag] = flags if flags else [True]
+        demangled = internal.declaration.name.demangle(string, flag)
+        if demangled:
+            return demangled
+        return string
+
+    @classmethod
     @contextlib.contextmanager
     def fields(cls, type, *library, **names):
         '''Return a context manager that renames the fields of the specified `type` with some temporary `names` and yields the new type with its field names.'''
