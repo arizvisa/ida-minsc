@@ -14579,6 +14579,66 @@ class function(object):
             yield ea, spd
         return
 
+    @classmethod
+    def calls(cls, func):
+        '''Yield a tuple for each call from the function `func` containing the address of the call and its target.'''
+        fn, types = cls.by(func), {idaapi.o_near, idaapi.o_far, idaapi.o_mem}
+        catalog = __import__('__catalog__')
+
+        # split the function into basic-blocks that terminate at their call
+        # instruction. so the last item of each block is a call-site.
+        FC_CALL_ENDS = getattr(idaapi, 'FC_CALL_ENDS', 0x20)
+        for bb in cls.blocks(fn, FC_CALL_ENDS | idaapi.FC_NOEXT):
+            left, right = range.unpack(bb)
+            if right <= left:
+                continue
+
+            ea = address.head(right - 1)
+            if not instruction.is_call(ea):
+                continue
+
+            # get the instruction and its operands.
+            insn, operands = instruction.at(ea), instruction.operands(ea)
+
+            # now we need to figure out which operand number it is.
+            iterable = (index for index, op in enumerate(operands) if op.type in types)
+            opnum = next(iterable, -1)
+            if opnum < 0:
+                yield ea, catalog.operand.decode(insn, operands[0]) if operands else None
+            else:
+                yield ea, instruction.reference(ea, opnum)
+            continue
+        return
+
+    @classmethod
+    def callees(cls, func, *depth):
+        '''Yield each function reachable from the function `func` down to the specified `depth`.'''
+        fn, visited = cls.by(func), {ea for ea in []}
+        def recurse(fn, depth):
+            ea, next = range.start(fn), depth - 1 if depth > 0 else depth
+
+            # abort our recursion if we've already expanded this one.
+            if ea in visited:
+                return
+            visited.add(ea)
+
+            # continue to descend to the specified depth.
+            for ea, target in cls.calls(fn):
+                if not isinstance(target, internal.types.integer):
+                    iterable, callee = [], target
+                elif not cls.has(target):
+                    iterable, callee = [], target
+                else:
+                    callee = cls.by(target)
+                    iterable = recurse(callee, next) if depth else []
+
+                # yield each caller that we grabbed during recurse.
+                for item in iterable:
+                    yield item
+                yield ea, callee
+            return
+        return recurse(fn, *depth if depth else [-1])
+
 def addressOfRuntimeOrStatic(func):
     """Used to determine if `func` is a statically linked address or a runtime-linked address.
 
