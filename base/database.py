@@ -1726,10 +1726,10 @@ def mangled(ea, string, *suffix):
     if mangled_name_t == idaapi.FF_UNK:
         raise NotImplementedError(u"{:s}.mangled({:#x}, {:s}) : Unable to mangle the specified name (\"{:s}\") before applying it to the address ({:#x}).".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), utils.string.escape(string, '"'), ea))
     if suffix:
-        raise NotImplementedError(u"{:s}.mangled({:#x}, {:s}) : Unable to attach the suffix (\"{:s}\") to the unmangled name (\"{:s}\") before applying it to the address ({:#x}).".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), interface.tuplename(*suffix), internal.declaration.demangle(string), ea))
+        raise NotImplementedError(u"{:s}.mangled({:#x}, {:s}) : Unable to attach the suffix (\"{:s}\") to the unmangled name (\"{:s}\") before applying it to the address ({:#x}).".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), interface.tuplename(*suffix), interface.name.demangle(ea, string), ea))
     # FIXME: mangle the string that we were given according to the schema for
     #        the default compiler type with the suffix appended to its name.
-    logging.warning(u"{:s}.mangled({:#x}, {:s}) : The specified name (\"{:s}\") is already mangled ({:d}) and will be assigned to the given address ({:#x}) as \"{:s}\".".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), utils.string.escape(string, '"'), mangled_name_t, ea, internal.declaration.demangle(string)))
+    logging.warning(u"{:s}.mangled({:#x}, {:s}) : The specified name (\"{:s}\") is already mangled ({:d}) and will be assigned to the given address ({:#x}) as \"{:s}\".".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), utils.string.escape(string, '"'), mangled_name_t, ea, interface.name.demangle(ea, string)))
     return interface.name.set(ea, interface.tuplename(*itertools.chain([string], suffix)))
 @utils.multicase(ea=internal.types.integer, none=internal.types.none)
 def mangled(ea, none):
@@ -1754,7 +1754,7 @@ def unmangled(ea):
     GN_DEMANGLED = getattr(idaapi, 'GN_DEMANGLED', 0)
     flags = functools.reduce(operator.or_, [GN_DEMANGLED, idaapi.GN_SHORT])
     result = interface.name.get(ea, flags)
-    return result if hasattr(idaapi, 'GN_DEMANGLED') else internal.declaration.demangle(result)
+    return result if hasattr(idaapi, 'GN_DEMANGLED') else interface.name.demangle(ea, result)
 @utils.multicase(string=internal.types.string)
 @utils.string.decorate_arguments('string','suffix')
 def unmangled(string, *suffix):
@@ -1772,14 +1772,14 @@ def unmangled(ea, string, *suffix):
     mangled_name_t = interface.name.mangled(ea, string)
     if mangled_name_t != idaapi.FF_UNK:
         mangled_name_type_table = {value: getattr(idaapi, name, index) for index, (name, value) in enumerate(zip(['MANGLED_CODE', 'MANGLED_DATA', 'MANGLED_UNKNOWN'], [idaapi.FF_CODE, idaapi.FF_DATA, idaapi.FF_UNK]))}
-        logging.warning(u"{:s}.unmangled({:#x}, {:s}) : The specified name (\"{:s}\") is already mangled ({:d}) and will be assigned to the given address ({:#x}) as \"{:s}\".".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), utils.string.escape(string, '"'), mangled_name_type_table.get(mangled_name_t, mangled_name_t), ea, internal.declaration.demangle(string)))
+        logging.warning(u"{:s}.unmangled({:#x}, {:s}) : The specified name (\"{:s}\") is already mangled ({:d}) and will be assigned to the given address ({:#x}) as \"{:s}\".".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), utils.string.escape(string, '"'), mangled_name_type_table.get(mangled_name_t, mangled_name_t), ea, interface.name.demangle(ea, string)))
     if suffix:
-        raise NotImplementedError(u"{:s}.unmangled({:#x}, {:s}) : Unable to attach the suffix (\"{:s}\") to the unmangled name (\"{:s}\") before applying it to the address ({:#x}).".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), interface.tuplename(*suffix), internal.declaration.demangle(string), ea))
+        raise NotImplementedError(u"{:s}.unmangled({:#x}, {:s}) : Unable to attach the suffix (\"{:s}\") to the unmangled name (\"{:s}\") before applying it to the address ({:#x}).".format(__name__, ea, ', '.join(map("{!r}".format, itertools.chain([string], suffix))), interface.tuplename(*suffix), interface.name.demangle(ea, string), ea))
     # FIXME: correct the string, doing whatever it takes to keep it the same
     #        when it gets mangled(?) and append the given suffix to its name.
     flags = functools.reduce(operator.or_, [GN_DEMANGLED, idaapi.GN_SHORT])
     result, original = interface.name.get(ea, flags), interface.name.set(ea, interface.tuplename(*itertools.chain([string], suffix)), 0, idaapi.SN_LOCAL)
-    return result if hasattr(idaapi, 'GN_DEMANGLED') else internal.declaration.demangle(result)
+    return result if hasattr(idaapi, 'GN_DEMANGLED') else interface.name.demangle(ea, result)
 @utils.multicase(ea=internal.types.integer, none=internal.types.none)
 def unmangled(ea, none):
     '''Remove the name at the address specified by `ea` and return its previous unmangled value.'''
@@ -1790,7 +1790,7 @@ def unmangled(ea, none):
     if mangled_name_t == idaapi.FF_UNK:
         mangled_name_type_table = {value: getattr(idaapi, name, index) for index, (name, value) in enumerate(zip(['MANGLED_CODE', 'MANGLED_DATA', 'MANGLED_UNKNOWN'], [idaapi.FF_CODE, idaapi.FF_DATA, idaapi.FF_UNK]))}
         logging.warning(u"{:s}.unmangled({:#x}, {!s}) : The name at the given address ({:#x}) was not mangled ({:d}) and will be the same as returning the {:s} name.".format(__name__, ea, none, ea, mangled_name_type_table.get(mangled_name_t, mangled_name_t), 'regular'))
-    return unmangled if hasattr(idaapi, 'GN_DEMANGLED') else internal.declaration.demangle(result)
+    return unmangled if hasattr(idaapi, 'GN_DEMANGLED') else interface.name.demangle(ea, result)
 unmangle = demangle = demangled = utils.alias(unmangled)
 
 @utils.multicase()
