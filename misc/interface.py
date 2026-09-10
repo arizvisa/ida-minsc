@@ -17135,6 +17135,99 @@ class entries(object):
             continue
         raise internal.exceptions.ItemNotFoundError(u"{:s}.by_ordinal({:d}) : No entry point was found with the specified ordinal ({:d}).".format('.'.join([__name__, cls.__name__]), ordinal, ordinal))
 
+class imports(object):
+    """
+    This tiny namespace is just some basic functionality used for interacting
+    with the imports associated with a database. An imports is basically an
+    address, a module, a name, and an ordinal.
+
+    The namespace is based around an address which is used to fetch the contents
+    of the import as a 3-tuple. There are also functions included in this
+    namespace to format at import for the platform or format that the database
+    was built for. This is used almost entirely by the `database` module.
+    """
+
+    def __new__(cls):
+        '''Yield the address and naming information for each import inside the database.'''
+        utils = internal.utils
+        for idx in builtins.range(idaapi.get_import_module_qty()):
+            listable, module = [], idaapi.get_import_module_name(idx)
+            idaapi.enum_import_names(idx, utils.fcompose(lambda *items: items, listable.append, utils.fconstant(True)))
+            for ea, name, ordinal in listable:
+                module_name_ordinal = module, name, ordinal
+                realmodule, realname = cls.realname(module_name_ordinal)
+                yield ea, (utils.string.of(realmodule), utils.string.of(realname), ordinal)
+            continue
+        return
+
+    @classmethod
+    def has(cls, ea):
+        '''Return whether the address `ea` is referring to an import.'''
+        # FIXME: this is inefficient and we should probably stash any and all
+        #        import information into a netnode? so we can O(1) an address.
+        iterable = (address == ea for address, _ in cls())
+        return idaapi.segtype(ea) == idaapi.SEG_XTRN and any(iterable)
+
+    @classmethod
+    def get(cls, ea):
+        '''Return the module, name and ordinal for the import at the address specified by `ea`.'''
+        iterable, Fcrit = cls(), internal.utils.fcompose(operator.itemgetter(0), functools.partial(operator.eq, ea))
+        filtered = internal.utils.ifilter(Fcrit, iterable)
+        try:
+            # FIXME: this is inefficient and should be cached in some way. maybe
+            #        we could add a pass that encodes the imports into a netnode?
+            #        that way we can return the exact import name by address.
+            _, item = builtins.next(filtered)
+            return item
+        except StopIteration:
+            pass
+        return ()
+
+    @classmethod
+    def realname(cls, module_name_ordinal):
+        '''Return the module and real name for the 3-tuple specified by `module_name_ordinal`.'''
+        module, name, ordinal = module_name_ordinal
+
+        # FIXME: I believe this is a windows-only scheme...
+        name = name or u"Ordinal{:d}".format(ordinal)
+
+        # FIXME: I think this is a gnu-only thing...
+        if module is None and '@@' in name:
+            nestname, nestmodule = name.rsplit('@@', 1)
+            return internal.utils.string.of(nestmodule), internal.utils.string.of(nestname)
+        return internal.utils.string.of(module), internal.utils.string.of(name)
+
+    @classmethod
+    def name(cls, module_name_ordinal):
+        '''Return the real name for the 3-tuple specified by `module_name_ordinal`.'''
+        _, name = cls.realname(module_name_ordinal)
+        return name
+
+    # define the formats for symbols on various platforms.
+    _gdb_format = u"{:s}::{:s}".format
+    _osx_format = u"{:s}`{:s}".format
+    _win_format = u"{:s}!{:s}".format
+
+    # assign those formats to a dictionary for looking them up.
+    __formats__ = {}
+    __formats__[idaapi.f_PE] = _win_format
+    __formats__[idaapi.f_EXE] = _win_format
+    __formats__[idaapi.f_COFF] = _win_format
+    __formats__[idaapi.f_WIN] = _win_format
+    __formats__[idaapi.f_LX] = _win_format
+    __formats__[idaapi.f_LE] = _win_format
+    __formats__[idaapi.f_COM] = _win_format
+    __formats__[idaapi.f_EXE_old] = _win_format
+    __formats__[idaapi.f_COM_old] = _win_format
+    hasattr(idaapi, 'f_MACHO') and __formats__.setdefault(idaapi.f_MACHO, _osx_format)
+
+    @classmethod
+    def fullname(cls, module_name_ordinal):
+        '''Return the full name for the 3-tuple specified by `module_name_ordinal`.'''
+        module, name = cls.realname(module_name_ordinal)
+        long_formatter = cls.__formats__.get(database.filetype(), cls._gdb_format)
+        return long_formatter(module, name)
+
 class exceptions(object):
     """
     This namespace is used to extract exception information from the
