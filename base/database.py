@@ -2454,52 +2454,16 @@ class imports(object):
         '''Return the imports within the database as a list of tuples that are packed as `(address, (module, name, ordinal))`.'''
         return [item for item in cls.iterate(*string, **type)]
 
-    @staticmethod
-    def __symbol__(module_name_ordinal):
-        module, name, ordinal = module_name_ordinal
-
-        # FIXME: I believe this is a windows-only scheme...
-        name = name or u"Ordinal{:d}".format(ordinal)
-
-        # FIXME: I think this is a gnu-only thing...
-        if module is None and '@@' in name:
-            nestname, nestmodule = name.rsplit('@@', 1)
-            return utils.string.of(nestmodule), utils.string.of(nestname)
-        return utils.string.of(module), utils.string.of(name)
-
-    @staticmethod
-    def __formats__(module_name_ordinal):
-        _, name = imports.__symbol__(module_name_ordinal)
-        return name
-    @staticmethod
-    def __formatl__(module_name_ordinal):
-        module, name = imports.__symbol__(module_name_ordinal)
-
-        # define all of the formats for the symbols on various platforms.
-        gdb_format = u"{:s}::{:s}".format
-        osx_format = u"{:s}`{:s}".format
-        win_format = u"{:s}!{:s}".format
-
-        # examine the filetype instead of the (flag-based) ostype which is used for FLIRT.
-        formats = {ft : win_format for ft in [idc.FT_PE, idc.FT_EXE, idc.FT_COFF, idc.FT_WIN, idc.FT_LX, idc.FT_LE, idc.FT_COM, idc.FT_EXE_OLD, idc.FT_COM_OLD]}
-        formats.setdefault(idc.FT_MACHO, osx_format) if hasattr(idc, 'FT_MACHO') else None
-
-        # format what we were given and then return it.
-        long_formatter = formats.get(information.filetype(), gdb_format)
-        return long_formatter(module, name)
-
-    __format__ = __formatl__
-
     __matcher__ = utils.matcher()
     __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(builtins.int, idaapi.get_item_head, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, builtins.int), utils.fpartial(builtins.map, idaapi.get_item_head), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(0))
     __matcher__.alias('ea', 'address')
-    __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), __formats__.__func__, operator.methodcaller('lower'))
-    __matcher__.combinator('fullname', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), __formatl__.__func__)
-    __matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), __formats__.__func__)
+    __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), interface.imports.name, operator.methodcaller('lower'))
+    __matcher__.combinator('fullname', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), interface.imports.fullname)
+    __matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), interface.imports.name)
     __matcher__.combinator('module', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), operator.itemgetter(0), operator.methodcaller('lower'))
     __matcher__.combinator('ordinal', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(1), operator.itemgetter(-1))
-    __matcher__.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), __format__.__func__)
-    __matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), operator.itemgetter(1), __format__.__func__)
+    __matcher__.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), interface.imports.fullname)
+    __matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), operator.itemgetter(1), interface.imports.fullname)
     __matcher__.combinator('unmangled', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fcompose, utils.fpartial(utils.fcondition(operator.not_), utils.fconstant(None))), utils.fcompose(utils.fpartial(utils.fcompose, utils.fthrough(utils.fcompose(utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)), operator.itemgetter(-1)), utils.fcondition(builtins.all)(utils.fcompose(operator.itemgetter(-1), internal.declaration.demangle), utils.fconstant(''))), utils.fapply)), utils.fcompose(utils.fcompose(operator.truth, utils.fpartial(utils.fpartial, operator.eq)), utils.fpartial(utils.fcompose, utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)))), utils.fthrough(operator.itemgetter(0), utils.fcompose(operator.itemgetter(1), operator.itemgetter(1))))
     __matcher__.alias('demangled', 'unmangled')
     __matcher__.combinator('mangled', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fcompose, utils.fpartial(utils.fcondition(operator.not_), utils.fconstant(None))), utils.fcompose(utils.fpartial(utils.fcompose, utils.fthrough(utils.fcompose(utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)), operator.itemgetter(-1)), utils.fcondition(builtins.all)(utils.fcompose(operator.itemgetter(-1)), utils.fconstant(''))), utils.fapply)), utils.fcompose(utils.fcompose(operator.truth, utils.fpartial(utils.fpartial, operator.eq)), utils.fpartial(utils.fcompose, utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)))), utils.fthrough(operator.itemgetter(0), utils.fcompose(operator.itemgetter(1), operator.itemgetter(1))))
@@ -2516,16 +2480,8 @@ class imports(object):
     @classmethod
     def __iterate__(cls):
         '''Iterate through the imports within the database yielding a tuple packed as `(address, (module, name, ordinal))` for each iteration.'''
-        for idx in builtins.range(idaapi.get_import_module_qty()):
-            module = idaapi.get_import_module_name(idx)
-            listable = []
-            idaapi.enum_import_names(idx, utils.fcompose(lambda *items: items, listable.append, utils.fconstant(True)))
-            for ea, name, ordinal in listable:
-                ui.navigation.set(ea)
-                module_name_ordinal = module, name, ordinal
-                realmodule, realname = cls.__symbol__(module_name_ordinal)
-                yield ea, (utils.string.of(realmodule), utils.string.of(realname), ordinal)
-            continue
+        for ea, module_name_ordinal in interface.imports():
+            yield ea, module_name_ordinal
         return
 
     @utils.multicase(name=internal.types.string)
@@ -2547,7 +2503,7 @@ class imports(object):
     @utils.string.decorate_arguments('name', 'fullname', 'like', 'module', 'iregex', 'regex', 'unmangled', 'demangled', 'mangled', 'decorated')
     def iterate(cls, **type):
         '''Iterate through the imports from the database that match the keywords specified by `type`.'''
-        iterable = cls.__iterate__()
+        iterable = interface.imports()
         for key, value in (type or {'predicate': utils.fconstant(True)}).items():
             iterable = (item for item in cls.__matcher__.match(key, value, iterable))
         for item in iterable: yield item
@@ -2563,14 +2519,10 @@ class imports(object):
     def at(cls, ea):
         '''Return the import at the address `ea`.'''
         ea = interface.address.inside(ea)
-        Fcrit = utils.fcompose(operator.itemgetter(0), functools.partial(operator.eq, ea))
-        iterable = (item for item in cls.__iterate__() if Fcrit(item))
-        try:
-            _, item = builtins.next(iterable)
-            return item
-        except StopIteration:
-            pass
-        raise E.MissingTypeOrAttribute(u"{:s}.at({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
+        packed = interface.imports.get(ea)
+        if not packed:
+            raise E.MissingTypeOrAttribute(u"{:s}.at({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
+        return packed
 
     @utils.multicase()
     @classmethod
@@ -2587,7 +2539,7 @@ class imports(object):
     @classmethod
     def has(cls, ea):
         '''Return whether the address `ea` is referring to an import.'''
-        return idaapi.segtype(ea) == idaapi.SEG_XTRN and any(address == ea for address, _ in cls.__iterate__())
+        return interface.imports.has(ea)
 
     @utils.multicase()
     @classmethod
@@ -2599,11 +2551,11 @@ class imports(object):
     def module(cls, ea):
         '''Return the import module at the specified address `ea`.'''
         ea = interface.address.inside(ea)
-        for addr, (module, _, _) in cls.__iterate__():
-            if addr == ea:
-                return module
-            continue
-        raise E.MissingTypeOrAttribute(u"{:s}.module({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
+        packed = interface.imports.get(ea)
+        if not packed:
+            raise E.MissingTypeOrAttribute(u"{:s}.module({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
+        (module, _, _) = packed
+        return module
 
     # specific parts of the import
     @utils.multicase()
@@ -2615,7 +2567,10 @@ class imports(object):
     @classmethod
     def fullname(cls, ea):
         '''Return the full name of the import at address `ea`.'''
-        return cls.__formatl__(cls.at(ea))
+        packed = cls.at(ea)
+        if packed:
+            return interface.imports.fullname(packed)
+        raise E.MissingTypeOrAttribute(u"{:s}.fullname({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
 
     @utils.multicase()
     @classmethod
@@ -2626,7 +2581,10 @@ class imports(object):
     @classmethod
     def name(cls, ea):
         '''Return the name of the import at address `ea`.'''
-        return cls.__formats__(cls.at(ea))
+        packed = cls.at(ea)
+        if packed:
+            return interface.imports.name(packed)
+        raise E.MissingTypeOrAttribute(u"{:s}.name({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
 
     @utils.multicase()
     @classmethod
@@ -2637,14 +2595,18 @@ class imports(object):
     @classmethod
     def ordinal(cls, ea):
         '''Return the ordinal of the import at the address `ea`.'''
-        _, _, ordinal = cls.at(ea)
+        ea = interface.address.inside(ea)
+        packed = interface.imports.get(ea)
+        if not packed:
+            raise E.MissingTypeOrAttribute(u"{:s}.ordinal({:#x}) : No import was found at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, ea))
+        (_, _, ordinal) = packed
         return ordinal
 
     # FIXME: maybe implement a modules class for getting information on import modules
     @classmethod
     def modules(cls):
         '''Return all of the import modules defined in the database.'''
-        iterable = (module for _, (module, _, _) in cls.__iterate__())
+        iterable = (module for _, (module, _, _) in interface.imports())
         settable = {item for item in iterable if item}
         return [utils.string.of(item) for item in settable]
 
@@ -2747,7 +2709,7 @@ class imports(object):
         if len(listable) > 1:
             messages = (u"{:x} {:s}{:s} {:s}".format(ea, module, "<{:d}>".format(ordinal) if ordinal else '', name) for ea, (module, name, ordinal) in listable)
             [ logging.info(msg) for msg in messages ]
-            f = utils.fcompose(operator.itemgetter(1), cls.__formatl__)
+            f = utils.fcompose(operator.itemgetter(1), interface.imports.fullname)
             logging.warning(u"{:s}.search({:s}) : Found {:d} matching results. Returning the first import \"{:s}\".".format('.'.join([__name__, cls.__name__]), query_s, len(listable), utils.string.escape(f(listable[0]), '"')))
 
         iterable = (item for item in listable)
