@@ -2451,8 +2451,8 @@ class imports(object):
 
     """
     def __new__(cls, *string, **type):
-        '''Return the imports within the database as a list of tuples that are packed as `(address, (module, name, ordinal))`.'''
-        return [item for item in cls.iterate(*string, **type)]
+        '''Return the address of each import within the database as a list.'''
+        return [ea for ea, _ in cls.__iterate__(*string, **type)]
 
     __matcher__ = utils.matcher()
     __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(builtins.int, idaapi.get_item_head, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, builtins.int), utils.fpartial(builtins.map, idaapi.get_item_head), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(0))
@@ -2478,9 +2478,12 @@ class imports(object):
     __matcher__.alias('cc', 'convention')
 
     @classmethod
-    def __iterate__(cls):
+    def __iterate__(cls, **type):
         '''Iterate through the imports within the database yielding a tuple packed as `(address, (module, name, ordinal))` for each iteration.'''
-        for ea, module_name_ordinal in interface.imports():
+        iterable = interface.imports()
+        for key, value in (type or {'predicate': utils.fconstant(True)}).items():
+            iterable = (item for item in cls.__matcher__.match(key, value, iterable))
+        for ea, module_name_ordinal in iterable:
             yield ea, module_name_ordinal
         return
 
@@ -2503,10 +2506,9 @@ class imports(object):
     @utils.string.decorate_arguments('name', 'fullname', 'like', 'module', 'iregex', 'regex', 'unmangled', 'demangled', 'mangled', 'decorated')
     def iterate(cls, **type):
         '''Iterate through the imports from the database that match the keywords specified by `type`.'''
-        iterable = interface.imports()
-        for key, value in (type or {'predicate': utils.fconstant(True)}).items():
-            iterable = (item for item in cls.__matcher__.match(key, value, iterable))
-        for item in iterable: yield item
+        for ea, _ in cls.__iterate__(**type):
+            yield ea
+        return
 
     # searching
     @utils.multicase()
@@ -2637,7 +2639,7 @@ class imports(object):
 
         # Perform the first pass through our listable grabbing our field lengths
         listable = []
-        for ea, (module, name, ordinal) in cls.iterate(**type):
+        for ea, (module, name, ordinal) in cls.__iterate__(**type):
             maxaddr = max(ea, maxaddr)
             maxname = max(len(name or ''), maxname)
 
@@ -2705,7 +2707,7 @@ class imports(object):
         '''Search through the imports within the database and return the first result matching the keywords specified by `type`.'''
         query_s = utils.string.kwargs(type)
 
-        listable = [item for item in cls.iterate(**type)]
+        listable = [item for item in cls.__iterate__(**type)]
         if len(listable) > 1:
             messages = (u"{:x} {:s}{:s} {:s}".format(ea, module, "<{:d}>".format(ordinal) if ordinal else '', name) for ea, (module, name, ordinal) in listable)
             [ logging.info(msg) for msg in messages ]
