@@ -297,7 +297,7 @@ def makecall(ea=None, target=None):
     result = ["({:#x}){:s}={:s}".format(ea, name, ':'.join(instruction.op_repr(database.address.prevreg(ea, instruction.op_value(ea, 0), write=True), n) for n in instruction.opsi_read(database.address.prevreg(ea, instruction.op_value(ea, 0), write=True))) if instruction.op_type(ea, 0) == 'reg' else instruction.op_repr(ea, 0)) for name, ea in result]
 
     try:
-        return "{:s}({:s})".format(internal.declaration.demangle(func.name(func.by_address(fn))), ','.join(result))
+        return "{:s}({:s})".format(internal.interface.name.demangle(fn, func.name(func.by_address(fn))), ','.join(result))
     except:
         pass
-    return "{:s}({:s})".format(internal.declaration.demangle(database.name(fn)), ','.join(result))
+    return "{:s}({:s})".format(internal.interface.name.demangle(fn, database.name(fn)), ','.join(result))
