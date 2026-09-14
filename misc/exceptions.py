@@ -231,6 +231,26 @@ class BlockNotFoundError(ItemNotFoundError):
     Unable to locate the specified basic block.
     """
 
+class MicroRegisterNotFoundError(RegisterNotFoundError, DecompilerError):
+    """
+    Unable to locate the specified microregister for the microcode.
+    """
+
+class MicroInstructionNotFoundError(InstructionNotFoundError, DecompilerError):
+    """
+    Unable to locate the specified microinstruction in the microcode.
+    """
+
+class MicroOperandNotFoundError(MicroInstructionNotFoundError, DecompilerError):
+    """
+    Unable to locate the specified microoperand in the microcode instructions.
+    """
+
+class MicroBlockNotFoundError(BlockNotFoundError, DecompilerError):
+    """
+    Unable to locate the specified microblock in the microcode.
+    """
+
 class NetNodeNotFoundError(ItemNotFoundError):
     """
     Unable to locate the specified netnode.
