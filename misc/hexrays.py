@@ -679,17 +679,24 @@ class ida_hexrays_types(object):
     return a `callable` so that the type matching still sorta works.
     """
     Fget_type_from_module = lambda module, name: (lambda value: value if isinstance(value, type) else callable)(getattr(module, name))
+    bitset_t            = Fget_type_from_module(ida_hexrays, 'bitset_t')
+    block_chains_t      = Fget_type_from_module(ida_hexrays, 'block_chains_t')
+    boundaries_t        = Fget_type_from_module(ida_hexrays, 'boundaries_t')
     cexpr_t             = Fget_type_from_module(ida_hexrays, 'cexpr_t')
     cfuncptr_t          = Fget_type_from_module(ida_hexrays, 'cfuncptr_t')
     cfunc_t             = Fget_type_from_module(ida_hexrays, 'cfunc_t')
+    chains_t            = Fget_type_from_module(ida_hexrays, 'chains_t')
     cinsn_t             = Fget_type_from_module(ida_hexrays, 'cinsn_t')
     citem_t             = Fget_type_from_module(ida_hexrays, 'citem_t')
     cnumber_t           = Fget_type_from_module(ida_hexrays, 'cnumber_t')
     codegen_t           = Fget_type_from_module(ida_hexrays, 'codegen_t')
     ctext_position_t    = Fget_type_from_module(ida_hexrays, 'ctext_position_t')
     ctree_item_t        = Fget_type_from_module(ida_hexrays, 'ctree_item_t')
+    fnumber_t           = Fget_type_from_module(ida_hexrays, 'fnumber_t')
     gco_info_t          = Fget_type_from_module(ida_hexrays, 'gco_info_t')
+    graph_chains_t      = Fget_type_from_module(ida_hexrays, 'graph_chains_t')
     hexrays_failure_t   = Fget_type_from_module(ida_hexrays, 'hexrays_failure_t')
+    ivl_t               = Fget_type_from_module(ida_hexrays, 'ivl_t')
     ivlset_t            = Fget_type_from_module(ida_hexrays, 'ivlset_t')
     lvar_locator_t      = Fget_type_from_module(ida_hexrays, 'lvar_locator_t')
     lvar_ref_t          = Fget_type_from_module(ida_hexrays, 'lvar_ref_t')
@@ -699,15 +706,32 @@ class ida_hexrays_types(object):
     mba_ranges_t        = Fget_type_from_module(ida_hexrays, 'mba_ranges_t')
     mba_t               = Fget_type_from_module(ida_hexrays, 'mba_t')
     mblock_t            = Fget_type_from_module(ida_hexrays, 'mblock_t')
+    mbl_array_t         = Fget_type_from_module(ida_hexrays, 'mbl_array_t')
     mbl_graph_t         = Fget_type_from_module(ida_hexrays, 'mbl_graph_t')
+    mcallarg_t          = Fget_type_from_module(ida_hexrays, 'mcallarg_t')
+    mcallinfo_t         = Fget_type_from_module(ida_hexrays, 'mcallinfo_t')
+    mcases_t            = Fget_type_from_module(ida_hexrays, 'mcases_t')
+    microcode_filter_t  = Fget_type_from_module(ida_hexrays, 'microcode_filter_t')
     minsn_t             = Fget_type_from_module(ida_hexrays, 'minsn_t')
     mlist_t             = Fget_type_from_module(ida_hexrays, 'mlist_t')
+    mnumber_t           = Fget_type_from_module(ida_hexrays, 'mnumber_t')
+    mop_addr_t          = Fget_type_from_module(ida_hexrays, 'mop_addr_t')
     mop_t               = Fget_type_from_module(ida_hexrays, 'mop_t')
+    mop_pair_t          = Fget_type_from_module(ida_hexrays, 'mop_pair_t')
+    mop_addr_t          = Fget_type_from_module(ida_hexrays, 'mop_addr_t')
+    number_format_t     = Fget_type_from_module(ida_hexrays, 'number_format_t')
     op_parent_info_t    = Fget_type_from_module(ida_hexrays, 'op_parent_info_t')
+    operand_locator_t   = Fget_type_from_module(ida_hexrays, 'operand_locator_t')
+    optblock_t          = Fget_type_from_module(ida_hexrays, 'optblock_t')
+    optinsn_t           = Fget_type_from_module(ida_hexrays, 'optinsn_t')
     rlist_t             = Fget_type_from_module(ida_hexrays, 'rlist_t')
     scif_t              = Fget_type_from_module(ida_hexrays, 'scif_t')
     stkvar_ref_t        = Fget_type_from_module(ida_hexrays, 'stkvar_ref_t')
     treeloc_t           = Fget_type_from_module(ida_hexrays, 'treeloc_t')
+    udc_filter_t        = Fget_type_from_module(ida_hexrays, 'udc_filter_t')
+    uval_ivl_ivlset_t   = Fget_type_from_module(ida_hexrays, 'uval_ivl_ivlset_t')
+    uval_ivl_t          = Fget_type_from_module(ida_hexrays, 'uval_ivl_t')
+    valrng_t            = Fget_type_from_module(ida_hexrays, 'valrng_t')
     var_ref_t           = Fget_type_from_module(ida_hexrays, 'var_ref_t')
     vdloc_t             = Fget_type_from_module(ida_hexrays, 'vdloc_t')
     vdui_t              = Fget_type_from_module(ida_hexrays, 'vdui_t')
@@ -731,6 +755,9 @@ class ida_hexrays_types(object):
     cswitch_t           = Fget_type_from_module(ida_hexrays, 'cswitch_t')
     del(Fget_type_from_module)
 
+    # types related to python glue.
+    DecompilationFailure = getattr(ida_hexrays, 'DecompilationFailure', utils.fconstant(None))
+
     ## just some type groups to reduce amount of typing needed for multicase decorations.
 
     # types that can get us to a cfunc of some sort.
@@ -741,12 +768,15 @@ class ida_hexrays_types(object):
         vdui_t,
     )
 
+    # types that are an actual variable locator.
+    hexrays_varloc_types = (
+        lvar_locator_t, lvar_t,
+        var_ref_t, lvar_ref_t, stkvar_ref_t,
+    )
+
     # types that can get us to a variable locator.
     hexrays_var_types = tuple(itertools.chain(
-        [
-            lvar_locator_t, lvar_t,
-            var_ref_t, lvar_ref_t, stkvar_ref_t,
-        ],
+        hexrays_varloc_types,
 
         # structure member types which can be used to select a frame variable by
         # its frame member. later versions of the disassembler deprecate the
@@ -759,6 +789,13 @@ class ida_hexrays_types(object):
         types.string,
         interface.bounds_t, interface.location_t, types.integer
         ]))
+
+    # types that can represent a microcode list storage location.
+    hexrays_mlist_types = (
+        interface.register_t, interface.partialregister_t, interface.location_t,
+        mlist_t, rlist_t, ivlset_t,
+        ivl_t, vivl_t,
+    )
 
 class region(object):
     """
