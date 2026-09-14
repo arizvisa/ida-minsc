@@ -440,7 +440,20 @@ class architecture_t(object):
     @utils.multicase(register=(interface.register_t, types.integer, types.string), bits=types.integer)
     def has(self, register, bits):
         '''Return true if the specified `register` exists within the architecture at the size specified by `bits`.'''
-        selected = self.by_index(register) if isinstance(register, types.integer) else self.by_name(register) if isinstance(register, types.string) else register
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = register
+
+        # Check if the selected register is the same size as the parameter.
         if selected.bits == bits:
             return True
 
@@ -453,11 +466,11 @@ class architecture_t(object):
             return True if selected else False
 
         # Otherwise descend through the children until we find one specifically.
-        childitems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        firsttype = internal.utils.fcompose(childitems, lambda items: ((key, value) for key, value in items if key[1] == type), iter)
-        firstchild = internal.utils.fcompose(childitems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter)
+        Fchilditems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
+        Ffirsttype = internal.utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter)
+        Ffirstchild = internal.utils.fcompose(Fchilditems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter)
         while selected and selected.bits > bits:
-            iterable = firstchild(selected)
+            iterable = Ffirstchild(selected)
             selected = next(iterable, None)
             selected = selected[1] if selected else None
         return True if selected else False
@@ -471,49 +484,109 @@ class architecture_t(object):
 
     def promote(self, register, bits=None):
         '''Promote the specified `register` to its next larger size as specified by `bits`.'''
-        parent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
+        Fparent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = register
+
+        # Go ahead and try to promote the selected register to the given bits.
         try:
             if bits is None:
-                return parent(register)
-            return register if register.bits == bits else self.promote(parent(register), bits=bits)
-        except StopIteration: pass
-        cls = self.__class__
+                return Fparent(selected)
+            return selected if selected.bits == bits else self.promote(Fparent(selected), bits=bits)
+        except StopIteration:
+            pass
+
+        # If we received an exception from not finding anything then re-raise.
+        cls, RegisterNotFoundError = self.__class__, internal.exceptions.MicroRegisterNotFoundError if isinstance(self, uarchitecture_t) else internal.exceptions.RegisterNotFoundError 
         if bits is None:
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.promote({!s}{:s}) : Unable to promote the specified register ({!s}) to a size larger than {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), register, register))
-        raise internal.exceptions.RegisterNotFoundError(u"{:s}.promote({!s}{:s}) : Unable to find a register of the required number of bits ({:d}) to promote {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), bits, register))
+            raise RegisterNotFoundError(u"{:s}.promote({!s}{:s}) : Unable to promote the specified register ({!s}) to a size larger than {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), selected, selected))
+        raise RegisterNotFoundError(u"{:s}.promote({!s}{:s}) : Unable to find a register of the required number of bits ({:d}) to promote {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), bits, selected))
 
     def demote(self, register, bits=None, type=None):
         '''Demote the specified `register` to its next smaller size as specified by `bits`.'''
-        childitems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        firsttype = internal.utils.fcompose(childitems, lambda items: ((key, value) for key, value in items if key[1] == type), iter, next, operator.itemgetter(1))
-        firstchild = internal.utils.fcompose(childitems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter, next, operator.itemgetter(1))
+        Fchilditems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
+        Ffirsttype = internal.utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter, next, operator.itemgetter(1))
+        Ffirstchild = internal.utils.fcompose(Fchilditems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter, next, operator.itemgetter(1))
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = register
+
+        # Start traversing children to find a child register of the given size.
         try:
             if bits is None:
-                return firstchild(register)
-            return register if register.bits == bits else self.demote(firstchild(register), bits=bits)
+                return Ffirstchild(selected)
+            return selected if selected.bits == bits else self.demote(Ffirstchild(selected), bits=bits)
         except StopIteration: pass
-        cls = self.__class__
+
+        # If we couldn't find a matching child, then go and raise an exception.
+        cls, RegisterNotFoundError = self.__class__, internal.exceptions.MicroRegisterNotFoundError if isinstance(self, uarchitecture_t) else internal.exceptions.RegisterNotFoundError 
         if bits is None:
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.demote({!s}{:s}) : Unable to demote the specified register ({!s}) to a size smaller than {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), register, register))
-        raise internal.exceptions.RegisterNotFoundError(u"{:s}.demote({!s}{:s}) : Unable to find a register of the required number of bits ({:d}) to demote {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), bits, register))
+            raise RegisterNotFoundError(u"{:s}.demote({!s}{:s}) : Unable to demote the specified register ({!s}) to a size smaller than {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), selected, selected))
+        raise RegisterNotFoundError(u"{:s}.demote({!s}{:s}) : Unable to find a register of the required number of bits ({:d}) to demote {!r}.".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), bits, selected))
 
     def select(self, register, *bits):
         '''Return the specified `register` selected at the size specified by `bits`.'''
-        [res] = bits if bits else [register.bits]
-        if res < register.bits:
-            return self.demote(register, res)
-        elif res > register.bits:
-            return self.promote(register, res)
-        return self.by(register, register.size)
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = self.by(register)
+
+        # Now we just need to figure out how to select the register.
+        [res] = bits if bits else [selected.bits]
+        if res < selected.bits:
+            return self.demote(selected, res)
+        elif res > selected.bits:
+            return self.promote(selected, res)
+        return self.by(selected, selected.size)
 
     def full(self, register):
         '''Return the register that is responsible for containing the specified `register`.'''
-        parent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
-        selected = self.by_index(register) if isinstance(register, types.integer) else self.by_name(register) if isinstance(register, types.string) else register
+        Fparent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = register
+
+        # Traverse upward from the selected register until we get to a base.
         result = selected
         while selected:
             result = selected
-            iterable = parent(selected)
+            iterable = Fparent(selected)
             selected = next(iterable, None)
         return result
 
