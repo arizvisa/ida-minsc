@@ -462,6 +462,13 @@ class architecture_t(object):
             selected = selected[1] if selected else None
         return True if selected else False
 
+    def has_indextype(self, index, dtype):
+        '''Return true if the register for the given `index` and `dtype` exists within the architecture.'''
+        res = idaapi.ph.regnames[index] if 0 <= index < len(idaapi.ph.regnames) else ''
+        index_dtype = res, dtype
+        name = self.__cache__.get(index_dtype, '')
+        return hasattr(self.__register__, name)
+
     def promote(self, register, bits=None):
         '''Promote the specified `register` to its next larger size as specified by `bits`.'''
         parent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
