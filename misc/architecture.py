@@ -849,14 +849,14 @@ else:
 
             # If we couldn't find a matching register, then abort everything.
             if not narrowest and not fallback:
-                raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_partial({:d}, {:d}, {:d}) : Unable to identify a base register containing the specified microregister ({:d}).".format('.'.join([__name__, self.__class__.__name__]), index, offset, size, midx))
+                raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by_partial({:d}, {:d}, {:d}) : Unable to identify a base register containing the specified microregister ({:d}).".format('.'.join([__name__, self.__class__.__name__]), index, offset, size, midx))
 
             # Determine the register that we will use to slice a partial out of.
             rsize, ridx, (base, dtype) = narrowest or fallback
             choice = self.by_indextype(base, dtype)
             position = midx - ridx
             if position >= choice.size:
-                raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_partial({:d}, {:d}, {:d}) : The specified offset ({:d}) is not within the size ({:d}) of the containing register {!s} ({:d}).".format('.'.join([__name__, self.__class__.__name__]), midx, offset, size, position, choice.size, choice, ridx))
+                raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by_partial({:d}, {:d}, {:d}) : The specified offset ({:d}) is not within the size ({:d}) of the containing register {!s} ({:d}).".format('.'.join([__name__, self.__class__.__name__]), midx, offset, size, position, choice.size, choice, ridx))
 
             # Figure out the remaining size from the distance between the index
             # and the chosen register size. If the position starts at 0, and its
@@ -882,6 +882,8 @@ else:
                 return ida_hexrays.reg2mreg(register.id) in self.__cache__
             elif isinstance(register.realname, types.integer):
                 return register.realname in self.__cache__
+            elif register.realname is None and getattr(register, 'architecture', None) is self:
+                return True
             return False
         @utils.multicase(register=(interface.register_t, types.integer, types.string), bits=types.integer)
         def has(self, register, bits):
@@ -905,16 +907,22 @@ else:
 
         def by_index(self, index):
             '''Return the (complete) microregister for the given `index`.'''
-            res = self.__cache__[index]
-            if hasattr(self.__register__, res):
-                return getattr(self.__register__, res)
-            return IndexError(index)
+            cls, res = self.__class__, self.__cache__.get(index, '')
+            if index in self.__cache__:
+                if hasattr(self.__register__, res):
+                    return getattr(self.__register__, res)
+                return self.by_name(res)
+            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_index({!r}) : Unable to find a microregister for the specified index ({!r}).".format('.'.join([cls.__module__, cls.__name__]), index, index))
         byindex = internal.utils.alias(by_index)
 
         def by_indextype(self, index, dtype):
             '''Return the (complete) microregister for the given `index` and `dtype`.'''
-            name = self.__cache__[index, dtype]
-            return self.by_name(name)
+            cls, name = self.__class__, self.__cache__.get((index, dtype), '')
+            if (index, dtype) in self.__cache__:
+                if hasattr(self.__register__, name):
+                    return getattr(self.__register__, name)
+                return self.by_name(name)
+            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({!r}, {:d}) : Unable to find a microregister for the specified index ({!r}) and dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, dtype))
         byindextype = internal.utils.alias(by_indextype)
 
         def by_indexsize(self, index, size):
@@ -1053,6 +1061,35 @@ else:
                     logging.debug(u"updated the index for register \"{:s}\" ({!r}) using the matching uregister ({:d})".format(utils.string.escape(name, '"'), reg, midx))
                 continue
 
+            # iterate through all of the registers in the index and group all of
+            # them by the register index and the dtype.
+            contended = {}
+            for reg, midx in mregindex.items():
+                contended.setdefault((midx, reg.dtype), []).append(reg)
+
+            # iterate through the contended registers and grab their decompiler
+            # name so that we can compare it against the other registers.
+            iterable = ((key, regs) for key, regs in contended.items() if len(regs) > 1)
+            for (midx, dtype), regs in iterable:
+                root, keep = regs[0], {reg for reg in []}
+                canonical = ida_hexrays.get_mreg_name(midx, root.size) or ''
+
+                # scan all of the registers that have a matching name.
+                keep, iterable = {reg for reg in []}, regs if canonical else []
+                for reg in regs:
+                    if reg.name.lower() == canonical.lower():
+                        keep.add(reg)
+                    continue
+
+                # now that we know the registers to keep, remove the ones that
+                # we don't want from the microregister index.
+                for reg in regs:
+                    if reg not in keep:
+                        logging.debug(u"unregistering aliased register {!r} from the index for microregister {:d} named by the decompiler as {!r}".format(reg, midx, canonical))
+                        mregindex[reg] = -1
+                    continue
+                continue
+
             # now we need all of the roots for each mreg in mregindex
             available = {reg for reg in mregindex}
             results, roots = {}, {item for item in map(Froot, mregindex)}
@@ -1066,7 +1103,7 @@ else:
                 # create all nodes that do not have an mreg. however, we still need to figure out
                 # which realname that these registers are associated with since hexrays wants a size.
                 midx = mregindex[root] if root in mregindex else mregindex.get(registers[root.realname or root.name], -1)
-                head = results[root] = self.new(root.name, root.bits, idaname=root.realname if midx < 0 else midx, ptype=root.__ptype__, dtype=root.__dtype__)
+                head = results[root] = self.new(root.name, root.bits, idaname=None if midx < 0 else midx, ptype=root.__ptype__, dtype=root.__dtype__)
                 for hidx in range(1, used[0]):
                     for (position, ptype), regs in matrix[hidx].items():
                         for reg in regs:
@@ -1074,7 +1111,7 @@ else:
                             dreg = registers[reg.name if reg.realname is None else reg.realname]
                             midx = mregindex.get(dreg, -1)
                             parent = results[reg.__parent__]
-                            results[reg] = self.child(parent, reg.name, position, reg.bits, idaname=midx, ptype=reg.__ptype__, dtype=reg.__dtype__)
+                            results[reg] = self.child(parent, reg.name, position, reg.bits, idaname=None if midx < 0 else midx, ptype=reg.__ptype__, dtype=reg.__dtype__)
                         continue
                     continue
                 used.pop(0) if used[0] in {0} else used
@@ -1088,7 +1125,7 @@ else:
                             parent = results[reg.__parent__]
                             if midx < 0:
                                 logging.debug(u"skipping register {!r} ({!s}) due to there being no corresponding uregister ({:d})".format(reg, ptype, midx))
-                            results[reg] = self.child(parent, reg.name, position, reg.bits, idaname=reg.realname if midx < 0 else midx, ptype=reg.__ptype__, dtype=reg.__dtype__)
+                            results[reg] = self.child(parent, reg.name, position, reg.bits, idaname=None if midx < 0 else midx, ptype=reg.__ptype__, dtype=reg.__dtype__)
                         continue
                     continue
                 continue
@@ -1217,9 +1254,12 @@ else:
 
                 # Next, we normalize the name and check if we actually have it
                 # within our registers. If not, then continue to the next one.
-                name = self.__cache__[midx, dtype].lower()
+                name = self.__cache__[midx, dtype]
+                key = name.lower()
                 if name in self.__register__ or hasattr(self.__register__, name):
                     res = name
+                elif key in self.__register__ or hasattr(self.__register__, key):
+                    res = key
                 elif name in self.__cache__:
                     res = self.__cache__[name]
                 else:
@@ -1286,6 +1326,8 @@ else:
             # If we were given a uarchitecture register, then just scale it up
             # according to whatever the requested size is.
             elif isinstance(register.realname, types.integer):
+                if hasattr(ida_hexrays, 'is_kreg') and ida_hexrays.is_kreg(register.id):
+                    return self.by_indextype(register.id, dtype)
                 ridx = ida_hexrays.mreg2reg(register.id, size)
                 realname = idaapi.ph.regnames[ridx]
                 basereg = self.by_name(realname)
@@ -1296,8 +1338,131 @@ else:
             elif register.size < size:
                 return self.promote(register, 8 * size)
 
-            # Otherwise we have a matching register, or the smallest one available.
-            return register
+            # If there is no index for the register and it is owned by this
+            # architecture, then it is a temporary one for us to return.
+            elif register.realname is None and getattr(register, 'architecture', None) is self:
+                return register
+
+            # Otherwise we couldn't find a matching register. So throw it up.
+            cls = self.__class__
+            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
+
+        def add(self, index, bits, name=None, **kwargs):
+            '''Add a temporary microregister for the specified `index` with the given `name` and `bits` to the architecture.'''
+            ptype = builtins.next((kwargs[item] for item in ['ptype'] if item in kwargs), int)
+            dtype = builtins.next((kwargs[item] for item in ['dtyp', 'dtype', 'type'] if item in kwargs), self.__get_dtype_by_size__(ptype, bits))
+            bytes, _ = divmod(bits, 8)
+
+            # Temporary registers cannot be smaller than a byte. So, if we're
+            # being asked to create one, we can just reject it outright.
+            if bytes < 1:
+                cls, minimum, minimumbits = self.__class__, 1, 8
+                raise internal.exceptions.InvalidParameterError(u"{:s}.add({!r}, {:d}{:s}) : Unable to add a temporary microregister with the specified number of bits ({:d}) due to it being smaller than {:d} byte{:s} or {:d} bit{:s}.".format('.'.join([cls.__module__, cls.__name__]), index, bits, '' if name is None else ", name={!r}".format(name), bits, minimum, '' if minimum == 1 else 's', minimumbits, '' if minimumbits == 1 else 's'))
+
+            # If we're supposed to use a default name, and the register already
+            # exists, then just hand back whatever is in the cache.
+            elif name is None and (index, dtype) in self.__cache__:
+                return self.by_indextype(index, dtype)
+
+            # Create a closure for naming a register using the given name or
+            # deriving it from the default register name.
+            if name is None:
+                Fname = lambda size: ida_hexrays.get_mreg_name(index, size) or "k{:d}_{:d}".format(index, 8 * size)
+            else:
+                Fname = lambda size: "{:s}_{:d}".format(name, 8 * size)
+
+            # Figure out the name for the root register and register it as a
+            # temporary register using our parent class.
+            if name is None:
+                username = ida_hexrays.get_mreg_name(index, bytes) or "k{:d}_{:d}".format(index, bits)
+            else:
+                username = name
+            kwargs.setdefault('ptype', ptype)
+            root = super(uarchitecture_t, self).add(username, bits, idaname=index, **kwargs)
+
+            # Define a closure for splicing a register into the position index
+            # which gets used to find all of its sub-registers.
+            width, positions = self.__positions__
+            def Fsplice(register):
+                sizes = {realsize : key for realsize, key in positions.get(register.realname, [])}
+                sizes[register.size] = index, register.dtype
+                positions[register.realname] = sorted(sizes.items())
+                return register.size
+            maximum = Fsplice(root)
+
+            # Use each subwidth to add a child register of the previous one.
+            iterable = map(functools.partial(pow, 2), range(1 + math.trunc(math.log2(bytes))))
+            parent, subwidths = root, [size for size in iterable if 8 * size < bits]
+            for size in subwidths[::-1]:
+                child = self.child(parent, Fname(size), 0, 8 * size, idaname=index, ptype=ptype)
+                self.__temporary__.add(child), Fsplice(child)
+                parent = child
+
+            # Update the maximum width in our positions index.
+            self.__positions__ = max(width, maximum), positions
+            return root
+
+        def remove(self, register):
+            '''Remove the temporary microregister specified by `register` from the architecture.'''
+            cls = self.__class__
+
+            # Figure out how to find the register to remove from the parameter.
+            if isinstance(register, types.integer):
+                selected = self.by_index(register)
+            elif isinstance(register, types.string):
+                selected = self.by_name(register)
+            elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+                index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+                selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+            elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+                index, dtype = idaapi.reg2mreg(register.id), register.dtype
+                selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+            else:
+                selected = register
+
+            # If it wasn't a temporary register that we added, then abort.
+            if selected not in self.__temporary__:
+                raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the selected register \"{:s}\" as it was not added as a temporary register.".format('.'.join([cls.__module__, cls.__name__]), register, utils.string.escape(selected.name, '"')))
+
+            # Create a closure that descends into a register and yields each
+            # node depth first so that we can remove them in order.
+            def Fdescendants(register):
+                for child in register.__children__.values():
+                    for node in Fdescendants(child):
+                        yield node
+                    continue
+                yield register
+
+            # Use the closure to get the entire chain of registers to remove.
+            root = self.full(selected)
+            chain = [node for node in Fdescendants(root)]
+            remaining = [node for node in chain if node not in self.__temporary__]
+            if remaining:
+                raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the root register \"{:s}\" as {!s} register{:s} in its hierarchy {:s} not temporary.".format('.'.join([cls.__module__, cls.__name__]), register, utils.string.escape(root.name, '"'), 'the one' if len(remaining) == 1 else "{:d}".format(len(remaining)), '' if len(remaining) == 1 else 's', 'is' if len(remaining) == 1 else 'are'))
+
+            # Iterate through every register in our chain and remove it. For
+            # every real register, we pop it out of the position index and
+            # continue through the rest of the chain.
+            width, positions = self.__positions__
+            result = None
+            for register in chain:
+                ridx, rsize = register.realname, register.size
+                res = super(uarchitecture_t, self).remove(register)
+                result = res if result is None or register is root else result
+                if isinstance(ridx, types.integer) and ridx in positions:
+                    remaining = [(realsize, key) for realsize, key in positions[ridx] if realsize != rsize]
+                    if remaining:
+                        positions[ridx] = remaining
+                    else:
+                        positions.pop(ridx)
+                    continue
+                continue
+
+            # Update the maximum width using the width from every one remaining.
+            available = {realsize for _, sizes in positions.items() for realsize, _ in sizes}
+            width = max(available) if available else 0
+            self.__positions__ = width, positions
+            return result
 
         def new(self, name, bits, idaname=None, **kwargs):
             '''Add a new uregister to the current architecture's register cache overwriting the old one if it already exists.'''
