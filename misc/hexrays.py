@@ -121,7 +121,7 @@ class ida_hexrays_template(object):
     of the module in case there's any attrbutes that might be missing.
     """
 
-    mop_z = 0x0
+    mop_z, NOSIZE = 0x0, -1
     mop_r, mop_n, mop_str = 0x1, 0x2, 0x3
     mop_d, mop_S, mop_v   = 0x4, 0x5, 0x6
     mop_b, mop_f, mop_l   = 0x7, 0x8, 0x9
@@ -218,6 +218,38 @@ class ida_hexrays_template(object):
     cot_asgsmod = 14        # x %= y signed
     cot_asgumod = 15        # x %= y unsigned
 
+    # FIXME: check each of these against older versions of the decompiler.
+    cot_tern = 16           # x ? y : z
+    cot_lor = 17            # x || y
+    cot_land = 18           # x && y
+    cot_bor = 19            # x | y
+    cot_xor = 20            # x ^ y
+    cot_band = 21           # x & y
+    cot_eq = 22             # x == y int or fpu (see EXFL_FPOP)
+    cot_ne = 23             # x != y int or fpu (see EXFL_FPOP)
+    cot_sge = 24            # x >= y signed or fpu (see EXFL_FPOP)
+    cot_uge = 25            # x >= y unsigned
+    cot_sle = 26            # x <= y signed or fpu (see EXFL_FPOP)
+    cot_ule = 27            # x <= y unsigned
+    cot_sgt = 28            # x >  y signed or fpu (see EXFL_FPOP)
+    cot_ugt = 29            # x >  y unsigned
+    cot_slt = 30            # x <  y signed or fpu (see EXFL_FPOP)
+    cot_ult = 31            # x <  y unsigned
+    cot_sshr = 32           # x >> y signed
+    cot_ushr = 33           # x >> y unsigned
+    cot_shl = 34            # x << y
+    cot_add = 35            # x + y
+    cot_sub = 36            # x - y
+    cot_mul = 37            # x * y
+    cot_sdiv = 38           # x / y signed
+    cot_udiv = 39           # x / y unsigned
+    cot_smod = 40           # x % y signed
+    cot_umod = 41           # x % y unsigned
+    cot_fadd = 42           # x + y fp
+    cot_fsub = 43           # x - y fp
+    cot_fmul = 44           # x * y fp
+    cot_fdiv = 45           # x / y fp
+
     cot_fneg = 46           # -x fp
     cot_neg = 47            # -x
     cot_cast = 48           # (type)x
@@ -231,7 +263,7 @@ class ida_hexrays_template(object):
     cot_predec = 56         # --x
 
     cot_call = 57           # x(...)
-    cot_index = 58          # x[y]
+    cot_idx = 58            # x[y]
     cot_memref = 59         # x.m
     cot_memptr = 60         # x->m, access size in 'ptrsize'
     cot_num = 61            # n
@@ -267,6 +299,30 @@ class ida_hexrays_template(object):
     MMIDX_ARGS = 4
     MMIDX_GLBHIGH = 5
 
+    IPROP_OPTIONAL = 1 << 0
+    IPROP_PERSIST = 1 << 1
+    IPROP_WILDMATCH = 1 << 2
+    IPROP_CLNPOP = 1 << 3
+    IPROP_FPINSN = 1 << 4
+    IPROP_FARCALL = 1 << 5
+    IPROP_TAILCALL = 1 << 6
+    IPROP_ASSERT = 1 << 7
+    IPROP_SPLITMASK = 7 << 8
+    IPROP_SPLIT1 = 1 << 8
+    IPROP_SPLIT2 = 2 << 8
+    IPROP_SPLIT3 = 3 << 8
+    IPROP_SPLIT8 = 4 << 8
+    IPROP_COMBINED = 1 << 11
+    IPROP_EXTSTX = 1 << 12
+    IPROP_IGNLOWSRC = 1 << 13
+    IPROP_INV_JX = 1 << 14
+    IPROP_WAS_NORET = 1 << 15
+    IPROP_MULTI_MOV = 1 << 16
+    IPROP_DONT_PROP = 1 << 17
+    IPROP_DONT_COMB = 1 << 18
+    IPROP_MBARRIER = 1 << 19
+    IPROP_UNMERGED = 1 << 20
+
     DECOMP_NO_WAIT = 1
     DECOMP_NO_CACHE = 2
     DECOMP_NO_FRAME = 4
@@ -285,6 +341,61 @@ class ida_hexrays_template(object):
     MMAT_GLBOPT2 = 6
     MMAT_GLBOPT3 = 7
     MMAT_LVARS = 8
+
+    MBA_PRCDEFS = 1 << 0
+    MBA_NOFUNC = 1 << 1
+    MBA_PATTERN = 1 << 2
+    MBA_LOADED = 1 << 3
+    MBA_RETFP = 1 << 4
+    MBA_SPLINFO = 1 << 5
+    MBA_PASSREGS = 1 << 6
+    MBA_THUNK = 1 << 7
+    MBA_CMNSTK = 1 << 8
+    MBA_PREOPT = 1 << 9
+    MBA_CMBBLK = 1 << 10
+    MBA_ASRTOK = 1 << 11
+    MBA_CALLS = 1 << 12
+    MBA_ASRPROP = 1 << 13
+    MBA_SAVRST = 1 << 14
+    MBA_RETREF = 1 << 15
+    MBA_GLBOPT = 1 << 16
+    MBA_LVARS0 = 1 << 18
+    MBA_LVARS1 = 1 << 19
+    MBA_DELPAIRS = 1 << 20
+    MBA_CHVARS = 1 << 21
+    MBA_SHORT = 1 << 22
+    MBA_COLGDL = 1 << 23
+    MBA_INSGDL = 1 << 24
+    MBA_NICE = 1 << 25
+    MBA_REFINE = 1 << 26
+    MBA_WINGR32 = 1 << 28
+    MBA_NUMADDR = 1 << 29
+    MBA_VALNUM = 1 << 30
+
+    MBA2_LVARNAMES_OK = 1 << 0
+    MBA2_LVARS_RENAMED = 1 << 1
+    MBA2_OVER_CHAINS = 1 << 2
+    MBA2_VALRNG_DONE = 1 << 3
+    MBA2_IS_CTR = 1 << 4
+    MBA2_IS_DTR = 1 << 5
+    MBA2_ARGIDX_OK = 1 << 6
+    MBA2_NO_DUP_CALLS = 1 << 7
+    MBA2_NO_DUP_LVARS = 1 << 8
+    MBA2_UNDEF_RETVAR = 1 << 9
+    MBA2_ARGIDX_SORTED = 1 << 10
+    MBA2_CODE16_BIT = 1 << 11
+    MBA2_STACK_RETVAL = 1 << 12
+    MBA2_HAS_OUTLINES = 1 << 13
+    MBA2_NO_FRAME = 1 << 14
+    MBA2_PROP_COMPLEX = 1 << 15
+    MBA2_DONT_VERIFY = 1 << 31
+
+    GCA_EMPTY  = 1 << 0
+    GCA_SPEC   = 1 << 1
+    GCA_ALLOC  = 1 << 2
+    GCA_NALLOC = 1 << 3
+    GCA_OFIRST = 1 << 4
+    GCA_OLAST  = 1 << 5
 
     MERR_OK = 0
     MERR_BLOCK = 1
@@ -318,6 +429,7 @@ class ida_hexrays_template(object):
     MERR_EXTERN = -28
     MERR_FUNCSIZE = -29
     MERR_BADRANGES = -30
+    MERR_STOP = -33
 
     USE_KEYBOARD = 0
     USE_MOUSE = 1
@@ -374,6 +486,11 @@ class ida_hexrays_template(object):
     GC_XDSU = 2
     GC_END = 3
     GC_DIRTY_ALL = 63
+
+    EQ_IGNSIZE = 0x0001
+    EQ_IGNCODE = 0x0002
+    EQ_CMPDEST = 0x0004
+    EQ_OPTINSN = 0x0008
 
     ROLE_UNK = 0x00
     ROLE_EMPTY = 0x01
@@ -503,6 +620,17 @@ class ida_hexrays_template(object):
     is_mcode_set = use_callable(utils.fconstant(False))
     is_mcode_shift = use_callable(utils.fconstant(False))
     is_mcode_xdsu = use_callable(utils.fconstant(False))
+
+    # mreg conditions
+    mr_none = -1
+    mr_cf = 0
+    mr_zf = 1
+    mr_sf = 2
+    mr_of = 3
+    mr_pf = 4
+    cc_count = mr_pf - mr_cf + 1
+    mr_cc = 5
+    mr_first = 8
 
     is_type_correct = use_callable(utils.fconstant(False))
     is_small_udt = use_callable(utils.fconstant(False))
