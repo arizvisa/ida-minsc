@@ -784,7 +784,15 @@ else:
         @utils.multicase(register=(interface.register_t, types.integer, types.string), bits=types.integer)
         def has(self, register, bits):
             '''Return true if the specified `register` exists within the architecture at the size specified by `bits`.'''
-            selected = self.by_index(register) if isinstance(register, types.integer) else self.by_name(register) if isinstance(register, types.string) else register
+            if isinstance(register, types.integer):
+                selected = self.by_index(register)
+            elif isinstance(register, types.string):
+                selected = self.by_name(register)
+            elif isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+                index, dtype = idaapi.reg2mreg(register.id), register.dtype
+                selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+            else:
+                selected = register
             return super(uarchitecture_t, self).has(selected, bits)
 
         def has_indextype(self, index, dtype):
@@ -1133,6 +1141,23 @@ else:
 
             # We got it done.... so, attach it to the instance.
             self.__positions__ = width, positions
+
+            # Precalculate the mapping of every microregister that is associated
+            # with a physical disassembler register so that its easy to query.
+            physical, state = {}, self.__register__.__state__
+            for _, register in state.items():
+                midx, ridx, dtype = register.id, ida_hexrays.mreg2reg(register.id, register.size), register.dtype
+                if isinstance(register.realname, types.integer) and ridx >= 0:
+                    physical[midx, dtype] = ridx
+                continue
+            self.__physical__ = physical
+
+        @property
+        def physical(self):
+            '''Return every microregister that is associated with a disassembler register.'''
+            cache, physical, register = self.__cache__, self.__physical__, self.__register__
+            iterable = (cache[key] for key in physical)
+            return {getattr(register, rname) for rname in iterable}
 
         @utils.multicase(string=types.string)
         def by(self, string):
