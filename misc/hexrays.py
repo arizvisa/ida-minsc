@@ -429,37 +429,87 @@ class ida_hexrays_template(object):
     FCI_EXPLOCS = 0x400
 
     hexrays_failure_t = missing_class
-    mba_ranges_t = missing_class
-    mlist_t = missing_class
-    gco_info_t = missing_class
-    mba_t = missing_class
-    mop_t = missing_class
-    minsn_t = missing_class
-    lvar_t = missing_class
-    stkvar_ref_t = missing_class
-    rlist_t = missing_class
-    ivlset_t = missing_class
-    lvars_t = missing_class
-    lvar_locator_t = missing_class
-    var_ref_t = missing_class
-    lvar_ref_t = missing_class
+    DecompilationFailure = missing_class
+    hexwarn_t = missing_class
+    hexwarns_t = missing_class
+
     cfunc_t = missing_class
     cfuncptr_t = missing_class
-    vdloc_t = missing_class
-    lvar_saved_info_t = missing_class
+    codegen_t = missing_class
+    mba_t = missing_class
+    mba_ranges_t = missing_class
+    mlist_t = missing_class
+    minsn_t = missing_class
     mblock_t = missing_class
+    block_chains_t = missing_class
+    boundaries_t = missing_class
+    mbl_array_t = missing_class
     mbl_graph_t = missing_class
-    op_parent_info_t = missing_class
+
+    bitset_t = missing_class
+    rlist_t = missing_class
+    ivlset_t = missing_class
+    ivl_t = missing_class
+    lvar_t = missing_class
+    lvars_t = missing_class
+    lvar_locator_t = missing_class
+    lvar_saved_info_t = missing_class
+    uval_ivl_ivlset_t = missing_class
+    uval_ivl_t = missing_class
+    valrng_t = missing_class
+    var_ref_t = missing_class
+    vdloc_t = missing_class
     voff_t = missing_class
     vivl_t = missing_class
-    scif_t = missing_class
-    codegen_t = missing_class
+
     vdui_t = missing_class
+    mop_t = missing_class
+    gco_info_t = missing_class
+    number_format_t = missing_class
+    operand_locator_t = missing_class
+    optblock_t = missing_class
+    optinsn_t = missing_class
+    udc_filter_t = missing_class
+    microcode_filter_t = missing_class
+
+    mnumber_t = missing_class
+    minsn_t = missing_class
+    stkvar_ref_t = missing_class
+    mcallinfo_t = missing_class
+    lvar_ref_t = missing_class
+    mop_addr_t = missing_class
+    mcallarg_t = missing_class
+    mcases_t = missing_class
+    fnumber_t = missing_class
+    mop_pair_t = missing_class
+    scif_t = missing_class
 
     init_hexrays_plugin = use_callable(utils.fconstant(False))
     get_hexrays_version = use_callable(utils.fconstant('0.0.0.0'))
     decompile = use_callable(utils.fconstant(None))
     has_cached_cfunc = use_callable(utils.fconstant(False))
+
+    is_mcode_addsub = use_callable(utils.fconstant(False))
+    is_mcode_call = use_callable(utils.fconstant(False))
+    is_mcode_commutative = use_callable(utils.fconstant(False))
+    is_mcode_convertible_to_jmp = use_callable(utils.fconstant(False))
+    is_mcode_convertible_to_set = use_callable(utils.fconstant(False))
+    is_mcode_divmod = use_callable(utils.fconstant(False))
+    is_mcode_fpu = use_callable(utils.fconstant(False))
+    is_mcode_j1 = use_callable(utils.fconstant(False))
+    is_mcode_jcond = use_callable(utils.fconstant(False))
+    is_mcode_propagatable = use_callable(utils.fconstant(False))
+    is_mcode_set1 = use_callable(utils.fconstant(False))
+    is_mcode_set = use_callable(utils.fconstant(False))
+    is_mcode_shift = use_callable(utils.fconstant(False))
+    is_mcode_xdsu = use_callable(utils.fconstant(False))
+
+    is_type_correct = use_callable(utils.fconstant(False))
+    is_small_udt = use_callable(utils.fconstant(False))
+    is_nonbool_type = use_callable(utils.fconstant(False))
+    is_ptr_or_array = use_callable(utils.fconstant(False))
+    is_paf = use_callable(utils.fconstant(False))
+    is_inplace_def = use_callable(utils.fconstant(False))
 
     def __decompile_func(pfn, hf, decomp_flags):
         ea = interface.range.start(pfn)
@@ -467,9 +517,11 @@ class ida_hexrays_template(object):
     decompile_func = use_callable(__decompile_func)
 
     gen_microcode = simulate_missing_callable(logging.WARNING, utils.fconstant(None))
+    create_cfunc = missing_callable
     get_widget_vdui = missing_callable
     get_current_operand = missing_callable
     modify_user_lvar_info = missing_callable
+    must_mcode_close_block = missing_callable
 
     def __get_merror_desc(code, mba):
         error_description = {
@@ -510,6 +562,7 @@ class ida_hexrays_template(object):
 
     get_merror_desc = use_callable(__get_merror_desc)
 
+    get_temp_regs = missing_callable
     get_mreg_name = missing_callable
     reg2mreg = missing_callable
     mreg2reg = missing_callable
@@ -557,10 +610,20 @@ class ida_hexrays_template(object):
     cnumber_t = missing_class
     cinsn_t = missing_class
     cexpr_t = missing_class
+    citem_cmt_t = missing_class
+    citem_locator_t = missing_class
     ctree_item_t = missing_class
     treeloc_t = missing_class
     ctext_position_t = missing_class
     ctree_visitor_t = missing_class
+    mop_visitor_t = missing_class
+    minsn_visitor_t = missing_class
+    mlist_mop_visitor_t = missing_class
+    op_parent_info_t = missing_class
+    chain_visitor_t = missing_class
+    chains_t = missing_class
+    block_chains_t = missing_class
+    graph_chains_t = missing_class
     qstring_printer_t = missing_class
 
     ceinsn_t = missing_class
