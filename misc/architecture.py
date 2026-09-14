@@ -714,6 +714,12 @@ else:
             selected = self.by_index(register) if isinstance(register, types.integer) else self.by_name(register) if isinstance(register, types.string) else register
             return super(uarchitecture_t, self).has(selected, bits)
 
+        def has_indextype(self, index, dtype):
+            '''Return true if the microregister for the given `index` and `dtype` exists within the architecture.'''
+            index_dtype = index, dtype
+            name = self.__cache__.get(index_dtype, '')
+            return self.has(name)
+
         def by_index(self, index):
             '''Return the (complete) microregister for the given `index`.'''
             res = self.__cache__[index]
