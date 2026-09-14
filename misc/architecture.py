@@ -159,7 +159,7 @@ class architecture_t(object):
     Similarly on the 64-bit version of the same processor module, all
     of the registers `%ax`, `%eax`, and `%rax` use the very same index.
     """
-    __slots__ = ('__register__', '__cache__',)
+    __slots__ = ('__register__', '__cache__', '__temporary__',)
 
     @property
     def register(self):
@@ -175,6 +175,7 @@ class architecture_t(object):
         more commonly recognized register name.
         """
         self.__register__, self.__cache__ = map_t(), cache.get('cache', {})
+        self.__temporary__ = {item for item in []}
 
     def __getinitargs__(self): return
     def __getstate__(self): return
@@ -304,44 +305,107 @@ class architecture_t(object):
         self.__cache__[key, dtype] = self.__cache__[key] = name
         return res
 
+    def add(self, name, bits, idaname=None, **kwargs):
+        """Add a temporary register with the given `name` and `bits` to the architecture.
+
+        If `idaname` is a string or an integer, then use it to identify the disassembler register instead of `name`.
+        """
+        res = self.new(name, bits, idaname, **kwargs)
+        self.__temporary__.add(res)
+        return res
+
+    def remove(self, register):
+        '''Remove the specified temporary `register` from the architecture.'''
+        cls = self.__class__
+
+        # Start by trying to find the register to remove.
+        if isinstance(register, types.integer):
+            selected = self.by_index(register)
+        elif isinstance(register, types.string):
+            selected = self.by_name(register)
+        elif not isinstance(self, uarchitecture_t) and isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
+            index, dtype = idaapi.mreg2reg(register.id, register.size), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+            index, dtype = idaapi.reg2mreg(register.id), register.dtype
+            selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        else:
+            selected = register
+
+        # If it's not a temporary register, or has children, then abort.
+        if selected not in self.__temporary__:
+            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it was not added as a temporary register.".format('.'.join([cls.__module__, cls.__name__]), register, internal.utils.string.escape(selected.name, '"')))
+        elif selected.__children__:
+            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it still has {:d} child register{:s} that depend on it.".format('.'.join([cls.__module__, cls.__name__]), register, internal.utils.string.escape(selected.name, '"'), len(selected.__children__), '' if len(selected.__children__) == 1 else 's'))
+
+        # If the selected is a child, then detach it from its parent.
+        parent = selected.__parent__
+        parent and parent.__children__.pop((selected.__position__, selected.__ptype__), None)
+
+        # Empty the cache for anything related to this register.
+        name, dtype = selected.name, selected.dtype
+        key = name if selected.realname is None else selected.realname
+        self.__cache__.pop(key, None), self.__cache__.pop((key, dtype), None)
+
+        # Now we just need to update the register state for the removal.
+        self.__register__.__state__.pop(name, None)
+        self.__temporary__.discard(selected)
+        return selected
+
     def by_index(self, index):
         """Return a register from the given architecture by its `index`.
 
         The default size is based on the architecture that IDA is using.
         """
-        res = idaapi.ph.regnames[index]
-        return self.by_name(res)
-    byindex = internal.utils.alias(by_index)
+        cls, names = self.__class__, idaapi.ph.regnames
+        if 0 <= index < len(names):
+            return self.by_name(names[index])
+        raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_index({:d}) : Unable to find a register for the specified index ({:d}) in the database ({!s}).".format('.'.join([cls.__module__, cls.__name__]), index, index, '..'.join(map("{:d}".format, [0, len(names)]))))
+    byindex = utils.alias(by_index)
 
     def by_indextype(self, index, dtype):
         """Return a register from the given architecture by its `index` and `dtype`.
 
         Some examples of dtypes: idaapi.dt_byte, idaapi.dt_word, idaapi.dt_dword, idaapi.dt_qword
         """
-        res = idaapi.ph.regnames[index]
-        name = self.__cache__[res, dtype]
-        return getattr(self.__register__, name)
-    byindextype = internal.utils.alias(by_indextype)
+        cls, names = self.__class__, idaapi.ph.regnames
+        if 0 <= index < len(names) and (names[index], dtype) in self.__cache__:
+            name = self.__cache__[names[index], dtype]
+            return getattr(self.__register__, name)
+        elif 0 <= index < len(names):
+            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find the register \"{:s}\" for the specified dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, utils.string.escape(names[index], '"'), dtype))
+        raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find a register for the specified index ({:d}) in the database ({!s}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, '..'.join(map("{:d}".format, [0, len(names)]))))
+    byindextype = utils.alias(by_indextype)
 
     def by_name(self, name):
         '''Return a register from the given architecture by its `name`.'''
-        key = name[1:].lower() if name.startswith(('%', '$', '@')) else name.lower()    # at&t, mips, windbg
-        if key in self.__register__ or hasattr(self.__register__, key):
+        original = name[1:] if name.startswith(('%', '$', '@')) else name    # at&t/mips/windbg
+        key = original.lower()
+        if key in self.__register__:
             name = key
+        elif hasattr(self.__register__, key):
+            name = key
+        elif original in self.__register__:
+            name = original
+        elif hasattr(self.__register__, original):
+            name = original
         elif key in self.__cache__:
             name = self.__cache__[key]
         else:
-            cls = self.__class__
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_name({!r}) : Unable to find a register with the given name \"{:s}\".".format('.'.join([cls.__module__, cls.__name__]), name, internal.utils.string.escape(name, '"')))
+            matched = [available for available in self.__register__.__state__ if available.lower() == key]
+            if len(matched) != 1:
+                cls = self.__class__
+                raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_name({!r}) : Unable to find a register with the given name \"{:s}\".".format('.'.join([cls.__module__, cls.__name__]), name, utils.string.escape(name, '"')))
+            name = matched[0]
         return getattr(self.__register__, name)
-    byname = internal.utils.alias(by_name)
+    byname = utils.alias(by_name)
 
     def by_indexsize(self, index, size):
         '''Return a register from the given architecture by its `index` and `size`.'''
         ptype = self.by_index(index).__ptype__
         dtype = self.__get_dtype_by_size__(ptype, 8 * size)
         return self.by_indextype(index, dtype)
-    byindexsize = internal.utils.alias(by_indexsize)
+    byindexsize = utils.alias(by_indexsize)
 
     @utils.multicase(name=(types.string, types.integer), offset=types.integer, size=types.integer)
     def by_partial(self, name, offset, size):
@@ -351,7 +415,7 @@ class architecture_t(object):
     @utils.multicase(register=interface.register_t, offset=types.integer, size=types.integer)
     def by_partial(self, register, offset, size):
         '''Return a `register_t` or `partialregister_t` for the given `register` starting at `offset` up to the maximum `size`.'''
-        ptype = register.__ptype__
+        ptype, clamped = register.__ptype__, max(0, offset)
         def recurse(register, left, right):
             left, position = max(0,  left), register.__position__
             if right > register.bits and register.__parent__:
@@ -363,7 +427,7 @@ class architecture_t(object):
             if (left, right) == (0, register.bits):
                 return register
             return interface.partialregister_t(register, left, min(register.bits - left, right - left))
-        left, right, eight = offset, offset + size, functools.partial(operator.mul, 8)
+        left, right, eight = clamped, clamped + size, functools.partial(operator.mul, 8)
         return recurse(register, *map(eight, [left, right]))
 
     @utils.multicase(name=types.string)
@@ -393,12 +457,18 @@ class architecture_t(object):
             ridx = idaapi.mreg2reg(register.id, register.size)
             return self.by_indextype(ridx, register.dtype)
 
+        # Temporary registers have no index. So, if it was created for this
+        # architecture, then go ahead and return it as-is.
+        elif register.realname is None and getattr(register, 'architecture', None) is self:
+            return register
+
         raise internal.exceptions.RegisterNotFoundError(u"{:s}.by({!s}) : Unable to find the specified register ({!s}).".format('.'.join([cls.__module__, cls.__name__]), register, register))
+
     @utils.multicase(register=interface.register_t, size=types.integer)
     def by(self, register, size):
         '''Return the specified `register` from the given architecture by its `size`.'''
         type, _ = register.type
-        dtype = self.__get_dtype_by_size__(type, 8 * size)
+        dtype = register.dtype if size == register.size else self.__get_dtype_by_size__(type, 8 * size)
 
         # If it's a regular register, then we can trust its id and type.
         if isinstance(register.realname, types.string):
@@ -410,14 +480,32 @@ class architecture_t(object):
             ridx = idaapi.mreg2reg(register.id, size)
             return self.by_indextype(ridx, dtype)
 
+        # If there's no index for the register, it belongs to this architecture,
+        # and the register is the same size as requested, then return it.
+        elif register.realname is None and getattr(register, 'architecture', None) is self and register.size == size:
+            return register
+
         cls = self.__class__
         raise internal.exceptions.RegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
 
     @utils.multicase(name=types.string)
     def has(self, name):
         '''Return true if a register with the given `name` exists within the architecture.'''
-        key = name[1:].lower() if name.startswith(('%', '$', '@')) else name.lower()    # at&t, mips, windbg
-        return key in self.__cache__ or key in self.__register__ or hasattr(self.__register__, key)
+        original = name[1:] if name.startswith(('%', '$', '@')) else name   # at&t, mips, windbg
+        key = original.lower()
+        if key in self.__cache__:
+            return True
+        elif key in self.__register__:
+            return True
+        elif hasattr(self.__register__, key):
+            return True
+        elif original in self.__register__:
+            return True
+        elif hasattr(self.__register__, original):
+            return True
+        elif any(available.lower() == key for available in self.__register__.__state__):
+            return True
+        return False
     @utils.multicase(index=types.integer)
     def has(self, index):
         '''Return true if a register at the given `index` exists within the architecture.'''
@@ -434,6 +522,8 @@ class architecture_t(object):
             ridx = register.id
         elif isinstance(register.realname, types.integer) and hasattr(idaapi, 'mreg2reg'):
             ridx = idaapi.mreg2reg(register.id, register.size)
+        elif register.realname is None and getattr(register, 'architecture', None) is self:
+            return True
         else:
             ridx = -1
         return self.has(ridx)
@@ -450,6 +540,8 @@ class architecture_t(object):
         elif isinstance(self, uarchitecture_t) and isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
             index, dtype = idaapi.reg2mreg(register.id), register.dtype
             selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
+        elif register.realname is None and getattr(register, 'architecture', None) is not self:
+            return False
         else:
             selected = register
 
@@ -463,7 +555,7 @@ class architecture_t(object):
             while selected and selected.bits < bits:
                 iterable = parent(selected)
                 selected = next(iterable, None)
-            return True if selected else False
+            return True if selected and selected.bits == bits else False
 
         # Otherwise descend through the children until we find one specifically.
         Fchilditems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
@@ -473,7 +565,7 @@ class architecture_t(object):
             iterable = Ffirstchild(selected)
             selected = next(iterable, None)
             selected = selected[1] if selected else None
-        return True if selected else False
+        return True if selected and selected.bits == bits else False
 
     def has_indextype(self, index, dtype):
         '''Return true if the register for the given `index` and `dtype` exists within the architecture.'''
@@ -501,7 +593,10 @@ class architecture_t(object):
         # Go ahead and try to promote the selected register to the given bits.
         try:
             if bits is None:
-                return Fparent(selected)
+                parent = Fparent(selected)
+                if parent.bits <= selected.bits:
+                    raise StopIteration
+                return parent
             return selected if selected.bits == bits else self.promote(Fparent(selected), bits=bits)
         except StopIteration:
             pass
@@ -559,12 +654,12 @@ class architecture_t(object):
             selected = self.by(register)
 
         # Now we just need to figure out how to select the register.
-        [res] = bits if bits else [selected.bits]
+        [res] = bits[:1] if bits else [selected.bits]
         if res < selected.bits:
             return self.demote(selected, res)
         elif res > selected.bits:
             return self.promote(selected, res)
-        return self.by(selected, selected.size)
+        return selected
 
     def full(self, register):
         '''Return the register that is responsible for containing the specified `register`.'''
@@ -580,14 +675,21 @@ class architecture_t(object):
             index, dtype = idaapi.reg2mreg(register.id), register.dtype
             selected = self.by_indextype(index, dtype) if self.has_indextype(index, dtype) else register
         else:
-            selected = register
+            selected = self.by(register)
 
         # Traverse upward from the selected register until we get to a base.
         result = selected
         while selected:
             result = selected
             iterable = Fparent(selected)
-            selected = next(iterable, None)
+            parent = next(iterable, None)
+            if parent is None:
+                selected = parent
+            elif 0 <= selected.__position__ and selected.__position__ + selected.bits <= parent.bits:
+                selected = parent
+            else:
+                selected = None
+            continue
         return result
 
 ## Hex-Rays (decompiler) architecture
