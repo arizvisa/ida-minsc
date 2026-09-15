@@ -4390,6 +4390,37 @@ class snippet(object):
         return res, assignment
 
     @classmethod
+    def discard(cls, mba, variable):
+        '''Update the microcode specified by `mba` to collapse each call result discarding the specified `variable`.'''
+        processor = processors.hexrays
+        if variable is None:
+            return {}
+        elif hasattr(variable, 't') and variable.t == ida_hexrays.mop_l:
+            index = variable.l.idx
+        else:
+            index = variable
+
+        # go through each instruction and collapse an assigned call into a
+        # regular call whenever it is writing to the specified variable.
+        mcode, callmap = cls(mba), {}
+        for id in range(mcode.qty):
+            for minsn in cls.block(mba, id):
+                destination = minsn.d
+                if minsn.opcode != ida_hexrays.m_mov:
+                    pass
+                elif not processor.instruction.is_call(minsn):
+                    pass
+                elif not destination:
+                    pass
+                elif destination.t == ida_hexrays.mop_l and destination.l.idx == index:
+                    collapsed = processor.instruction.copy(minsn.l.d)
+                    minsn = processor.instruction.copy(collapsed, minsn)
+                    callmap[minsn.ea] = processor.instruction.callee(minsn)
+                continue
+            continue
+        return callmap
+
+    @classmethod
     def keep(cls, mba, blocks):
         '''Return the required microblock indices from the microcode specified by `mba` to select the given `blocks`.'''
         mcode, Fblock = cls(mba), lambda block: block.serial if isinstance(block, ida_hexrays.mblock_t) else int(block)
