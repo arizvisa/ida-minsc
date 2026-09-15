@@ -2360,6 +2360,12 @@ class code(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch the microcode from a decompiled function using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), func, func.__class__))
 
     @classmethod
+    def address(cls, func):
+        '''Return the address of the entry point for the microcode from the function `func`.'''
+        mba = func if isinstance(func, ida_hexrays_types.mba_t) else cls(func)
+        return mba.entry_ea
+
+    @classmethod
     def by(cls, func, *flags):
         '''Decompile the function `func` with the given `flags` and return an ``idaapi.mba_t``.'''
         if isinstance(func, (ida_hexrays_types.cfunc_t, ida_hexrays_types.cfuncptr_t)):
