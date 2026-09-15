@@ -2591,6 +2591,12 @@ class snippet(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch the microcode from a snippet using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), snippet, snippet.__class__))
 
     @classmethod
+    def address(cls, mba):
+        '''Return the address of the entry point for the microcode specified by `mba`.'''
+        res = mba if isinstance(mba, ida_hexrays_types.mba_t) else cls(mba)
+        return res.entry_ea
+
+    @classmethod
     def get(cls, ranges, *flags):
         '''Return an ``ida_hexrays.mba_t`` generated from the boundaries specified in `ranges` with the given `flags` and requested `maturity` level.'''
         failure = ida_hexrays.hexrays_failure_t()
