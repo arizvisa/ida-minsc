@@ -2211,7 +2211,20 @@ class function(object):
     def decompile(cls, mba):
         '''Return an ``ida_hexrays.cfunc_t`` containing the decompilation of the microcode specified by `mba`.'''
         mcode = code(mba)
+        Fdisown = lambda object: [object.thisown, setattr(object, 'thisown', False), object._deregister()][0]
+        Fdisown = Fdisown if hasattr(mcode, '_deregister') else lambda object: [object.thisown, setattr(object, 'thisown', False)][0]
+        Fdisown = Fdisown if hasattr(mcode, 'thisown') else lambda object: None
+
+        # if the maturity is not `MMAT_LVARS`, then there is no way for us to
+        # return a ctree-based decompilation of the specified microcode.
+        if mcode.maturity < ida_hexrays.MMAT_LVARS:
+            ea = snippet.address(mcode)
+            raise exceptions.InvalidParameterError(u"{:s}.decompile({:#x}) : Unable to decompile the specified microcode ({:#x}) as its maturity ({:d}) is below the required level {!s}.".format('.'.join([__name__, cls.__name__]), ea, ea, mcode.maturity, "{:s} ({:d})".format('.'.join([ida_hexrays.__name__, 'MMAT_LVARS']), ida_hexrays.MMAT_LVARS)))
+
+        # create a cfunc_t from the microcode and then build the ctree for it.
+        owned = getattr(mcode, 'thisown', False)
         cfunc = ida_hexrays.create_cfunc(mcode)
+        Fdisown(mcode) if owned else Fdisown
         cfunc.build_c_tree()
         return cfunc
 
