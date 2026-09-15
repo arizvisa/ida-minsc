@@ -2500,6 +2500,14 @@ class code(object):
         return mba.entry_ea
 
     @classmethod
+    def error(cls, func, code):
+        '''Return the description for the specified error `code` from the function described by `func`.'''
+        merror = idaapi.as_signed(code, 32)
+        mba = func if isinstance(func, ida_hexrays_types.mba_t) else cls(func)
+        res = ida_hexrays.get_merror_desc(merror, mba)
+        return utils.string.of(res)
+
+    @classmethod
     def by(cls, func, *flags):
         '''Decompile the function `func` with the given `flags` and return an ``idaapi.mba_t``.'''
         if isinstance(func, (ida_hexrays_types.cfunc_t, ida_hexrays_types.cfuncptr_t)):
