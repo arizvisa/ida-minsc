@@ -2065,6 +2065,23 @@ class function(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch a decompiled function using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), func, func.__class__))
 
     @classmethod
+    def copy(cls, func):
+        '''Return a deep copy of the decompiled function specified by `func`.'''
+        cfunc = cls(func)
+        mba = ida_hexrays.mba_t.deserialize(cfunc.mba.serialize())
+        result = ida_hexrays.create_cfunc(mba)
+        result.build_c_tree()
+        return result
+
+    @classmethod
+    def decompile(cls, mba):
+        '''Return an ``ida_hexrays.cfunc_t`` containing the decompilation of the microcode specified by `mba`.'''
+        mcode = code(mba)
+        cfunc = ida_hexrays.create_cfunc(mcode)
+        cfunc.build_c_tree()
+        return cfunc
+
+    @classmethod
     def by_address(cls, ea, *flags):
         '''Decompile the function at the address `ea` with the given `flags` and return an ``idaapi.cfuncptr_t``.'''
         if not interface.function.has(int(ea)):
