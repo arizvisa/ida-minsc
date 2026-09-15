@@ -2597,6 +2597,14 @@ class snippet(object):
         return res.entry_ea
 
     @classmethod
+    def error(cls, mba, code):
+        '''Return the description for the specified error `code` from the microcode specified by `mba`.'''
+        merror = idaapi.as_signed(code, 32)
+        mcode = mba if isinstance(mba, ida_hexrays_types.mba_t) else cls(mba)
+        res = ida_hexrays.get_merror_desc(merror, mcode)
+        return utils.string.of(res)
+
+    @classmethod
     def get(cls, ranges, *flags):
         '''Return an ``ida_hexrays.mba_t`` generated from the boundaries specified in `ranges` with the given `flags` and requested `maturity` level.'''
         failure = ida_hexrays.hexrays_failure_t()
