@@ -5021,6 +5021,24 @@ class code(snippet):
         raise exceptions.InvalidTypeOrValueError(u"{:s}({!r}) : Unable to fetch the microcode from a decompiled function using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), func, func.__class__))
 
     @classmethod
+    def ready(cls, func):
+        '''Return the microcode from the function `func` with its dataflow chains built and ready to be accessed.'''
+        mcode = func if isinstance(func, ida_hexrays_types.mba_t) else cls(func)
+
+        # Now that the microcode is at the right maturity, make its lists. We
+        # make sure to not dirty the lists like `snippet.ready` so that we avoid
+        # discarding any local variable information that we will be using.
+        changes = 0
+        for mblock in map(mcode.get_mblock, range(mcode.qty)):
+            changes += mblock.make_lists_ready()
+
+        # Now we can get the use-def and def-use chains from the graph.
+        graph = cls.graph(mcode)
+        graph.get_ud(ida_hexrays.GC_REGS_AND_STKVARS)
+        graph.get_du(ida_hexrays.GC_REGS_AND_STKVARS)
+        return mcode
+
+    @classmethod
     def address(cls, func):
         '''Return the address of the entry point for the microcode from the function `func`.'''
         mba = func if isinstance(func, ida_hexrays_types.mba_t) else cls(func)
