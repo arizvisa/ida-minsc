@@ -5111,6 +5111,58 @@ class snippet(object):
         return callmap
 
     @classmethod
+    def hoist(cls, mba, *ea):
+        '''Lift each call at the specified address(es) from the microcode `mba` into their own temporary variable(s).'''
+        processor = processors.hexrays
+        mcode, [address] = cls(mba), ea if ea else [None]
+
+        # First figure out the intentions from the caller by checking the
+        # predicate we were given. We use it to create a closure for filtering.
+        if address is None:
+            Fkeep = lambda call: True
+        elif isinstance(address, (types.integer, types.unordered, types.dictionary)):
+            iterable = {address} if isinstance(address, types.integer) else address
+            Fkeep = lambda call, addresses={ea for ea in iterable}: call.ea in addresses
+        elif callable(address):
+            Fkeep = address
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}{!s}) : Unable to hoist the specified microcode ({:#x}) using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), ", {!r}".format(*ea) if ea else '', cls.address(mcode), address.__class__))
+
+        # Create a closure that we can use to find a destination that is
+        # actually a call instruction.
+        Fcontainer = lambda mop: mop.t == ida_hexrays.mop_d and processor.instruction.is_call(mop.d)
+
+        # Iterate through every microcode block seeing if we need to hoist the
+        # result from a call instruction into a materialized variable.
+        results = []
+        for block in range(mcode.qty):
+            mblock = mcode.get_mblock(block)
+            minsn = mblock.head
+            while minsn:
+                containers = [mop for mop in processor.instruction.operands(minsn, Fcontainer)]
+
+                # If the instruction is an already lifted assignment, then we
+                # can just go ahead and skip it since we do that work ourselves.
+                if minsn.opcode != ida_hexrays.m_mov:
+                    pass
+                elif minsn.d and minsn.d.t != ida_hexrays.mop_l:
+                    pass
+                elif containers and Fcontainer(minsn.l):
+                    containers.pop(0)
+
+                # Iterate through each call-expression to check if we are
+                # supposed to keep it or not. We traverse from the innermost
+                # expression outwards, and materialize a variable if it matches.
+                for container in containers[::-1]:
+                    if Fkeep(container.d):
+                        temporary, _ = cls.materialize_variable(mba, mblock, minsn, container)
+                        results.append(temporary)
+                    continue
+                minsn = minsn.next
+            continue
+        return results
+
+    @classmethod
     def splice(cls, mba, block, call, target, *hint):
         """Graft the `target` microcode onto the microcode specified by `mba` at the microinstruction `call` from the microblock `block`.
 
@@ -5141,6 +5193,7 @@ class snippet(object):
 
         # distinguish if we're at a branch site or a call site.
         branching = True if edge else False
+        calling = call.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall}
         edgeblock = mblock.mba.get_mblock(edge.b) if branching else None
 
         # first we validate the target block to make sure we can splice it.
@@ -5151,6 +5204,24 @@ class snippet(object):
         elif len(hint) > 1:
             description = ''.join(", {!r}".format(item) for item in hint)
             raise internal.exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {:d}, {:#x}, {:#x}{:s}) : Unable to splice the microcode for {:#x} due to an invalid number of parameters ({:d}) for the hint.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), mblock.serial, call.ea, cls.address(target), description, cls.address(target), len(hint)))
+
+        # subcalls can actually be nested inside a larger expression as a
+        # subinstruction. so we pair each one with the operand for the call.
+        pairs = []
+        for minsn in cls.block(mcode, mblock):
+            iterable = processor.instruction.operands(minsn, lambda mop: processor.operand.references(mop, call))
+            mops = [] if minsn.this == call.this else iterable
+            pairs.extend((minsn, mop) for mop in mops)
+
+        # now we can check if we need to hoist the result from the call or not.
+        hoisted, (container, slot) = [], pairs[0] if pairs else (None, None)
+        if not branching and calling and container is None:
+            call = call
+        elif not branching and calling and processor.instruction.is_assignment(container) and processor.operand.references(container.l, call):
+            call = container
+        elif not branching and calling:
+            temporary, call = cls.materialize_variable(mcode, mblock, container, slot)
+            hoisted.append(temporary)
 
         # figure if the callee has a result and figure out where to place it.
         lvar_map = {}
@@ -5329,10 +5400,11 @@ class snippet(object):
         blockrefs[target.qty - 1] = continuation.serial if branching else tail.serial
         blockrefs[0], entry = blockrefs.get(1), blockrefs[1]
 
-        # now we can clone the blocks and then collect each of the callsites.
-        callsites, iterable = [], ((target.get_mblock(id), mblock) for id, mblock in cloned)
-        for copied in itertools.starmap(cls.block.copy, iterable):
-            for minsn in filter(processor.instruction.is_call, cls.block(mcode, copied)):
+        ## now we can clone the blocks and then collect each of the callsites.
+        [cls.block.copy(target.get_mblock(id), mblock) for id, mblock in cloned]
+        callsites, blocks = [], {clone.serial for _, clone in cloned}
+        for mblock, _, minsn in cls.subcalls(mcode):
+            if mblock.serial in blocks:
                 callee = processor.instruction.callee(minsn)
                 callsites.append((minsn, callee))
             continue
@@ -5498,7 +5570,7 @@ class snippet(object):
         scratchy = map(operator.methodcaller('values'), [localscratch])
         iterable = itertools.chain(*scratchy)
         argvals = [local for local, _, _ in argscratch.values()]
-        itchy = itertools.chain(iterable, stack_map.values(), argvals, argextra.values(), [discarded] if discarded else [])
+        itchy = itertools.chain(iterable, stack_map.values(), argvals, argextra.values(), hoisted, [discarded] if discarded else [])
         return [itch for itch in itchy], callmap
 
     @classmethod
