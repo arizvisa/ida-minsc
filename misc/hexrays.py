@@ -6089,7 +6089,7 @@ class code(snippet):
             return result
 
     @classmethod
-    def graft_calls(cls, func, calls):
+    def graft_calls(cls, func, *calls):
         '''Graft the target for each address of a call instruction specified by `calls` onto the microcode for the function `func`.'''
         attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
         flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
@@ -6132,7 +6132,43 @@ class code(snippet):
         # Get a copy of the microcode for the specified function.
         mba, processor = cls.copy(func), processors.hexrays
         fn = interface.function.by(cls.address(mba))
-        caller, _ = interface.range.unpack(fn)
+        address, _ = interface.range.unpack(fn)
+
+        # Figure out what the caller is intending for us to do. If we weren't
+        # given a parameter, then select every call. If we were given addresses,
+        # then only graft calls to them. If we were given a dictionary, then map
+        # each call-site address to the value from the dictionary. If we were
+        # given a callable, the use it to select and target each call-site.
+        [target] = calls if calls else [None]
+        if not calls:
+            callers = None
+        elif isinstance(target, types.dictionary):
+            callers = {ea for ea in target}
+        elif isinstance(target, (types.integer, types.unordered)):
+            callees = {target} if isinstance(target, types.integer) else {ea for ea in target}
+            callers = lambda call, callees=callees: processor.instruction.callee(call) in callees
+        elif callable(target):
+            callers = target
+        else:
+            ea = cls.address(mba)
+            raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}{!s}) : Unable to graft the microcode for {:#x} using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(target) if calls else '', ea, target.__class__))
+
+        # Now we will create a closure for mapping the call-target to the
+        # function being grafted. If the target is true, then the original
+        # target is grafted. If an address is returned, then that function
+        # is grafted in its place.
+        def Fgraft(minsn, instruction=processor.instruction):
+            '''Return a tuple for the instruction specified by `minsn` containing the source and target addresses.'''
+            call = minsn.l.d if minsn.opcode == ida_hexrays.m_mov else minsn
+            target = True if callers is None else callers(call)
+            if not target:
+                return ()
+            source = instruction.callee(call)
+            if target is True:
+                return source, source
+            elif isinstance(target, types.integer):
+                return source, target
+            return ()
 
         # Define a closure for producing a readable description of a target.
         def Fdescribe_target(value):
@@ -6160,126 +6196,136 @@ class code(snippet):
             return "value ({!r})".format(value)
 
         # Every warning about a site of the request begins with the same text.
-        caller_format = u"{:s}.graft_calls({:#x}, {!r})".format('.'.join([__name__, cls.__name__]), cls.address(mba), calls)
-
-        # The request has to be a dictionary that maps each site to a value.
-        if not isinstance(calls, types.dictionary):
-            raise exceptions.InvalidParameterError(u"{:s} : Unable to graft the microcode for {:#x} using an unsupported type ({!s}).".format(caller_format, cls.address(mba), calls.__class__))
+        caller_format = u"{:s}.graft_calls({:#x}, {!r})".format('.'.join([__name__, cls.__name__]), cls.address(mba), target)
 
         # Resolve each key of the dictionary to the top-level instruction that
         # it claims, and to the call or the branch that is inside of it.
-        opcodes, claimed = {ida_hexrays.m_call, ida_hexrays.m_icall}, {}
-        explicits = [(key, value) for key, value in calls.items() if not isinstance(key, (types.none, types.ellipsis))]
-        for key, value in explicits:
-            description = "{:#x}".format(key) if isinstance(key, types.integer) else "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2]) if isinstance(key, types.tuple) and len(key) in {1, 2} else "{!r}".format(key)
+        if isinstance(target, types.dictionary):
+            opcodes, claimed = {ida_hexrays.m_call, ida_hexrays.m_icall}, {}
+            explicits = [(key, value) for key, value in target.items() if not isinstance(key, (types.none, types.ellipsis))]
+            for key, value in explicits:
+                description = "{:#x}".format(key) if isinstance(key, types.integer) else "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2]) if isinstance(key, types.tuple) and len(key) in {1, 2} else "{!r}".format(key)
 
-            # A key has to be an address or a coordinate to name a site.
-            # If the key is an address, then we can use it to find the site.
-            if isinstance(key, types.integer):
-                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified address ({!s}).".format(caller_format, Fdescribe_target(value), description))
-            elif isinstance(key, types.tuple) and len(key) in {1, 2}:
-                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
-            else:
-                logging.warning(u"{:s} : Abandoning the {!s} because its key ({!s}) is not an address or a coordinate.".format(caller_format, Fdescribe_target(value), description))
-                continue
-
-            # Split the candidates at the key into its calls and branches.
-            found = [(block, index, minsn) for block, index, minsn in cls.site(mba, key)]
-            called = [(block, index, minsn) for block, index, minsn in found if minsn.opcode in opcodes]
-            branches = [(block, index, minsn) for block, index, minsn in found if minsn.opcode not in opcodes]
-            conditionals = [(block, index, minsn) for block, index, minsn in branches if processor.instruction.is_conditional(minsn)]
-
-            # A branch value prefers a conditional, then a branch.
-            if value is True or value is False:
-                ok = any([conditionals, branches, called])
-                preferred = itertools.chain(conditionals, branches, called)
-
-            # A none value prioritizes a conditional, and then a call to remove.
-            elif isinstance(value, types.none):
-                ok = any([conditionals, called, branches])
-                preferred = itertools.chain(conditionals, called, branches)
-
-            # Every other value prefers a call, and follows with a branch.
-            else:
-                ok = any([called, branches])
-                preferred = itertools.chain(called, branches)
-
-            # If there is nothing at the key, then there is nothing to do.
-            if not ok:
-                logging.warning(u"{:s} : Abandoning the {!s} because there is no call or branch at the given location ({!s}).".format(caller_format, Fdescribe_target(value), description))
-                continue
-
-            # Now we can grab the preferred coordinate using the target type.
-            (serial, index, minsn) = builtins.next(preferred)
-
-            # A call nested in the conditional that the key also names is used
-            # for the value, so we warn that the key is ambiguous.
-            if minsn.opcode in opcodes and any(block == serial and position == index for block, position, _ in branches):
-                logging.warning(u"{:s} : Using the call at {:#x} for the {!s} because the key ({!s}) also names the conditional branch that contains it.".format(caller_format, minsn.ea, Fdescribe_target(value), description))
-
-            # Each top-level instruction can only be claimed by one value. If
-            # the coordinate was already claimed, then there's nothing to do.
-            if (serial, index) in claimed:
-                other, _, _, _ = claimed[serial, index]
-                logging.warning(u"{:s} : Abandoning the {!s} at {!s} because its instruction is already claimed by the specified key ({!s}).".format(caller_format, Fdescribe_target(value), description, other))
-
-            # Otherwise, we select all the callsites in the block and find the
-            # one that the user specified so we can claim it in our dictionary.
-            else:
-                top = cls.block(mba, serial, index)
-                sites = [int(item.this) for _, _, item in cls.site(mba, top)]
-                ordinal = sites.index(int(minsn.this))
-                claimed[serial, index] = description, value, ordinal, minsn.ea
-            continue
-
-        # Now we need to do our wilds. The none value is a reference to every
-        # indirect call, and the ellipsis claims everything that is remaining.
-        quantifiers = [(key, calls[key]) for key in [None, Ellipsis] if key in calls]
-        for key, value in quantifiers:
-            counts = {}
-
-            # Count the calls of each instruction to know their positions.
-            for mblock, index, call in cls.subcalls(mba):
-                coordinate = mblock.serial, index
-                ordinal = counts.get(coordinate, 0)
-                counts[coordinate] = ordinal + 1
-
-                # If the instruction coordinate is already claimed, then skip.
-                if coordinate in claimed:
-                    pass
-
-                # The none type is only used for claiming indirect calls.
-                elif isinstance(key, types.none) and not processor.instruction.is_indirect(call):
-                    pass
-
-                # Otherwise, we can go ahead and claim the current coordinate.
+                # A key has to be an address or a coordinate to name a site.  If the
+                # key is an address, then we can use it to find the site.
+                if isinstance(key, types.integer):
+                    logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified address ({!s}).".format(caller_format, Fdescribe_target(value), description))
+                elif isinstance(key, types.tuple) and len(key) in {1, 2}:
+                    logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
                 else:
-                    claimed[coordinate] = "{!s}".format(key), value, ordinal, call.ea
+                    logging.warning(u"{:s} : Abandoning the {!s} because its key ({:s}) is not an address or a coordinate.".format(caller_format, Fdescribe_target(value), description))
+                    continue
+
+                # Split the candidates at the key into its calls and branches.
+                found = [(block, index, minsn) for block, index, minsn in cls.site(mba, key)]
+                called = [(block, index, minsn) for block, index, minsn in found if minsn.opcode in opcodes]
+                branches = [(block, index, minsn) for block, index, minsn in found if minsn.opcode not in opcodes]
+                conditionals = [(block, index, minsn) for block, index, minsn in branches if processor.instruction.is_conditional(minsn)]
+
+                # A branch value prefers a conditional, then a branch.
+                if isinstance(value, types.bool):
+                    ok = any([conditionals, branches, called])
+                    preferred = itertools.chain(conditionals, branches, called)
+
+                # A none value prioritizes a conditional, and then a call to remove.
+                elif isinstance(value, types.none):
+                    ok = any([conditionals, called, branches])
+                    preferred = itertools.chain(conditionals, called, branches)
+
+                # Every other value prefers a call, and follows with a branch.
+                else:
+                    ok = any([called, branches])
+                    preferred = itertools.chain(called, branches)
+
+                # If there is nothing at the key, then there is nothing to do.
+                if not ok:
+                    logging.warning(u"{:s} : Abandoning the {!s} because there is no call or branch at the given location ({!s}).".format(caller_format, Fdescribe_target(value), description))
+                    continue
+
+                # Now we can grab the preferred coordinate using the target type.
+                (serial, index, minsn) = builtins.next(preferred)
+
+                # A call nested in the conditional that the key also names is used
+                # for the value, so we warn that the key is ambiguous.
+                if minsn.opcode in opcodes and any(block == serial and position == index for block, position, _ in branches):
+                    logging.warning(u"{:s} : Using the call at {:#x} for the {!s} because the key ({!s}) also names the conditional branch that contains it.".format(caller_format, minsn.ea, Fdescribe_target(value), description))
+
+                # Each top-level instruction can only be claimed by one value. If
+                # the coordinate was already claimed, then there's nothing to do.
+                if (serial, index) in claimed:
+                    other, _, _, _ = claimed[serial, index]
+                    logging.warning(u"{:s} : Abandoning the {!s} at {!s} because its instruction is already claimed by the specified key ({!s}).".format(caller_format, Fdescribe_target(value), description, other))
+
+                # Otherwise, we select all the callsites in the block and find the
+                # one that the user specified so we can claim it in our dictionary.
+                else:
+                    top = cls.block(mba, serial, index)
+                    sites = [int(item.this) for _, _, item in cls.site(mba, top)]
+                    ordinal = sites.index(int(minsn.this))
+                    claimed[serial, index] = description, value, ordinal, minsn.ea
                 continue
-            continue
 
-        # Now we build our queue in ascending order so that we can process each
-        # site in reverse. This is so we can preserve the microblock index and
-        # the coordinate for any nested calls that we are going to be grafting.
-        queue, ordered = [], ((coordinate, claimed[coordinate]) for coordinate in sorted(claimed))
-        for (block, index), (description, value, ordinal, ea) in ordered:
-            minsn = cls.block(mba, block, index)
+            # Now we need to do our wilds. The none value is a reference to every
+            # indirect call, and the ellipsis claims everything that is remaining.
+            quantifiers = [(key, target[key]) for key in [None, Ellipsis] if key in target]
+            for key, value in quantifiers:
+                counts = {}
 
-            # Store all the information related to the claimed location. Then,
-            # we assign the current function (the origin) to the path. Each of
-            # the calls we encounter are top-level, so we store that too.
-            location = block, int(minsn.this), ordinal, ea
-            is_toplevel, path = True, {caller}
+                # Count the calls of each instruction to know their positions.
+                for mblock, index, call in cls.subcalls(mba):
+                    coordinate = mblock.serial, index
+                    ordinal = counts.get(coordinate, 0)
+                    counts[coordinate] = ordinal + 1
 
-            # Now we can append our record into the queue.
-            item = ea, value, is_toplevel, path, location
-            queue.append(item)
+                    # If the instruction coordinate is already claimed, then skip.
+                    if coordinate in claimed:
+                        pass
+
+                    # The none type is only used for claiming indirect calls.
+                    elif isinstance(key, types.none) and not processor.instruction.is_indirect(call):
+                        pass
+
+                    # Otherwise, we can go ahead and claim the current coordinate.
+                    else:
+                        claimed[coordinate] = "{!s}".format(key), value, ordinal, call.ea
+                    continue
+                continue
+
+            # Now we build our queue in ascending order so that we can process each
+            # site in reverse. This is for preserving the microblock index and
+            # the coordinate for any nested calls that we will be grafting.
+            queue, ordered = [], ((coordinate, claimed[coordinate]) for coordinate in sorted(claimed))
+            for (block, index), (description, value, ordinal, ea) in ordered:
+                minsn = cls.block(mba, block, index)
+
+                # Store all the information related to the claimed location. Then,
+                # we assign the current function (the origin) to the path. Each of
+                # the calls we encounter are top-level, so we store that too.
+                location = block, int(minsn.this), ordinal, ea
+                is_toplevel, path, pair = True, {address}, (None, value)
+
+                # Now we can append our record into the queue.
+                item = ea, pair, is_toplevel, path, location
+                queue.append(item)
+
+            # Assign the callsites before exiting the conditional.
+            callsites = target
+
+        # Otherwise, we need to gather the callers ourselves while silently
+        # filtering out any values that are not addresses or functions.
+        else:
+            iterable = ((minsn.ea, Fgraft(minsn)) for mblock, _, minsn in cls.subcalls(mba))
+            paired = ((ea, pair) for ea, pair in iterable if pair)
+            addressed = ((ea, caller, target) for ea, (caller, target) in paired if isinstance(target, types.integer))
+            calling = ((ea, (caller, target)) for ea, caller, target in addressed if interface.function.has(target))
+            callsites = {ea : pair for ea, pair in calling}
+            queue = [(ea, pair, True, {address}, None) for ea, pair in callsites.items()]
 
         # Now we process the queue. We preserve the registers from each splice
         # for anchoring or determining whether the branch was collapsed.
-        anchors, branched = [], False
+        anchors, spilled, branched = [], [], False
         while queue:
-            ea, target, is_toplevel, path, located = queue.pop()
+            ea, (caller, target), is_toplevel, path, located = queue.pop()
 
             # A site from the dictionary was resolved before anything changed,
             # so we find its instruction again by its identity, then its call.
@@ -6300,16 +6346,18 @@ class code(snippet):
                 items = [item for _, _, item in cls.site(mba, top)] if top else []
                 call = items[ordinal] if 0 <= ordinal < len(items) and items[ordinal].ea == callea else None
 
-            # Otherwise it is a child of a splice, which can only be found at
-            # its address when it is the entire top-level instruction there.
+            # Otherwise multiple calls can have the same address, so we find
+            # the first one that can also target the requested caller.
             else:
                 point = None, -1, None, None
 
-                # Walk all of the top-level calls to find the first one matching
-                # the current site address we popped from the queue.
-                for mblock, index, minsn in cls.calls(mba):
-                    if minsn.ea == ea:
-                        point = mblock, index, minsn, processor.instruction.call(minsn)
+                # Walk the calls for the first one at the address and caller.
+                for mblock, index, minsn in cls.subcalls(mba):
+                    current = cls.block(mba, mblock, index)
+                    matches_address = ea in {minsn.ea, current.ea}
+                    matches_caller = caller is None or processor.instruction.callee(minsn) == caller
+                    if matches_address and matches_caller:
+                        point = mblock, index, current, minsn
                         break
                     continue
                 mblock, index, top, call = point
@@ -6363,12 +6411,6 @@ class code(snippet):
                     logging.warning(u"{:s} : Abandoning the {!s} for the branch at {:#x} because it is not a conditional branch.".format(caller_format, Fdescribe_target(target), branch.ea))
                     continue
 
-                # If any of the microoperands for the branch reference a call,
-                # then skip because we don't yet have to hoist their result.
-                elif any(mop.d.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall} for mop in processor.instruction.operands(branch, processor.operand.is_call)):
-                    logging.warning(u"{:s} : Abandoning the {!s} for the branch at {:#x} because the calls in its condition would also be removed.".format(caller_format, Fdescribe_target(target), branch.ea))
-                    continue
-
                 # If the target is true, then we go ahead and take the branch.
                 elif target is True:
                     destination = branch.d.b
@@ -6397,8 +6439,14 @@ class code(snippet):
                     # Now we can assign the post-dominator as the destination.
                     destination = mba.qty - 1 if postdominator is None else postdominator
 
-                # Now with a destination, we can collapse the block into it, and
-                # then rebuild the microcode while marking that we branched.
+                # The calls in the condition would vanish with the branch, so
+                # we spill each of them into a variable before collapsing it.
+                identities = {int(mop.d.this) for mop in processor.instruction.operands(branch, processor.operand.is_call) if mop.d.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall}}
+                Fspilled = lambda minsn, identities=identities: int(minsn.this) in identities
+                spilled.extend(cls.hoist(mba, Fspilled) if identities else [])
+
+                # Collapse the block to the destination we chose, and remember
+                # to prune the blocks that are left unreachable afterwards.
                 cls.block.collapse(mblock, destination)
                 cls.rebuild(mba)
                 branched = True
@@ -6462,13 +6510,8 @@ class code(snippet):
             elif target is builtins.callable:
                 callee = processor.instruction.callee(call)
 
-                # A nested call can't be inlined without hoisting it first.
-                if not whole:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, target, call.ea))
-                    continue
-
                 # Without a function at the callee there is no body to inline.
-                elif callee in {None, idaapi.BADADDR} or not interface.function.has(callee):
+                if callee in {None, idaapi.BADADDR} or not interface.function.has(callee):
                     logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because its callee could not be resolved to a function.".format(caller_format, Fdescribe_target(target), ea))
                     continue
 
@@ -6891,32 +6934,19 @@ class code(snippet):
 
             # If the user gave us an address or a function, then just inline it.
             elif isinstance(target, (types.integer, idaapi.func_t)):
-                if not branching and not whole:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, Fdescribe_target(target), call.ea))
-                    continue
-
-                # Extract the callee address from the specified target
-                elif isinstance(target, types.integer):
-                    callee = target
-                else:
-                    callee, _ = interface.range.unpack(target)
+                callee, _ = (target, target) if isinstance(target, types.integer) else interface.range.unpack(target)
 
                 # Without a function at the address there is no body to inline.
                 if not interface.function.has(callee):
                     logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it could not be resolved to a function.".format(caller_format, Fdescribe_target(target), ea))
                     continue
 
-                # Grab the function and then use it to get the microcode.
+                # Get the function from the callee and then get its microcode.
                 supplied, fn = False, interface.function.by(callee)
                 target = cls.get(fn, flags, mba.maturity)
 
             # Microcode or a decompilation is copied and inlined at the site.
             elif isinstance(target, ida_hexrays_types.hexrays_func_types):
-                if not branching and not whole:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, Fdescribe_target(target), call.ea))
-                    continue
-
-                # Grab the target address and microcode from the pseudocode.
                 supplied, callee, target = True, cls.address(target), cls.copy(target)
 
             # Anything else is not a supported sentinel, so we skip it entirely.
@@ -6963,21 +6993,23 @@ class code(snippet):
 
             # Now we can just splice the target function onto the coordinate of
             # the instruction and save any scratch registers as anchors.
-            scratch, callmap = cls.splice(mba, mblock, top, target)
+            scratch, callmap = cls.splice(mba, mblock, call, target)
             anchors.extend(scratch)
 
-            # Then we can queue each call in our set that is not already on the
-            # path. We inline as if the user provided the `callable` sentinel.
-            for ea, fn in callmap.items():
-                if fn in candidates and fn not in path:
-                    queue.append((ea, builtins.callable, False, path | {callee}, None))
-                continue
+            # Hoist the result of each inlined call into a temporary variable,
+            # and then queue them if they're in our set but not in our path.
+            iterable = ((ea, fn) for ea, fn in callmap.items() if fn in candidates)
+            filtered = ((ea, fn) for ea, fn in iterable if fn not in path)
+            scheduled = {ea : fn for ea, fn in filtered}
+            if scheduled:
+                anchors.extend(cls.hoist(mba, {ea for ea in scheduled}))
+                queue.extend((ea, (None, fn), False, path | {callee}, None) for ea, fn in scheduled.items())
             continue
 
         # Removing the blocks left behind by a collapsed branch renumbers the
         # blocks, so it has to wait until every site has been processed.
         if branched:
-            cls.prune(mba)
+            cls.prune(mba, spilled)
 
         # Next we anchor each scratch and hoisted variable to their defblk.
         for local in anchors:
@@ -7141,10 +7173,14 @@ class code(snippet):
         mba.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
         result = mba.verify(True)
 
-        if result:
-            error_description = result
-            raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), caller, ", {!r}".format(calls) if calls else '', cls.address(mba), error_description))
-        return mba
+        # If it verified, then we can just decompile and return it.
+        if not result:
+            return mba
+
+        # Otherwise, throw up an exception... which probably makes the
+        # decompiler pretty mad and unstable.
+        error_description = result
+        raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(callsites) if calls else '', cls.address(mba), error_description))
 
 class ctree(object):
     """
