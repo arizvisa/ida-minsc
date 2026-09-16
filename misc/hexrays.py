@@ -5076,6 +5076,240 @@ class code(snippet):
         start, stop = ea, interface.range.stop(area)
         return interface.bounds_t(start, stop)
 
+    class chain(snippet.chain):
+        """
+        This namespace exposes the def-use and use-def dataflow chains for the
+        microcode of an ``ida_hexrays.mba_t``. These chains require a coherent
+        decompiled microcode and is primarily used for querying. As such it only
+        returns block serials for the chains.
+        """
+
+        @classmethod
+        def apply(cls, mba, callable, *args, **kwds):
+            '''Apply the given `callable` to every def-use and use-def chain of the blocks from the microcode specified by `mba`.'''
+            visitor = chain_visitor_t(callable, *args, **kwds)
+
+            # Take the chains directly when we were given a graph of them.
+            # Otherwise collect both directions from the ready microcode.
+            if isinstance(mba, ida_hexrays.graph_chains_t):
+                mcode, directions = mba, [mba]
+            else:
+                mcode = code.ready(mba)
+                graph, category = code.graph(mcode), ida_hexrays.GC_REGS_AND_STKVARS
+                directions = (Fgraph_get(category) for Fgraph_get in [graph.get_du, graph.get_ud])
+
+            # Now we can just dispatch to our visitor to visit all the chains.
+            for direction in directions:
+                direction.acquire()
+                try:
+                    ok = not direction.for_all_chains(visitor, ida_hexrays.GCA_EMPTY | ida_hexrays.GCA_SPEC)
+                finally:
+                    direction.release()
+                if not ok:
+                    break
+                continue
+            return mcode
+
+        @classmethod
+        def requires(cls, function, *criteria):
+            '''Return the blocks that the locations in `criteria` depend on and follow the use-def chains of the specified decompiled `function`.'''
+            mcode = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+            seeds = snippet.chain.seeds(mcode, *criteria)
+
+            # Seed the result with each block in the order we were given.
+            seen, blocks = {id for id in []}, []
+            for mlist, block in seeds:
+                if block not in seen:
+                    blocks.append(block), seen.add(block)
+                continue
+
+            # Build the use-def chains for the function, collated by block so
+            # they can be looked up by serial.
+            graph = snippet.graph(mcode)
+            usedef = graph.get_ud(ida_hexrays.GC_REGS_AND_STKVARS)
+            collated = cls.collate(mcode, usedef)
+
+            # Walk each needed set backward along the chains to its
+            # definitions, continuing from what each kept block still needs.
+            queue, processed = [item for item in seeds], {}
+            while queue:
+                needed, block = queue.pop()
+                for mlist, chains in collated.get(block, []):
+                    if not needed.has_common(mlist):
+                        continue
+
+                    # Keep every block the overlapping chain passes through.
+                    for id in chains:
+                        mblock = mcode.get_mblock(id)
+                        if id not in seen:
+                            blocks.append(id), seen.add(id)
+
+                        # Start from everything still needed at this block.
+                        needs = ida_hexrays.mlist_t()
+                        needs.add(needed)
+
+                        # Remove whatever this block definitely defines.
+                        defined = snippet.block.mustdefs(mblock)
+                        needs.sub(defined)
+
+                        # Add what the block uses, which feed its definitions.
+                        used = snippet.block.mayuses(mblock)
+                        needs.add(used)
+
+                        # Queue the block when it still needs something new.
+                        accumulated = processed.setdefault(id, ida_hexrays.mlist_t())
+                        if not accumulated.includes(needs):
+                            accumulated.add(needs)
+                            queue.append((needs, id))
+                        continue
+                    continue
+                continue
+            return blocks
+
+        @classmethod
+        def affects(cls, function, *criteria):
+            '''Return the blocks that use what the locations in `criteria` produce and follow the def-use chains of the specified decompiled `function`.'''
+            mcode = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+            seeds = snippet.chain.seeds(mcode, *criteria)
+
+            # Seed the result with each seed block, preserving the order in
+            # which they were given.
+            seen, blocks = {id for id in []}, []
+            for mlist, block in seeds:
+                if block not in seen:
+                    blocks.append(block), seen.add(block)
+                continue
+
+            # Build the def-use chains for the function, collated by block so
+            # they can be looked up by serial.
+            graph = snippet.graph(mcode)
+            defuse = graph.get_du(ida_hexrays.GC_REGS_AND_STKVARS)
+            collated = cls.collate(mcode, defuse)
+
+            # Walk each produced set forward along the chains to its uses,
+            # continuing from whatever each kept block then defines.
+            queue, processed = [item for item in seeds], {}
+            while queue:
+                produced, block = queue.pop()
+                for mlist, chains in collated.get(block, []):
+                    if not produced.has_common(mlist):
+                        continue
+
+                    # Keep every block the overlapping chain passes through.
+                    for id in chains:
+                        if id not in seen:
+                            blocks.append(id), seen.add(id)
+
+                        # Grab the blocks that produce whatever it may define,
+                        # and queue the block when it produces something new.
+                        produces = snippet.block.maydefs(mcode.get_mblock(id))
+                        accumulated = processed.setdefault(id, ida_hexrays.mlist_t())
+                        if not accumulated.includes(produces):
+                            accumulated.add(produces)
+                            queue.append((produces, id))
+                        continue
+                    continue
+                continue
+            return blocks
+
+        @classmethod
+        def reaching(cls, function, anchor, *locations):
+            '''Return the blocks that define any of the `locations` reaching `anchor` and follow the use-def chains of the specified decompiled `function`.'''
+            mcode = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+            region, [storage] = mcode.get_lvars_region(), locations if locations else [()]
+
+            # First we need to normalize the anchor we are reaching for.
+            if isinstance(anchor, types.integer):
+                block, index = anchor, -1
+            elif isinstance(anchor, ida_hexrays.mblock_t):
+                block, index = anchor.serial, -1
+            else:
+                mblock, index = anchor
+                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+
+            # Resolve the single storage or collection argument into a flat
+            # list of individual locations.
+            if isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            else:
+                iterable = [storage]
+
+            # Translate each stack location to its region address, then encode
+            # the whole selection into one query.
+            selection = []
+            for location in iterable:
+                if isinstance(location, interface.location_t):
+                    location += region.off
+                selection.append(location)
+            query = list.encode(selection)
+
+            # Build the use-def chains for the function, collated by block.
+            graph = snippet.graph(mcode)
+            usedef = graph.get_ud(ida_hexrays.GC_REGS_AND_STKVARS)
+            collated = cls.collate(mcode, usedef)
+
+            # Collect the blocks of each use-def chain anchored at this block
+            # whose locations overlap the query.
+            seen, result = {id for id in []}, []
+            for mlist, chains in collated.get(block, []):
+                if query.has_common(mlist):
+                    for id in chains:
+                        if id not in seen:
+                            result.append(id), seen.add(id)
+                        continue
+                    continue
+                continue
+            return result
+
+        @classmethod
+        def reached(cls, function, anchor, *locations):
+            '''Return the blocks that use any of `locations` from `anchor`, following the def-use chains of the decompiled `function`.'''
+            mcode = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+            region, [storage] = mcode.get_lvars_region(), locations if locations else [()]
+
+            # First we need to normalize the anchor we are trying to reach.
+            if isinstance(anchor, types.integer):
+                block, index = anchor, -1
+            elif isinstance(anchor, ida_hexrays.mblock_t):
+                block, index = anchor.serial, -1
+            else:
+                mblock, index = anchor
+                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+
+            # Resolve the single storage or collection argument into a flat
+            # list of individual locations.
+            if isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            else:
+                iterable = [storage]
+
+            # Translate each stack location to its region address, then encode
+            # the whole selection into one query.
+            selection = []
+            for location in iterable:
+                if isinstance(location, interface.location_t):
+                    location += region.off
+                selection.append(location)
+            query = list.encode(selection)
+
+            # Build the def-use chains for the function, collated by block.
+            graph = snippet.graph(mcode)
+            defuse = graph.get_du(ida_hexrays.GC_REGS_AND_STKVARS)
+            collated = cls.collate(mcode, defuse)
+
+            # Collect the blocks of each def-use chain anchored at this block
+            # whose locations overlap the query.
+            seen, result = {id for id in []}, []
+            for mlist, chains in collated.get(block, []):
+                if query.has_common(mlist):
+                    for id in chains:
+                        if id not in seen:
+                            result.append(id), seen.add(id)
+                        continue
+                    continue
+                continue
+            return result
+
     @classmethod
     def graft_calls(cls, func, calls):
         '''Graft the target for each address of a call instruction specified by `calls` onto the microcode for the function `func`.'''
