@@ -5076,6 +5076,56 @@ class code(snippet):
         start, stop = ea, interface.range.stop(area)
         return interface.bounds_t(start, stop)
 
+    @classmethod
+    def dead(cls, function):
+        '''Return a list of tuples containing the block number, instruction index, and locations for each instruction from the specified `function` that defines a dead value.'''
+        mcode = cls.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+
+        # First enumerate all the variable-related chain information.
+        extent, information = {}, variables.chains.enumerate(mcode)
+        for location, mlist, span in information:
+            extent.setdefault(location, {item for item in []}).update(span)
+
+        # Next iterate through all the instructions looking for matches.
+        exit, unused, result = mcode.qty - 1, {}, []
+        for mblock, index, minsn in cls.instructions(mcode):
+            block = mblock.serial
+            if block == exit:
+                continue
+
+            # Cache the defined but unused memory the first time this block is
+            # seen, rather than recomputing it for each instruction.
+            elif block not in unused:
+                unused[block] = cls.block.unused(mblock)
+
+            # Skip the whole block when nothing in it is defined but unused,
+            # as none of its instructions could then produce a dead value.
+            dnu = unused[block]
+            if dnu.empty():
+                continue
+
+            # Keep instructions whose definitions overlap the unused memory of
+            # the block since the none of the others are are dead stores.
+            defined = cls.block.defs(mblock, minsn, ida_hexrays.MUST_ACCESS)
+            if defined.empty() or not defined.has_common(dnu):
+                continue
+
+            # Reduce the chains this instruction defines to the locations
+            # whose values never live past this block and are truly dead.
+            iterable = ((location, mlist) for location, mlist, _ in information)
+            common = ((location, mlist) for location, mlist in iterable if defined.has_common(mlist))
+            scoped = ((location, extent.get(location) or {block}) for location, mlist in common)
+            selected = (location for location, widths in scoped if max(widths) <= block)
+
+            # Record the coordinate for this instruction and its dead locations
+            # once duplicates are removed, as long one of them remains.
+            locations = variables.chains.unique(selected)
+            if locations:
+                result.append((block, index, [Flocation(item) for item in locations]))
+            continue
+        return result
+
     class chain(snippet.chain):
         """
         This namespace exposes the def-use and use-def dataflow chains for the
