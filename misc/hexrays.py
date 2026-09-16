@@ -6087,7 +6087,7 @@ class code(snippet):
             return result
 
     @classmethod
-    def graft_calls(cls, func, calls):
+    def graft_calls(cls, func, *calls):
         '''Graft the target for each address of a call instruction specified by `calls` onto the microcode for the function `func`.'''
         attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
         flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
@@ -6127,23 +6127,96 @@ class code(snippet):
         # Get a copy of the microcode for the specified function.
         mba, processor = cls.copy(func), processors.hexrays
         fn = interface.function.by(cls.address(mba))
-        caller, _ = interface.range.unpack(fn)
+        address, _ = interface.range.unpack(fn)
+
+        # Figure out what the caller is intending for us to do. If we weren't
+        # given a parameter, then select every call. If we were given addresses,
+        # then only graft calls to them. If we were given a dictionary, then map
+        # each call-site address to the value from the dictionary. If we were
+        # given a callable, the use it to select and target each call-site.
+        [target] = calls if calls else [None]
+        if not calls:
+            callers = None
+        elif isinstance(target, types.dictionary):
+            callers = {ea for ea in target}
+        elif isinstance(target, (types.integer, types.unordered)):
+            callees = {target} if isinstance(target, types.integer) else {ea for ea in target}
+            callers = lambda call, callees=callees: processor.instruction.callee(call) in callees
+        elif callable(target):
+            callers = target
+        else:
+            ea = cls.address(mba)
+            raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}{!s}) : Unable to graft the microcode for {:#x} using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(target) if calls else '', ea, target.__class__))
+
+        # Now we will create a closure for mapping the call-target to the
+        # function being grafted. If the target is true, then the original
+        # target is grafted. If an address is returned, then that function
+        # is grafted in its place.
+        def Fgraft(minsn, instruction=processor.instruction):
+            '''Return a tuple for the instruction specified by `minsn` containing the source and target addresses.'''
+            call = minsn.l.d if minsn.opcode == ida_hexrays.m_mov else minsn
+            target = True if callers is None else callers(call)
+            if not target:
+                return ()
+            source = instruction.callee(call)
+            if target is True:
+                return source, source
+            elif isinstance(target, types.integer):
+                return source, target
+            return ()
+
+        # If we were given a dictionary, then we're free to use it for mapping
+        # the selected callers to a target function address. Validate that each
+        # callsite is mapped so that an unsupported value fails loudly here.
+        if isinstance(target, types.dictionary):
+            requests = {}
+            for callsite, calltarget in target.items():
+                if calltarget is object:
+                    requests[callsite] = (None, calltarget)
+                elif isinstance(calltarget, (types.none, types.ellipsis)):
+                    requests[callsite] = (None, calltarget)
+                elif isinstance(calltarget, ida_hexrays_types.hexrays_func_types):
+                    requests[callsite] = (None, calltarget)
+                else:
+                    logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because its target is an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(target) if calls else '', callsite, calltarget.__class__))
+                continue
+
+            callsites = requests
+
+        # Otherwise, we need to gather the callers ourselves while silently
+        # filtering out any values that are not addresses or functions.
+        else:
+            iterable = ((minsn.ea, Fgraft(minsn)) for mblock, _, minsn in cls.subcalls(mba))
+            paired = ((ea, pair) for ea, pair in iterable if pair)
+            addressed = ((ea, caller, target) for ea, (caller, target) in paired if isinstance(target, types.integer))
+            calling = ((ea, (caller, target)) for ea, caller, target in addressed if interface.function.has(target))
+            callsites = {ea : pair for ea, pair in calling}
 
         # Store whether the user specified an explicit callsite so that we can
         # determine whether we should abort a graft if we detect one that
         # crashes the decompiler, or if the user wants us to patch it anyways.
-        explicit = isinstance(calls, types.dictionary)
+        explicit = isinstance(target, types.dictionary)
 
         # Gather the selected calls into a queue so that we can splice each
         # callee and its children without recursion. We save the registers from
         # splicing so we can anchor them while verifying.
-        anchors, queue = [], [(ea, calls[ea], True, {caller}) for ea in sorted(calls)]
+        anchors, queue = [], [(ea, pair, True, {address}) for ea, pair in callsites.items()]
         while queue:
-            ea, callee, is_toplevel, path = queue.pop()
+            ea, (caller, target), is_toplevel, path = queue.pop()
 
-            # Find the matching call at the current address from the queue.
-            iterable = ((mblock, minsn) for mblock, id, minsn in cls.calls(mba) if minsn.ea == ea)
-            mblock, call = next(iterable, (None, None))
+            # Multiple calls can have the same address. So, we have to figure it
+            # out by iterating through all the blocks and filtering for it.
+            calls, point = cls.subcalls(mba), (None, None)
+            for mblock, index, minsn in cls.subcalls(mba):
+                current = cls.block(mba, mblock, index)
+                matches_address = minsn.ea == ea or current.ea == ea
+                matches_caller = caller is None or processor.instruction.callee(minsn) == caller
+                if matches_address and matches_caller:
+                    point = mblock, minsn
+                else:
+                    continue
+                break
+            mblock, call = point
 
             # If this isn't a call, then it may be a branch that we are being
             # requested to redefine, so we need to find its sentinel block.
@@ -6157,21 +6230,21 @@ class code(snippet):
 
             # If it's neither a call nor a branch, then it's definitely an error.
             elif not call:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at the specified address ({:#x}) due to there being no call or branch micrinstruction in the microcode for {:#x}.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(calls) if calls else '', ea, cls.address(mba)))
+                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at the specified address ({:#x}) due to there being no call or branch micrinstruction in the microcode for {:#x}.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, cls.address(mba)))
                 continue
 
             # If its target is an object that carries an implicit meaning, then
             # we go ahead and handle the semantics here.
-            elif any(callee is marker for marker in [None, Ellipsis]):
+            elif any(target is marker for marker in [None, Ellipsis]):
                 iterable = (mop for mop in [call.d, call.r, call.l] if mop and mop.t == ida_hexrays.mop_b)
                 edge = next(iterable, None)
                 if edge is None:
-                    logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the rewrite ({!s}) for the site at {:#x} because it does not expose a block-reference edge.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(calls) if calls else '', 'return' if callee is None else 'loop', ea))
+                    logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the rewrite ({!s}) for the site at {:#x} because it does not expose a block-reference edge.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', 'return' if target is None else 'loop', ea))
                     continue
 
                 # If the target is `None`, then we need to return so we retarget
                 # the edge to point at the stop block. Rebuild will cull it all.
-                elif callee is None:
+                elif target is None:
                     blocks = ((id, mba.get_mblock(id)) for id in range(mba.qty))
                     iterable = (id for id, mblock in blocks if mblock.type == ida_hexrays.BLT_STOP)
                     stop = next(iterable, mba.qty - 1)
@@ -6195,24 +6268,24 @@ class code(snippet):
             # `object` sentinel rips the callee from the call-site, while a user
             # supplied cfunc/mba is deep-copied so splice cannot mutate it and
             # so that same body can be grafted at more than one call-site.
-            if callee is object:
+            if target is object:
                 callee = processors.hexrays.instruction.callee(call)
-                supplied, callee = False, cls.get(interface.function.by(callee), flags, mba.maturity)
-            elif isinstance(callee, (types.integer, idaapi.func_t)):
-                callee, _ = (callee, callee) if isinstance(callee, types.integer) else interface.range.unpack(callee)
-                supplied, callee = False, cls.get(interface.function.by(callee), flags, mba.maturity)
-            elif isinstance(callee, ida_hexrays_types.hexrays_func_types):
-                callee = cls.address(callee)
-                supplied, callee = True, cls.copy(callee)
+                supplied, target = False, cls.get(interface.function.by(callee), flags, mba.maturity)
+            elif isinstance(target, (types.integer, idaapi.func_t)):
+                callee, _ = (target, target) if isinstance(target, types.integer) else interface.range.unpack(target)
+                supplied, target = False, cls.get(interface.function.by(callee), flags, mba.maturity)
+            elif isinstance(target, ida_hexrays_types.hexrays_func_types):
+                callee = cls.address(target)
+                supplied, target = True, cls.copy(target)
             else:
-                raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}, {!r}) : Unable to graft the call at {:#x} because its callee ({!r}) is an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, callee.__class__))
+                raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}, {!r}) : Unable to graft the call at {:#x} because its callee ({!r}) is an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, target, target.__class__))
 
             # Follow any external block types so that we can find a JUMPOUT
             # stub and extract the region of code that starts there. We avoid
             # building a frame since a mid-function region cannot build one.
             visited, cyclic = {ea for ea in []}, False
             noframe = flags | getattr(ida_hexrays, 'DECOMP_NO_FRAME', 0)
-            while target.qty == 3:
+            while not supplied and target.qty == 3:
                 interior = target.get_mblock(1)
                 if interior.type != ida_hexrays.BLT_XTRN:
                     break
@@ -6234,31 +6307,30 @@ class code(snippet):
                 bounds = {(address, interface.range.end(fn))}
                 target = cls.get(bounds, noframe, mba.maturity)
 
-            # An unresolvable stub is a cyclic trampoline that loops back on a
-            # region we already followed. So, we refuse a top-level request for
-            # it and skip one that we discovered while traversing the graph.
-            if cyclic and is_toplevel:
-                raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}, {!s}) : Unable to graft the call at {:#x} because its callee ({:#x}) is a jumpout stub that cannot be resolved to a region of code.".format('.'.join([__name__, cls.__name__]), caller, "{!r}".format(calls), ea, callee))
-
-            elif cyclic:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch that forms a cycle and cannot be resolved to a region of code.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(calls) if calls else '', ea, callee))
+            # An unresolvable stub is a cyclic trampoline that loops back on
+            # a region we already followed. So, we abort it with a warning.
+            if cyclic:
+                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch that forms a cycle and cannot be resolved to a region of code.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, callee))
                 continue
 
             # A callee with no interior microblocks has no body for inlining, so
             # we skip it so that `code.splice` doesn't abort the whole graft.
-            elif not explicit and target.qty < 3:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(calls) if calls else '', ea, callee, target.qty))
+            elif target.qty < 3:
+                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, callee, target.qty))
                 continue
 
             # Now we can splice and save any scratch registers as anchors.
             scratch, callmap = cls.splice(mba, mblock, call, target)
             anchors.extend(scratch)
 
-            # Queue each call in our set and that is not already on the path.
-            for ea, fn in callmap.items():
-                if fn in candidates and fn not in path:
-                    queue.append((ea, object, False, path | {callee}))
-                continue
+            # Hoist the result of each inlined call into a temporary variable,
+            # and then queue them if they're in our set but not in our path.
+            iterable = ((ea, fn) for ea, fn in callmap.items() if fn in candidates)
+            filtered = ((ea, fn) for ea, fn in iterable if fn not in path)
+            scheduled = {ea : fn for ea, fn in filtered}
+            if scheduled:
+                anchors.extend(cls.hoist(mba, {ea for ea in scheduled}))
+                queue.extend((ea, (None, fn), False, path | {callee}) for ea, fn in scheduled.items())
             continue
 
         # Next we anchor each scratch and hoisted variable to their defblk.
@@ -6423,10 +6495,14 @@ class code(snippet):
         mba.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
         result = mba.verify(True)
 
-        if result:
-            error_description = result
-            raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), caller, ", {!r}".format(calls) if calls else '', cls.address(mba), error_description))
-        return mba
+        # If it verified, then we can just decompile and return it.
+        if not result:
+            return mba
+
+        # Otherwise, throw up an exception... which probably makes the
+        # decompiler pretty mad and unstable.
+        error_description = result
+        raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(callsites) if calls else '', cls.address(mba), error_description))
 
 class ctree(object):
     """
