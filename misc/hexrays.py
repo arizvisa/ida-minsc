@@ -2470,6 +2470,42 @@ class function(object):
             return False
         return False
 
+    @classmethod
+    def graft(cls, func, *calls):
+        '''Return an ``ida_hexrays.cfunc_t`` for the function `func` with the target of each call specified by `calls` grafted onto it decompilation.'''
+        mba = code.graft_calls(func, *calls)
+        maturity = mba.maturity
+        try:
+            result = cls.decompile(mba)
+
+        # If we got any kind of exception, then reclaim any temporary registers
+        # that we allocated and re-raise it.
+        except Exception as exception:
+            reclaimed = processors.hexrays.register.reclaim(mba)
+            raise exception
+
+        # First we change the scope of all the grafted scratch registers so that
+        # they can be resolved from the correct microcode maturity. Then we can
+        # grab the scope for the result so that we can identify its registers.
+        rescoped = processors.hexrays.register.rescope(result.mba, maturity)
+        scope = result.mba.entry_ea, result.mba.maturity
+
+        # Now we can use the current scope and register a weakref callback for
+        # the result so that we can release the scratch registers whenever
+        # the microcode for the result goes out of scope and is destroyed.
+        Frelease = functools.partial(processors.hexrays.register.reclaim, scope)
+        weakref.finalize(result, Frelease)
+
+        # Before returning the result, we need to go through the variables and
+        # find any without a name. To mirror the decompiler, we generate a name
+        # for the scratch variable using the index of the variable.
+        lvars = variables(result)
+        renamed = [index for index in range(lvars.size()) if not lvars[index].name]
+        for index in renamed:
+            lvars[index].name = "v{:d}".format(index)
+        renamed and result.refresh_func_ctext()
+        return result
+
 class chain_visitor_t(ida_hexrays.chain_visitor_t):
     """
     This class is a helper based on the ``ida_hexrays.chain_visitor_t`` class
