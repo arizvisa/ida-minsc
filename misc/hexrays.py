@@ -6031,6 +6031,235 @@ class snippet(object):
         return callmap
 
     @classmethod
+    def hoist(cls, mba, *ea):
+        '''Lift each call at the specified addresses or coordinates of the microcode `mba`, along with anything that has to be evaluated before it, into its own temporary variable, and return each temporary keyed by the coordinate of what it holds.'''
+        mcode, processor = cls(mba), processors.hexrays
+
+        # Refuse more than one value, since only one can be used to select.
+        if len(ea) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {:s}) : Unable to hoist the calls from the specified microcode ({:#x}) due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), ', '.join(map("{!r}".format, ea)), cls.address(mcode), len(ea)))
+        [address] = ea if ea else [None]
+
+        # Create a closure that finds an operand that is exactly a call.
+        Fcall = lambda mop: processor.operand.is_instruction(mop, {ida_hexrays.m_call, ida_hexrays.m_icall})
+
+        # Sort the value into a single coordinate, a container of coordinates,
+        # or the addresses or callable for selecting calls from every block.
+        items = [item for item in address] if isinstance(address, (types.unordered, types.dictionary)) and not isinstance(address, types.tuple) else []
+        if isinstance(address, types.tuple) and len(address) in {2, 3}:
+            coordinates = [address]
+        elif isinstance(address, types.tuple):
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the specified microcode ({:#x}) using a coordinate ({!r}) that does not select an instruction or an operand.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode), address))
+        elif items and all(isinstance(item, types.tuple) for item in items):
+            coordinates = items
+        elif isinstance(address, (types.unordered, types.dictionary)) and all(isinstance(item, types.integer) for item in items):
+            coordinates = None
+        elif isinstance(address, (types.unordered, types.dictionary)):
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the calls from the specified microcode ({:#x}) using a container whose items are not addresses or coordinates.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode)))
+        elif address is None:
+            coordinates = None
+        elif isinstance(address, types.integer):
+            coordinates = None
+        elif callable(address):
+            coordinates = None
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}{!s}) : Unable to hoist the specified microcode ({:#x}) using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), ", {!r}".format(*ea) if ea else '', cls.address(mcode), address.__class__))
+
+        # A coordinate selects the calls and nested calls of one instruction
+        # which get resolved before any of the calls are hoisted.
+        selected = {}
+        if coordinates:
+            # Iterate through every coordinate. If it's an operand coordinate,
+            # then ensure that it's a string and that its path is well-formed.
+            # If it doesn't have a path, then it's not a nested instruction.
+            for coordinate in coordinates:
+                if len(coordinate) not in {2, 3}:
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the specified microcode ({:#x}) using a coordinate ({!r}) that does not select an instruction or an operand.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode), coordinate))
+                elif len(coordinate) == 3 and isinstance(coordinate[2], types.string) and not coordinate[2]:
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the instruction at the specified coordinate ({!r}) as it is not nested inside another instruction.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, coordinate))
+                elif len(coordinate) == 3 and isinstance(coordinate[2], types.string) and processor.operand.has(coordinate[2]):
+                    pass
+                elif len(coordinate) == 3:
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the specified microcode ({:#x}) using a coordinate ({!r}) with a path that is not well-formed.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode), coordinate))
+
+                # Normalize the coordinate into the indices for its block and
+                # its instruction, since nothing else selects an instruction.
+                block, index = processor.chain.coordinate(mcode, coordinate)
+                if not all(isinstance(item, types.integer) for item in [block, index]):
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the specified microcode ({:#x}) using a coordinate ({!r}) that does not select an instruction or an operand.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode), coordinate))
+
+                # Use the block and index to get the top instruction. If it's
+                # an operand coordinate, then use it to get the exact operand.
+                mblock = mcode.get_mblock(cls.blocks.id(mcode, coordinate[0]))
+                top = cls.block(mcode, mblock, index)
+                item = processor.operand(top, coordinate[2]) if len(coordinate) == 3 else top
+
+                # If an instruction coordinate is specified and it's lifted,
+                # then everything except for the assignment source is selected.
+                lifted = top.opcode == ida_hexrays.m_mov and top.d.t == ida_hexrays.mop_l
+                if len(coordinate) == 2:
+                    paths = [path for path, mop in processor.operand.paths(top, Fcall) if not lifted or path != u'l']
+
+                # If an operand coordinate was specified, then we make sure
+                # that the path actually pointed at a valid microoperand.
+                elif item is None:
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist from the specified coordinate ({!r}) as its path does not select a call.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, coordinate))
+
+                # If the operand coordinate points at a call operand, then
+                # select just the microoperand containing the call.
+                elif processor.operand.is_call(item):
+                    paths = [] if lifted and coordinate[2] == u'l' else [coordinate[2]]
+
+                # Otherwise, it doesn't select a call and we need to abort.
+                else:
+                    raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist from the specified coordinate ({!r}) as its path does not select a call.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, coordinate))
+
+                # Collect each selected path once for its instruction, which is
+                # keyed by the block and the instruction position.
+                key = processor.chain.coordinate(mcode, (mblock, top))
+                mblock, top, chosen = selected.setdefault(key, (mblock, top, {path for path in []}))
+                chosen.update(paths)
+
+        # Otherwise we figure out the caller's intentions by checking the
+        # predicate we were given, and use it to create a closure to filter.
+        else:
+            if address is None:
+                Fkeep = lambda call: True
+            elif isinstance(address, (types.integer, types.unordered, types.dictionary)):
+                iterable = {address} if isinstance(address, types.integer) else address
+                Fkeep = lambda call, addresses={ea for ea in iterable}: call.ea in addresses
+            else:
+                Fkeep = address
+
+            # Iterate through the calls of each instruction and select all of
+            # the nested ones that we've decided to keep.
+            for key, iterable in itertools.groupby(cls.calls(mcode), operator.itemgetter(0, 1)):
+                block, index = key
+                mblock = mcode.get_mblock(block)
+                top = cls.block(mcode, mblock, index)
+
+                # If the instruction is an already lifted assignment, then skip
+                # it since we will be doing the work for that ourselves.
+                lifted = top.opcode == ida_hexrays.m_mov and top.d.t == ida_hexrays.mop_l
+                paths = [coordinate[2] for coordinate in iterable if len(coordinate) == 3]
+                filtered = (path for path in paths if not lifted or path != u'l')
+
+                # Now we select the paths for the operands that we want to keep.
+                chosen = {path for path in filtered if Fkeep(processor.operand(top, path).d)}
+                if chosen:
+                    selected[key] = mblock, top, chosen
+                continue
+
+        # Define a closure that is used to order the chosen by a ranking.
+        def Fordered(rank):
+            def Fsorted(path):
+                ranked = (rank[path[:count]] for count in range(1, 1 + len(path)))
+                return [ranking for ranking in itertools.chain(ranked, [len(rank)])]
+            return Fsorted
+
+        # Define a closure for checking whether the operand at a path is used
+        # by the instruction, and is not a location that is assigned by it or
+        # by any of the calls inside of it. The arguments of a call are used,
+        # but they are in the operand that is assigned by anything else.
+        def Fused(top, item):
+            assigned = item[:1] == u'd' and top.modifies_d() and not processor.operand.is_callinfo(top.d)
+            return not assigned and ord(item[-1:]) < processor.operand.__path_retregs__
+
+        # Go through each instruction and hoist the calls that were selected
+        # from it. The temporary of each call is kept by the coordinate that
+        # selected it, which is where it was before anything was hoisted.
+        results = {}
+        for key in sorted(selected):
+            mblock, top, chosen = selected[key]
+            rank = {path : index for index, (path, mop) in enumerate(processor.operand.paths(top))}
+            calls = {path : mop for path, mop in processor.operand.paths(top, Fcall)}
+            Forder = Fordered(rank)
+
+            # Hoisting a call moves it in front of everything else in its top.
+            # So any call that was evaluated before it needs to be hoisted too,
+            # if it has side effects or uses anything that is changed by what
+            # we hoist. We go backwards so that when we get to a call, we
+            # already know about everything that gets evaluated after it.
+            hoisted = {}
+            for callpath in sorted(calls, key=Forder)[::-1]:
+                call, owner = calls[callpath], u''
+
+                # Find the innermost call we've chosen that contains this one,
+                # since hoisting that one will take this call along with it.
+                for chpath in chosen:
+                    if callpath.startswith(chpath) and len(chpath) > len(owner):
+                        owner = chpath
+                    continue
+
+                # Collect everything that is hoisted out of the owner, since
+                # all of it will run before whatever is still inside of it.
+                moved = []
+                for hpath, instructions in hoisted.items():
+                    if hpath != owner and hpath.startswith(owner):
+                        moved.extend(instructions)
+                    continue
+
+                # If this call was already chosen, then leave it alone.
+                if callpath == owner:
+                    pass
+
+                # If nothing gets moved in before it, then also leave it alone.
+                elif not moved:
+                    pass
+
+                # If it has side-effects, then we need to choose it since moving
+                # something in front of it is unsafe.
+                elif call.d.has_side_effects():
+                    chosen.add(callpath)
+                    owner = callpath
+
+                # If anything that gets moved in front of it can change what it
+                # uses, then that's also unsafe and so we need to choose it.
+                elif not processor.chain.stable(mcode, moved, call):
+                    chosen.add(callpath)
+                    owner = callpath
+                hoisted.setdefault(owner, []).append(call.d)
+
+            # Now we can hoist them in the order that they are evaluated.
+            for chpath in sorted(chosen, key=Forder):
+                operand, moves = processor.operand(top, chpath), []
+
+                # An instruction reads its memory after its calls no matter
+                # where they are, so there is nothing to do for it. But each of
+                # its registers has the value from before the instruction, so
+                # any other register that the call can change has to be kept.
+                for rpath, mop in processor.operand.paths(top, lambda mop: mop.t == ida_hexrays.mop_r):
+                    if rpath.startswith(chpath):
+                        pass
+                    elif not Fused(top, rpath):
+                        pass
+                    elif not processor.chain.stable(mcode, operand.d, mop):
+                        moves.append((rpath, mop))
+                    continue
+
+                # Add the call last so that the registers are kept before it.
+                moves.append((chpath, operand))
+                for mpath, mop in moves:
+                    limit = mcode.inargoff
+                    temporary, _ = cls.materialize_variable(mcode, mblock, top, mop)
+
+                    # If the frame had to grow for this one, then each location
+                    # that we already have was moved.
+                    grown = mcode.inargoff - limit
+                    for coord, location in results.items() if grown else []:
+                        if isinstance(location, interface.location_t):
+                            results[coord] = location + grown
+                        continue
+
+                    # Append the path to our coordinate, and use it to stash the
+                    # temporary variable that we just materialized.
+                    iterable = itertools.chain(key, [mpath])
+                    results[tuple(iterable)] = temporary
+                continue
+            continue
+        return results
+
+    @classmethod
     def splice(cls, mba, location, target, *hint):
         """Splice the `target` microcode into the microcode specified by `mba` at the coordinate selected by `location`.
 
