@@ -5325,6 +5325,589 @@ class snippet(object):
         return callmap
 
     @classmethod
+    def splice(cls, mba, location, target, *hint):
+        """Splice the `target` microcode into the microcode specified by `mba` at the coordinate selected by `location`.
+
+        This function returns a tuple containing the scratch registers and a
+        dictionary mapping each call that was spliced into `mba` to the address
+        of its callee. The scratch is a dictionary with the index of every
+        variable that was created in order to catch any results, arguments, or
+        locals while performing the splice. If the microcode is immature, then
+        it has registers and frame locations instead of variables indices.
+        """
+        mcode, processor = cls(mba), processors.hexrays
+        nbytes, _ = divmod(interface.database.bits(), 8)
+        entry, calls = 1, {ida_hexrays.m_call, ida_hexrays.m_icall}
+        description = ''.join(", {!r}".format(item) for item in hint)
+
+        # Define some closures that we can use for identifying calls.
+        Fis_call = lambda minsn: minsn.opcode in calls
+        Fop_call = lambda mop: processor.operand.is_instruction(mop, calls)
+
+        # The hint is a single optional flag, so we bail if we got more.
+        if len(hint) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, cls.address(target), len(hint)))
+
+        # If the microcode is immature, then it does not have any variables and
+        # we need to dispatch to the immature splice that uses registers.
+        elif cls.immature(mcode):
+            return cls.immature.splice(mcode, location, target)
+
+        # Validate the target to make sure that it has something to splice.
+        elif target.qty < 3:
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} as it has no interior microblocks ({:d}) that can be spliced.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, cls.address(target), target.qty))
+
+        # A location pairs a block with one of its instructions, and also has a
+        # path when it selects an operand of that instruction.
+        elif not isinstance(location, types.tuple) or len(location) not in {2, 3} or not isinstance(location[0], (types.integer, ida_hexrays_types.mblock_t)):
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that is not the coordinate of an instruction or an operand.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, cls.address(target), location))
+
+        # An instruction without a path can be nested in an instruction of its
+        # block, so we search for the operand that contains it.
+        block, selected = cls.blocks.id(mcode, location[0]), location[1]
+        mblock, path = mcode.get_mblock(block), location[2] if len(location) == 3 else u''
+        identities = {int(minsn.this) for minsn in cls.block(mcode, mblock)}
+
+        # If the selected instruction is an instruction but not in our block,
+        # then we search through for the operand that contains it.
+        if len(location) == 2 and isinstance(selected, ida_hexrays_types.minsn_t) and int(selected.this) not in identities:
+            iterable = (coordinate for coordinate, item in cls.site(mcode, selected) if len(coordinate) == 3 and coordinate[0] == block and int(item.d.this) == int(selected.this))
+            _, instruction, path = builtins.next(iterable, (block, None, path))
+
+        # Otherwise it's an instruction index which only needs to be normalized.
+        elif len(location) == 2:
+            _, instruction = processor.chain.coordinate(mcode, (mblock, selected))
+
+        # Anything else is an operand coordinate that we can use as-is.
+        else:
+            _, instruction = processor.chain.coordinate(mcode, location)
+
+        # Figure out exactly what the coordinate selects. A branch closes its
+        # block, and a call can be the instruction, the value that is assigned
+        # by the instruction, or the call nested anywhere in the instruction.
+        # The result of the callee can only be mapped onto a variable, so a call
+        # that is assigned to anything else is treated as if it was nested.
+        top = cls.block(mcode, mblock, instruction) if isinstance(instruction, types.integer) and 0 <= instruction < len(identities) else None
+        edge = processor.instruction.edge(top) if top and not path and not top.next else None
+        if top is None:
+            call, nested = None, u''
+        elif edge:
+            call, nested = None, u''
+        elif not path or path == u'l' and top.opcode == ida_hexrays.m_mov:
+            call = processor.instruction.call(top)
+            nested = u'' if Fis_call(top) or top.d.t == ida_hexrays.mop_l else u'l'
+        else:
+            operand = processor.operand(top, path)
+            call, nested = operand.d if Fop_call(operand) else None, path
+
+        # If we didn't find a branch or a call, then there is nothing to do.
+        if not edge and not call:
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that does not select a call or a branch.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, cls.address(target), location))
+
+        # An argument without a variable in the callee, such as a variadic one,
+        # can only be read through the address of the ones in front of it, and
+        # there is no way to pass it there.
+        located = [] if edge else cls.arguments(target, call)
+        if [] in located and target.minargref < target.fullsize:
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the call at {:#x} because one of its arguments can not be passed to the microcode for {:#x}.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, call.ea, cls.address(target)))
+
+        # An external instruction is an instruction of the processor, so it
+        # uses the same registers no matter which variables its operands name.
+        # So we need to keep each of these variables in the register it is in.
+        # One that is on the stack gets a new place like any other variable.
+        targetvars, external = variables(target), {}
+        iterable = (minsn for id in cls.blocks.interior(target) for minsn in cls.block(target, id))
+        for minsn in iterable:
+            if minsn.contains_opcode(ida_hexrays.m_ext):
+                for _, mop in processor.operand.paths(minsn, lambda mop: mop.t == ida_hexrays.mop_l):
+                    lvar = targetvars[mop.l.idx]
+                    atype, alocinfo = interface.tinfo.location_raw(lvar.location)
+                    atypes = {part for part, _ in alocinfo} if atype == idaapi.ALOC_DIST else {atype}
+                    external[mop.l.idx] = None if idaapi.ALOC_STACK in atypes else variable.new_locator(lvar.defea, (atype, alocinfo))
+                continue
+            continue
+
+        # If the coordinate that was given to us has specified a call, then grab
+        # the variables for all of its arguments.
+        arguments = []
+        if call:
+            arguments = cls.arguments(target)
+
+        # Find the operand with the call we're looking for.
+        source = None
+        if nested:
+            source = processor.operand(top, nested)
+
+        elif call and not Fis_call(top):
+            source = processor.operand(top, u'l')
+
+        # The result will need its own variable if it's also an argument, if it
+        # has to keep a register due to being external, or if it is wider than
+        # the call. Otherwise, it can go directly to the destination.
+        returnidx = target.retvaridx
+        if returnidx in arguments:
+            returned = True
+        elif returnidx in external:
+            returned = True
+        elif source and 0 <= returnidx < targetvars.size():
+            returned = targetvars[returnidx].width > source.size
+        else:
+            returned = False
+
+        # If we are branching, then there is nothing to reserve. Otherwise if it
+        # is a call instruction, then we reserve the locals that we skip over.
+        if edge:
+            reserved = {index for index in []}
+        elif returned:
+            reserved = {index for index in arguments}
+        else:
+            reserved = {index for index in itertools.chain([target.retvaridx], arguments)}
+
+        # Select all of the local variables that are reachable so that we can
+        # get their boundaries. We will use this to reserve space in the frame.
+        stack_map, locals = {}, cls.locals(target)
+        iterable = ((index, packed) for index, packed in locals.items() if index not in reserved)
+        filtered = ((index, size) for index, (size, taken, used) in iterable if any([taken, used, index in external]))
+        frame_sizes = {index : size for index, size in filtered}
+        bounds, layout = cls.frame_extents(target, sorted(frame_sizes), frame_sizes)
+
+        # Collect all of the sizes from each nested call, each of the arguments,
+        # and any variables from the callee that's outside of its layout.
+        sizes = []
+        if call:
+            sizes.extend(mop.size for _, mop in processor.operand.paths(top, Fop_call))
+            sizes.extend(mop.size for mop in processor.instruction.arguments(call))
+        sizes.extend(targetvars[index].width for index in range(targetvars.size()) if index not in layout)
+
+        # Select all of the sizes that are too wide for a register so that we
+        # can store it in a frame (INTERR 50421).
+        sizes = [size for size in sizes if size > 16]
+
+        # Every live temporary is always stored in a frame (INTERR 50920).
+        if call and top.next:
+            live = cls.block.live_temporaries(mblock, top)
+            filtered = (mop for mop in live if mop.t == ida_hexrays.mop_l)
+            iterable = (mop.l.idx for mop in filtered)
+            sizes.extend(mcode.vars[index].width for index in iterable)
+
+        # Gather the required sizes and align all of them up to processor size
+        # so that we can sum them up in order to get the size of the extents.
+        # If there isn't enough space and the frame is fixed, then we need to
+        # refuse the call entirely before we try to change any microcode.
+        required = itertools.chain([bounds.size] if bounds else [], sizes)
+        iterable = ((size, divmod(-size, nbytes)) for size in required)
+        aligned = (size + adjustment for size, (_, adjustment) in iterable)
+        extent = sum(aligned)
+        if extent and cls.frame_space(mcode, extent) < 0 and cls.frame_fixed(mcode):
+            raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the microcode for {:#x} at {:#x} because it needs space in a frame that can not grow due to its variable argument list.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, cls.address(target), description, cls.address(target), top.ea))
+
+        # Anything that runs before the call is under the path for the call.
+        if nested:
+            prefix = nested
+        elif edge or Fis_call(top):
+            prefix = u''
+        else:
+            prefix = u'l'
+
+        # Collect the operand-coordinate of each call that needs to be lifted.
+        lifted = []
+        paths = processor.operand.paths(top, Fop_call) if call else []
+        for path, mop in paths:
+            if path == prefix:
+                pass
+            elif not path.startswith(prefix):
+                pass
+            elif mop.d.has_side_effects():
+                lifted.append((block, instruction, path))
+            elif not processor.instruction.overwrites(mcode, mop.d).empty():
+                lifted.append((block, instruction, path))
+            continue
+
+        # Add the nested path last since everything else needs to run before it.
+        nested and lifted.append((block, instruction, nested))
+
+        # Now we can proceed to lift them. If the call was nested, then it's now
+        # in a statement of its own right in front of the original instruction.
+        scratch, statement = {}, top
+        if lifted:
+            scratch = cls.hoist(mcode, lifted)
+
+        if nested:
+            statement = cls.block(mcode, mblock, instruction + len(scratch) - 1)
+
+        # If it's a branch with an edge, then we need the block it's targeting.
+        if edge:
+            ea, edgeblock = statement.ea, mcode.get_mblock(edge.b)
+        else:
+            ea, edgeblock = statement.ea, None
+
+        # Figure if the callee has a result and figure out where to place it.
+        lvar_map, captured = {}, not edge and statement.opcode == ida_hexrays.m_mov
+        if captured and not returned:
+            lvar_map[target.retvaridx] = processor.operand.copy(statement.d)
+
+        # If the callee's result is not caught by the caller, then allocate a
+        # throwaway scratch variable that is responsible for absorbing it.
+        discarded, returnidx = None, target.retvaridx
+        if not edge and not captured and not returned and 0 <= target.retvaridx < targetvars.size():
+            returnvar = targetvars[returnidx]
+            returnwidth = returnvar.width or nbytes
+            returntype = returnvar.tif
+
+            # Come up with a name, copy the result type, and allocate storage. A
+            # register cannot be wider than 16 bytes. So if the result width is
+            # larger, then we go ahead and store it in the frame (INTERR 50421).
+            name = "__discard_register_{:x}".format(ea)
+            ti = interface.tinfo.copy(returntype)
+            storage = cls.storage(mcode, returnwidth)
+
+            # Now we can create a variable for the result and store it away.
+            discarded = cls.new_variable(mcode, storage, ti, width=returnwidth, name=name, ea=ea)
+            lvar_map[returnidx] = processor.operand.variable(mcode, discarded, 0, returnwidth)
+            scratch[returnidx] = discarded
+
+        # If an argument does not fit into the variable that it is located in,
+        # then we need to take it apart. Only a variable has pieces, so we give
+        # it one of its own first.
+        for position, pieces in enumerate(located):
+            source = processor.instruction.call(statement)
+            argument = source.d.f.args[position]
+
+            # Check if any of its variables are missing a part of the argument,
+            # either from starting after it or ending before it does. If both
+            # start at the same place, then the variable gets widened.
+            divided = False
+            for index, distance in pieces:
+                if distance > 0:
+                    divided = True
+                elif distance < 0 and argument.size - distance > targetvars[index].width:
+                    divided = True
+                continue
+
+            # If nothing is missing, then we can use the argument as it is.
+            if not divided:
+                continue
+
+            # Otherwise, find its path and move it into a variable of its own.
+            Fmatch = lambda mop: int(mop.this) == int(argument.this)
+            [path] = (path for path, mop in processor.operand.paths(source, Fmatch))
+            temporary, _ = cls.materialize_variable(mcode, mblock, statement, argument)
+            scratch[block, instruction, prefix + path]= temporary
+
+        # Create a variable in the caller for each argument of the callee, so
+        # that the arguments of the call have somewhere to be stored.
+        sitearguments = [] if edge else processor.instruction.arguments(statement)
+        for index in arguments:
+            targetvar = targetvars[index]
+
+            # Grab each argument of the call that is only located in this
+            # variable, and that starts at the same place as it does.
+            iterable = ((arg, pieces) for arg, pieces in zip(sitearguments, located))
+            filtered = (arg for arg, pieces in iterable if pieces == [(index, 0)])
+
+            # Use the width of the callee's variable. If the call passes more
+            # than that, then we widen it to keep the entirety of the argument.
+            passed = [arg.size for arg in filtered]
+            width = max(itertools.chain([targetvar.width or nbytes], passed))
+
+            # Use the register that the variable has to keep, or allocate a new
+            # location for it. Then we can create a new variable there using the
+            # type from the callee.
+            ti = interface.tinfo.copy(targetvar.tif)
+            name = "__inlined_argument_{:x}_{:d}".format(ea, index)
+            attributes = {'width': width, 'name': name, 'ea': ea}
+            location = external.get(index) or cls.storage(mcode, width)
+
+            # Add the new variable to our scratch and then we can map the
+            # variable from the callee into it.
+            new = cls.new_variable(mcode, location, ti, *hint, **attributes)
+            scratch[index] = new
+            lvar_map[index] = processor.operand.variable(mcode, new, 0, width)
+
+        # Now we can coerce each argument that the call has into the variables
+        # that it is located in, which get the bytes that they have in common.
+        loads = []
+        for argument, pieces in zip(sitearguments, located):
+            for index, distance in pieces:
+                offset, position = max(0, distance), max(0, -distance)
+                size = min(argument.size - offset, lvar_map[index].size - position)
+                if size == argument.size:
+                    value = argument
+                else:
+                    value = processor.operand.piece(argument, offset, size)
+                destination = processor.operand.variable(mcode, scratch[index], position, size)
+                loads.append(processor.instruction.move(ea, value, destination))
+            continue
+
+        # If we got any boundaries, then there's some frame variables we need to
+        # allocate for. So we reserve enough space so that we can create them.
+        if bounds:
+            fn = interface.function.by(cls.address(mcode))
+            delta = cls.frame_allocate(mcode, bounds)
+
+        # If we got any boundaries, then we can proceed to create each variable
+        # translated into the reserved space.
+        # Now we can create each variable translated to the reserved space.
+        indices = layout if bounds else []
+        for index in sorted(indices):
+            translated = layout[index] + delta
+
+            # Assign the name, type, and storage that we will be using.
+            name = "__inlined_stack_{:x}_{:d}".format(ea, index)
+            ti = interface.tinfo.copy(targetvars[index].tif)
+            user = interface.function.frame_offset(fn, translated)
+
+            # Now we can allocate a new variable and stash away its index.
+            new = cls.new_variable(mcode, user, ti, name=name, ea=ea)
+            stack_map[index] = new
+            scratch[index] = new
+
+        # Allocate a location for every local we enumerated, ignoring the
+        # reserved ones, and then store it inside our local-variable map.
+        for index, (size, taken, used) in locals.items():
+            if index in reserved:
+                continue
+            elif index in stack_map:
+                continue
+
+            # Assign the location and type for creating a new variable.
+            width = size if size > 0 else nbytes
+            ti = interface.tinfo.copy(targetvars[index].tif)
+            name = "__inlined_local_{:x}_{:d}".format(ea, index)
+            location = external.get(index) or cls.storage(mcode, width)
+
+            # Now we can create it and assign to our scratch and variable map.
+            new = cls.new_variable(mcode, location, ti, width=width, name=name, ea=ea)
+            scratch[index] = new
+            lvar_map[index] = processor.operand.variable(mcode, new, 0, width)
+
+        # If the result was returned in an argument, used by an external
+        # instruction, or is too wide, then its variable gets copied to where
+        # the caller keeps it. The call can expect more bytes than the variable
+        # has, and then there are only that many that need to be copied.
+        epilogue, returnidx = [], target.retvaridx
+        if captured and returned:
+            returnvar = scratch[returnidx]
+            size = min(statement.d.size, mcode.vars[returnvar].width)
+            source = processor.operand.variable(mcode, returnvar, 0, size)
+            epilogue.append(processor.instruction.move(ea, source, processor.operand.piece(statement.d, 0, size)))
+
+        # Next we figure out where to resume after the splice. We do this by
+        # finding the following instruction and collecting all the successors.
+        following, iterable = statement.next, map(mcode.get_mblock, mblock.succset)
+        successors = [successor for successor in iterable]
+
+        # The cloned blocks get added in front of the exit, so any block that
+        # falls into the exit will fall into the cloned blocks instead. This can
+        # result in skipping the call along with code that sets up the
+        # temporaries so that when the cloned blocks tries to read them, it will
+        # fail on 32-bit (INTERR 51049), and 64-bit (INTERR 52368). To avoid
+        # this, we seal the exit so that the block has a path to the exit.
+
+        # A branch keeps its block, so it resumes at the block that its edge was
+        # originally targeting.
+        if edge:
+            cls.blocks.seal_exit(mcode)
+            continuation = edgeblock
+
+        # A call with instructions after it gets cut out of its block so that
+        # whatever comes after it becomes its own tail. A temporary cannot be
+        # live across that cut, so we move each one that is into the frame first
+        # (INTERR 50920). Only then we can detach the tail, sealing the exit.
+        elif following:
+            cls.block.spill_temporaries(mblock, statement)
+            continuation = cls.block.detach(mblock, statement)
+            cls.block.insert(continuation, epilogue, following)
+
+        # If the call closes its block, then there is nothing to cut and we can
+        # resume at its only successor. If the result still needs to be copied,
+        # then we do it in a new block that continues to the successor.
+        elif successors:
+            cls.blocks.seal_exit(mcode, mblock)
+            [continuation] = successors
+            if epilogue:
+                last = mcode.get_mblock(mcode.qty - 2)
+                continuation = cls.block.trampoline(last, continuation, ea)
+                cls.block.insert(continuation, epilogue)
+
+        # Otherwise the call does not return, and we use the exit block since
+        # there isn't anything for us to resume executing at.
+        else:
+            cls.blocks.seal_exit(mcode, mblock)
+            continuation = mcode.get_mblock(mcode.qty - 1)
+
+        # Now we can clone each of the interior blocks belonging to the callee.
+        cloned = cls.blocks.clone(mcode, target, ea, continuation)
+
+        # Create a closure that we will use to remap variables in a microblock.
+        # Each operand is visited once, and that includes the variable inside
+        # of an address. So the address itself is left alone, as otherwise we
+        # would end up remapping the variable twice.
+        def substitute(mop, lvar_map=lvar_map, stack_map=stack_map):
+            if mop.t == ida_hexrays.mop_l and mop.l.idx in stack_map:
+                processor.operand.variable_reference(mop, mcode, stack_map[mop.l.idx], mop.l.off)
+
+            elif mop.t == ida_hexrays.mop_l and mop.l.idx in lvar_map:
+                src = lvar_map[mop.l.idx]
+                processor.operand.variable_reference(mop, mcode, src.l.idx, src.l.off + mop.l.off, size=mop.size)
+
+            elif mop.t == ida_hexrays.mop_S and mop.s.mba.this != mcode.this:
+                res, stkvar_ref = mop.size, mop.s
+                mop.make_stkvar(mcode, stkvar_ref.off)
+                mop.size = res
+            return
+
+        # Iterate through all of the cloned blocks, and remap the variables of
+        # the callee onto the ones that we created for them.
+        for _, clone in cloned:
+            cls.apply_operands(clone, substitute)
+
+        # Wire the target site into the clone's entrypoint. A branch does this
+        # by retargeting its edge, and a call is rewritten into a goto that goes
+        # to the entry block. Each argument is coerced into the variable that
+        # was allocated for it in front of the call since the entry block can
+        # also be a loop.
+        entry = builtins.next(clone for id, clone in cloned if id == entry)
+        if edge:
+            edge.b = entry.serial
+
+        else:
+            cls.block.insert(mblock, loads, statement)
+            minsn = processor.instruction.goto(entry.serial)
+            processor.instruction.copy(minsn, statement, ea=ea)
+
+        # Now we can retarget all of the blocks we cloned to a fictitious
+        # address which maps to a real in-range address. Then we go through all
+        # of the ones we touched to reclassify their control-flow type.
+        origin = cls.origin(mcode, ea)
+        for _, clone in cloned:
+            cls.block.retarget(clone, lambda minsn: mcode.alloc_fict_ea(origin))
+            clone.start = clone.end
+
+        for current in itertools.chain([mblock], (clone for _, clone in cloned)):
+            current.type = cls.block.classify(current)
+
+        # If we hit an external block, we need to preserve the type and its
+        # target address so that it doesn't become empty (INTERR 51813).
+        for id, clone in cloned:
+            original = target.get_mblock(id)
+            if original.type == ida_hexrays.BLT_XTRN:
+                clone.type = original.type
+                clone.start = original.start
+                clone.end = original.end
+            continue
+
+        # Define a closure that can be used to go through the lvar operands in
+        # order to grab their extents.
+        extents = {}
+        def reach(mop):
+            '''Find all the ``ida_hexrays.mop_l`` operands and track their referenced extent.'''
+            handle = processor.operand.variable_extents(mop)
+            if handle:
+                inner, index, offset = handle
+                size = 0 if mop.t == ida_hexrays.mop_a else max(0, inner.size)
+
+                # Then we need to figure out the extents of the variable.
+                left, right = offset, offset + size
+                if index in extents:
+                    minimum, maximum = extents[index]
+                    left = min(minimum, left)
+                    right = max(maximum, right)
+                extents[index] = [left, right]
+            return
+
+        # Now we can grab the extents from each available matching operand.
+        gather_extents = cloned
+        for id, clone in gather_extents:
+            cls.apply_operands(clone, reach)
+
+        # Grow each lvar to cover the referenced extent so that if it is
+        # invalid, then we can widen it to the full span and adjust it so that
+        # offset 0 is the true base. This is so the verifier will approve of it.
+        shift = {index : -left for index, (left, right) in extents.items() if left < 0}
+        for index, (left, right) in extents.items():
+            width = (right - left) if left < 0 else right
+            lvar = mcode.vars[index]
+            if width > lvar.width:
+               lvar.set_width(width)
+            continue
+
+        # Define a closure that corrects the address reference for a variable.
+        def rebase(mop):
+            '''Find all ``ida_hexrays.mop_l`` operands and modify their variable reference.'''
+            if mop.t == ida_hexrays.mop_l and mop.l.idx in shift:
+                processor.operand.variable_reference(mop, mcode, mop.l.idx, mop.l.off + shift[mop.l.idx], size=mop.size)
+            return
+
+        # Go through the selected operands and rebase their address references.
+        rebase_operands = cloned if shift else []
+        for id, clone in rebase_operands:
+            cls.apply_operands(clone, rebase)
+
+        # In order to keep the verifier calm, we need to check if a microoperand
+        # needs the UDT flag set. The verifier only supports the bare integer
+        # types, and so anything else needs to have its UDT flag set.
+        def mark_udt(mop):
+            size = mop.size
+            if size <= 0 or size in processor.operand.representable:
+                return mop
+            elif mop.t == ida_hexrays.mop_l and 0 <= mop.l.idx < mcode.vars.size():
+                lvar = mcode.vars[mop.l.idx]
+            else:
+                return [mop.set_udt(), None][-1]
+
+            # Get the type of the variable so we can check it it's a small UDT.
+            ti = lvar.tif
+            if ti and not ti.empty():
+                if ida_hexrays.is_small_udt(ti):
+                    return mop
+                mop.set_udt()
+            return mop
+
+        # Go through and mark all the microoperands unless they are a small UDT.
+        for id, clone in cloned:
+            cls.apply_operands(clone, mark_udt)
+
+        # Rebuild the microcode before returning our results.
+        mcode, callmap = cls.rebuild(mcode), {}
+
+        # If this is a branch or nothing at the call takes the result, then the
+        # variable that the callee returns might not be used.
+        unused = None
+        if edge or discarded is not None:
+            unused = lvar_map.get(target.retvaridx)
+
+        # Check if anything reads that variable. Every operand that uses it is a
+        # read, unless it's the destination of an instruction that assigns it.
+        used = False
+        Fmatch = lambda mop: mop.t == ida_hexrays.mop_l and mop.l.idx == unused.l.idx
+        instructions = cls.instructions(mcode) if unused else []
+        for _, _, minsn in instructions:
+            for path, _ in processor.operand.paths(minsn, Fmatch):
+                if path != u'd':
+                    used = True
+                elif not minsn.modifies_d():
+                    used = True
+                continue
+            continue
+
+        # If nothing reads it, then we can go ahead and discard it.
+        if not used:
+            cls.discard(mcode, unused)
+
+        # Go through the coordinates for every call and collect the callee for
+        # each one that belongs to a block that we spliced..
+        spliced = {clone.serial for _, clone in cloned}
+        for coordinate in cls.calls(mcode):
+            block, index = coordinate[:2]
+            if block in spliced:
+                minsn = cls.block(mcode, block, index)
+                call = processor.operand(minsn, coordinate[2]).d if len(coordinate) == 3 else minsn
+                callmap[coordinate] = processor.instruction.callee(call)
+            continue
+        return scratch, callmap
+
+    @classmethod
     def keep(cls, mba, blocks):
         '''Return the required block indices from the microcode specified by `mba` to select the given `blocks`.'''
         mcode, Fblock = cls(mba), lambda block: block.serial if isinstance(block, ida_hexrays.mblock_t) else int(block)
