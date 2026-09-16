@@ -7,7 +7,7 @@ doesn't provide anything that a user should find useful. Nonetheless, we
 document this to allow curious individuals to determine how it all works.
 """
 
-import functools, itertools, logging, builtins, operator, weakref, contextlib
+import functools, itertools, logging, builtins, operator, weakref, contextlib, ctypes
 import idaapi, internal, microarchitecture, processors
 from internal import utils, interface, types, exceptions
 log = logging.getLogger(__name__)
@@ -5719,6 +5719,1110 @@ class code(snippet):
             raise exceptions.ItemNotFoundError(u"{:s}.epilogue({:#x}) : Unable to determine the chunk from the function at {:#x} containing the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), mba.entry_ea, mba.entry_ea, ea))
         start, stop = ea, interface.range.stop(area)
         return interface.bounds_t(start, stop)
+
+    @classmethod
+    def graft_calls(cls, func, calls):
+        '''Graft the target for each address of a call instruction specified by `calls` onto the microcode for the function `func`.'''
+        attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
+        flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
+        register_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64}
+        compiler_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64, 16: idaapi.BT_INT128}
+        ctypes_types = (ctypes._SimpleCData, ctypes._Pointer, ctypes._CFuncPtr, ctypes.Array, ctypes.Structure, ctypes.Union)
+        BTF_VOID = idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1)
+        nbytes, _ = divmod(interface.database.bits(), 8)
+
+        # Use the parameter type to figure out how we are supposed to graft
+        # these functions together. If it is ordered, then we assume the first.
+        if isinstance(func, types.ordered):
+            iterable = (item for item in func)
+            filtered = (item for item in iterable if isinstance(item, (idaapi.func_t, types.integer)))
+            func, remaining = next(iterable), [item for item in filter(interface.function.has, filtered)]
+
+        # If we weren't given an order, then we figure out the root ourselves from
+        # the members of the group that we were able to resolve into functions.
+        elif isinstance(func, (types.unordered, types.dictionary)):
+            filtered = (item for item in func if isinstance(item, (idaapi.func_t, types.integer)))
+            remaining = [item for item in filter(interface.function.has, filtered)]
+            roots = [ea for ea in interface.function.source(remaining)]
+            if len(roots) != 1:
+                what = 'specified function' if len(remaining) == 1 else "{:d} functions together".format(len(remaining))
+                raise exceptions.InvalidParameterError(u"{:s}.graft_calls({!s}) : Unable to graft the {!s} because {!s} not share a unique call-graph root ({:d} candidate{:s} found).".format('.'.join([__name__, cls.__name__]), "{!r}".format(func), what, 'it does' if len(remaining) == 1 else 'they do', len(roots), '' if len(roots) == 1 else 's'))
+            func = roots.pop(0)
+
+        # If we were given a single function to copy, then there's no remaining.
+        elif isinstance(func, ida_hexrays_types.hexrays_func_types):
+            func, remaining = func, []
+
+        # Otherwise we have no possible way to figure out the root.
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.graft_calls({!s}) : Unable to graft the specified function ({!s}) because it is of an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), "{!r}".format(func), func, func.__class__))
+
+        # Pack the remaining functions to graft into a set of candidates.
+        iterable = map(interface.function.by, remaining)
+        candidates = {ea for ea, _ in map(interface.range.unpack, iterable)}
+
+        # Get a copy of the microcode for the specified function.
+        mba, processor = cls.copy(func), processors.hexrays
+        fn = interface.function.by(cls.address(mba))
+        caller, _ = interface.range.unpack(fn)
+
+        # Define a closure for producing a readable description of a target.
+        def Fdescribe_target(value):
+            '''Return a readable description of the specified `value`.'''
+            if isinstance(value, (types.bool, types.none, types.ellipsis)):
+                return "value ({!s})".format(value)
+            elif isinstance(value, types.integer):
+                return "value ({:#x})".format(value)
+            elif isinstance(value, idaapi.func_t):
+                return "function ({:#x})".format(interface.range.start(value))
+            elif isinstance(value, types.type) or value is builtins.callable or value is builtins.id:
+                return "value ({!s})".format(utils.pycompat.fullname(value))
+            elif isinstance(value, idaapi.tinfo_t):
+                return "type ({!s})".format(interface.tinfo.quoted(value))
+            elif isinstance(value, types.string):
+                return "value ({!s})".format(utils.string.repr(value))
+            elif isinstance(value, types.ordered):
+                items = [utils.pycompat.fullname(item) if isinstance(item, types.type) else "{!r}".format(item) for item in value]
+                format = "({:s})".format if isinstance(value, types.tuple) else "[{:s}]".format
+                return "value ({!s})".format(format(', '.join(items)))
+            elif isinstance(value, ida_hexrays_types.mba_t):
+                return "microcode ({:#x}/{:d})".format(cls.address(value), value.maturity)
+            elif isinstance(value, ida_hexrays_types.hexrays_func_types):
+                return "pseudocode ({:#x})".format(cls.address(value))
+            return "value ({!r})".format(value)
+
+        # Every warning about a site of the request begins with the same text.
+        caller_format = u"{:s}.graft_calls({:#x}, {!r})".format('.'.join([__name__, cls.__name__]), cls.address(mba), calls)
+
+        # The request has to be a dictionary that maps each site to a value.
+        if not isinstance(calls, types.dictionary):
+            raise exceptions.InvalidParameterError(u"{:s} : Unable to graft the microcode for {:#x} using an unsupported type ({!s}).".format(caller_format, cls.address(mba), calls.__class__))
+
+        # Resolve each key of the dictionary to the top-level instruction that
+        # it claims, and to the call or the branch that is inside of it.
+        opcodes, claimed = {ida_hexrays.m_call, ida_hexrays.m_icall}, {}
+        explicits = [(key, value) for key, value in calls.items() if not isinstance(key, (types.none, types.ellipsis))]
+        for key, value in explicits:
+            description = "{:#x}".format(key) if isinstance(key, types.integer) else "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2]) if isinstance(key, types.tuple) and len(key) in {1, 2} else "{!r}".format(key)
+
+            # A key has to be an address or a coordinate to name a site.
+            # If the key is an address, then we can use it to find the site.
+            if isinstance(key, types.integer):
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified address ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            elif isinstance(key, types.tuple) and len(key) in {1, 2}:
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            else:
+                logging.warning(u"{:s} : Abandoning the {!s} because its key ({!s}) is not an address or a coordinate.".format(caller_format, Fdescribe_target(value), description))
+                continue
+
+            # Split the candidates at the key into its calls and branches.
+            found = [(block, index, minsn) for block, index, minsn in cls.site(mba, key)]
+            called = [(block, index, minsn) for block, index, minsn in found if minsn.opcode in opcodes]
+            branches = [(block, index, minsn) for block, index, minsn in found if minsn.opcode not in opcodes]
+            conditionals = [(block, index, minsn) for block, index, minsn in branches if processor.instruction.is_conditional(minsn)]
+
+            # A branch value prefers a conditional, then a branch.
+            if value is True or value is False:
+                ok = any([conditionals, branches, called])
+                preferred = itertools.chain(conditionals, branches, called)
+
+            # A none value prioritizes a conditional, and then a call to remove.
+            elif isinstance(value, types.none):
+                ok = any([conditionals, called, branches])
+                preferred = itertools.chain(conditionals, called, branches)
+
+            # Every other value prefers a call, and follows with a branch.
+            else:
+                ok = any([called, branches])
+                preferred = itertools.chain(called, branches)
+
+            # If there is nothing at the key, then there is nothing to do.
+            if not ok:
+                logging.warning(u"{:s} : Abandoning the {!s} because there is no call or branch at the given location ({!s}).".format(caller_format, Fdescribe_target(value), description))
+                continue
+
+            # Now we can grab the preferred coordinate using the target type.
+            (serial, index, minsn) = builtins.next(preferred)
+
+            # A call nested in the conditional that the key also names is used
+            # for the value, so we warn that the key is ambiguous.
+            if minsn.opcode in opcodes and any(block == serial and position == index for block, position, _ in branches):
+                logging.warning(u"{:s} : Using the call at {:#x} for the {!s} because the key ({!s}) also names the conditional branch that contains it.".format(caller_format, minsn.ea, Fdescribe_target(value), description))
+
+            # Each top-level instruction can only be claimed by one value. If
+            # the coordinate was already claimed, then there's nothing to do.
+            if (serial, index) in claimed:
+                other, _, _, _ = claimed[serial, index]
+                logging.warning(u"{:s} : Abandoning the {!s} at {!s} because its instruction is already claimed by the specified key ({!s}).".format(caller_format, Fdescribe_target(value), description, other))
+
+            # Otherwise, we select all the callsites in the block and find the
+            # one that the user specified so we can claim it in our dictionary.
+            else:
+                top = cls.block(mba, serial, index)
+                sites = [int(item.this) for _, _, item in cls.site(mba, top)]
+                ordinal = sites.index(int(minsn.this))
+                claimed[serial, index] = description, value, ordinal, minsn.ea
+            continue
+
+        # Now we need to do our wilds. The none value is a reference to every
+        # indirect call, and the ellipsis claims everything that is remaining.
+        quantifiers = [(key, calls[key]) for key in [None, Ellipsis] if key in calls]
+        for key, value in quantifiers:
+            counts = {}
+
+            # Count the calls of each instruction to know their positions.
+            for mblock, index, call in cls.subcalls(mba):
+                coordinate = mblock.serial, index
+                ordinal = counts.get(coordinate, 0)
+                counts[coordinate] = ordinal + 1
+
+                # If the instruction coordinate is already claimed, then skip.
+                if coordinate in claimed:
+                    pass
+
+                # The none type is only used for claiming indirect calls.
+                elif isinstance(key, types.none) and not processor.instruction.is_indirect(call):
+                    pass
+
+                # Otherwise, we can go ahead and claim the current coordinate.
+                else:
+                    claimed[coordinate] = "{!s}".format(key), value, ordinal, call.ea
+                continue
+            continue
+
+        # Now we build our queue in ascending order so that we can process each
+        # site in reverse. This is so we can preserve the microblock index and
+        # the coordinate for any nested calls that we are going to be grafting.
+        queue, ordered = [], ((coordinate, claimed[coordinate]) for coordinate in sorted(claimed))
+        for (block, index), (description, value, ordinal, ea) in ordered:
+            minsn = cls.block(mba, block, index)
+
+            # Store all the information related to the claimed location. Then,
+            # we assign the current function (the origin) to the path. Each of
+            # the calls we encounter are top-level, so we store that too.
+            location = block, int(minsn.this), ordinal, ea
+            is_toplevel, path = True, {caller}
+
+            # Now we can append our record into the queue.
+            item = ea, value, is_toplevel, path, location
+            queue.append(item)
+
+        # Now we process the queue. We preserve the registers from each splice
+        # for anchoring or determining whether the branch was collapsed.
+        anchors, branched = [], False
+        while queue:
+            ea, target, is_toplevel, path, located = queue.pop()
+
+            # A site from the dictionary was resolved before anything changed,
+            # so we find its instruction again by its identity, then its call.
+            if located:
+                block, key, ordinal, callea = located
+                mblock = mba.get_mblock(block) if block < mba.qty else None
+
+                # Grab all the instructions from the block and build an index
+                # for each position so that we can look up each instruction.
+                instructions = cls.block(mba, mblock) if mblock else []
+                positions = {int(minsn.this) : position for position, minsn in enumerate(instructions)}
+
+                # Use the instruction key from the location to get the
+                # instruction index for the call, and then use the ordinal to
+                # get the exact instruction from the subinstructions.
+                index = positions.get(key, -1)
+                top = None if index < 0 else instructions[index]
+                items = [item for _, _, item in cls.site(mba, top)] if top else []
+                call = items[ordinal] if 0 <= ordinal < len(items) and items[ordinal].ea == callea else None
+
+            # Otherwise it is a child of a splice, which can only be found at
+            # its address when it is the entire top-level instruction there.
+            else:
+                point = None, -1, None, None
+
+                # Walk all of the top-level calls to find the first one matching
+                # the current site address we popped from the queue.
+                for mblock, index, minsn in cls.calls(mba):
+                    if minsn.ea == ea:
+                        point = mblock, index, minsn, processor.instruction.call(minsn)
+                        break
+                    continue
+                mblock, index, top, call = point
+
+            # If we have a location, but it didn't point to a call instruction,
+            # we can process, then we skip ahead to the next item in the queue.
+            if located and isinstance(call, types.none):
+                logging.warning(u"{:s} : Abandoning the {!s} for the specified site ({:#x}) because its instruction was changed or removed before it could be processed.".format(caller_format, Fdescribe_target(target), ea))
+                continue
+
+            # If we had a location, it's not toplevel, and it's still not a call
+            # instruction then we might've processed it already and we can skip.
+            elif not call and not is_toplevel:
+                continue
+
+            # If it's neither a call nor a branch, then it's definitely an error.
+            elif not call:
+                logging.warning(u"{:s} : Abandoning the graft for the call at the specified address ({:#x}) due to there being no call or branch microinstruction in the microcode for {:#x}.".format(caller_format, ea, cls.address(mba)))
+                continue
+
+            # Gather all of the facts we require for gating our targeted values.
+            immature = mba.maturity < ida_hexrays.MMAT_LVARS
+            branching = not ida_hexrays.is_mcode_call(call.opcode)
+            holder = None if branching else processor.instruction.call(top)
+            whole = holder and int(holder.this) == int(call.this)
+            nested = not branching and not whole
+
+            # Grab the call information about the target of the grafting site.
+            callee = None if branching else processor.instruction.callee(call)
+            mcallinfo = call.d.f if processor.operand.is_callinfo(call.d) else None
+            arity = mcallinfo.args.size() if mcallinfo else 0
+            floating = mcallinfo and mcallinfo.return_type.is_floating()
+
+            # Next we grab any information we might need about the call result.
+            sourced = top.l.t == ida_hexrays.mop_d and int(top.l.d.this) == int(call.this)
+            assigned = sourced and top.opcode == ida_hexrays.m_mov
+            converted = sourced and top.opcode == ida_hexrays.m_f2f and mcallinfo is not None
+            replaceable = assigned or converted
+
+            # Now we extract information about the value of the return type.
+            result_type = interface.tinfo.copy(mcallinfo.return_type) if converted else None
+            result_size = interface.tinfo.size(result_type) if converted else top.d.size
+            result_lvar = mba.vars[top.d.l.idx] if replaceable and top.d.t == ida_hexrays.mop_l else None
+
+            # Only the branch values and explicit bodies can be applied to a
+            # branch, so anything else at a branch is skipped with a warning.
+            if branching and not isinstance(target, (types.bool, types.none, ida_hexrays_types.hexrays_func_types)):
+                logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the site is a branch, which only accepts {!s}, {!s}, {!s} or a body to inline.".format(caller_format, Fdescribe_target(target), ea, True, False, None))
+                continue
+
+            # A value that chooses an edge cannot be applied to a call.
+            elif not branching and isinstance(target, types.bool):
+                logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it requires a conditional branch and the site is a call.".format(caller_format, Fdescribe_target(target), ea))
+                continue
+
+            # Check if the target hints that we're dealing with a branch.
+            elif isinstance(target, types.bool) or isinstance(target, types.none) and branching:
+                branch = call
+
+                # If the code is immature, then we can't really mess with it.
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a certain maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # Verify that the branch has more than one edge that we can
+                # collapse based on the target sentinel specified by the user.
+                elif not processor.instruction.is_conditional(branch):
+                    logging.warning(u"{:s} : Abandoning the {!s} for the branch at {:#x} because it is not a conditional branch.".format(caller_format, Fdescribe_target(target), branch.ea))
+                    continue
+
+                # If any of the microoperands for the branch reference a call,
+                # then skip because we don't yet have to hoist their result.
+                elif any(mop.d.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall} for mop in processor.instruction.operands(branch, processor.operand.is_call)):
+                    logging.warning(u"{:s} : Abandoning the {!s} for the branch at {:#x} because the calls in its condition would also be removed.".format(caller_format, Fdescribe_target(target), branch.ea))
+                    continue
+
+                # If the target is true, then we go ahead and take the branch.
+                elif target is True:
+                    destination = branch.d.b
+
+                # If the target is false, then we fall through the branch.
+                elif target is False:
+                    destination = mblock.serial + 1
+
+                # If the target is none, then we skip the conditional entirely
+                # by figuring out the post-dominator for the block and using it.
+                else:
+                    postdominator = cls.blocks.postdominator(mba, mblock.serial)
+
+                    # However, we need to identify any variables that would be
+                    # defined by the branch we are going to be skipping over.
+                    defined = processor.chain.joined(mba, mblock.serial)
+                    iterable = (memory for _, memory in cls.stackvars(mba).items())
+                    stack = functools.reduce(list.union, iterable, ida_hexrays.mlist_t())
+                    local = list.union(list.registers(defined), list.intersection(defined, stack))
+
+                    # If we found a location defined in both conditions, then we
+                    # have to log a warning that it will remain uninitialized.
+                    if not local.empty():
+                        logging.warning(u"{:s} : Skipping the branch at {:#x} results in a defined variable ({!s}) that will become uninitialized.".format(caller_format, branch.ea, list.repr(local)))
+
+                    # Now we can assign the post-dominator as the destination.
+                    destination = mba.qty - 1 if postdominator is None else postdominator
+
+                # Now with a destination, we can collapse the block into it, and
+                # then rebuild the microcode while marking that we branched.
+                cls.block.collapse(mblock, destination)
+                cls.rebuild(mba)
+                branched = True
+                continue
+
+            # If we received none for the call, then we're supposed to elide it.
+            elif isinstance(target, types.none):
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+
+                # If the whole instruction is a call, then we can just remove it
+                # and then rebuild the control-flow-graph for the microcode.
+                elif whole:
+                    processor.instruction.remove(mba, top)
+                    cls.rebuild(mba)
+
+                # If it is a nested call, then we can just complain about it.
+                else:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
+                continue
+
+            # If the user specified `object`, which makes its result opaque,
+            # then we need to ensure that it makes sense to dirty the result.
+            elif target is types.object:
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at maturity {:d} and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # Verify that the result from the instruction is assigned.
+                elif not replaceable:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # A register can only hold a result of 1, 2, 4, or 8 bytes. If
+                # we use anything else, it will INTERR. So we skip before that.
+                elif result_size not in register_types:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because the size of its result ({:d}) is unsupported.".format(caller_format, Fdescribe_target(target), call.ea, result_size))
+                    continue
+
+                # Use the type of the destination when it is the same size, or
+                # otherwise an integer type of the same size as the result.
+                ti = result_type if converted else interface.tinfo.copy(result_lvar.type()) if result_lvar else idaapi.tinfo_t(idaapi.BT_VOID)
+                ti = ti if interface.tinfo.size(ti) == result_size else idaapi.tinfo_t(register_types[result_size])
+
+                # Make a fresh value that is never written to, and name the
+                # variable so that it shows up properly in the pseudocode.
+                fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
+                mba.vars[fresh.l.idx].set_user_name()
+
+                # Copy the call from the instruction and create an instruction
+                # that assigns it before rebuilding the control flow graph.
+                minsn = processor.instruction.copy(top, left=fresh, iprops=top.iprops & ida_hexrays.IPROP_FPINSN)
+                processor.instruction.copy(processor.instruction.copy(top.l.d), top)
+                mblock = cls.block.append(mblock, minsn, top)
+                cls.rebuild(mba)
+                continue
+
+            # If the user specified `callable`, then we just inline the callee.
+            elif target is builtins.callable:
+                callee = processor.instruction.callee(call)
+
+                # A nested call can't be inlined without hoisting it first.
+                if nested:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, target, call.ea))
+                    continue
+
+                # Without a function at the callee there is no body to inline.
+                elif callee in {None, idaapi.BADADDR} or not interface.function.has(callee):
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because its callee could not be resolved to a function.".format(caller_format, Fdescribe_target(target), ea))
+                    continue
+
+                # Grab the function from the callee address and use it to get
+                # its microcode at the same maturity as our root microcode.
+                fn = interface.function.by(callee)
+                res, candidate, failure = cls.get(fn, flags, mba.maturity)
+                if failure:
+                    description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the microcode for its callee ({:#x}) could not be generated due to {:s}.".format(caller_format, Fdescribe_target(target), ea, callee, description))
+                    continue
+                supplied, target = False, candidate
+
+            # If the target is `slice`, then we would be inlining a view of the
+            # callee at the site. Unfortunately, this is not supported yet.
+            elif target is types.slice or isinstance(target, types.slice):
+                logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because inlining a view of the callee is not supported.".format(caller_format, Fdescribe_target(target), ea))
+                continue
+
+            # If the target is `staticmethod`, then we're basically telling the
+            # decompiler that the function is pure and side-effect free.
+            elif target is types.staticmethod:
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # If we're dealing with a nested call, then we skip because we
+                # don't have the ability to fold a nested call into another.
+                elif nested:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # Grab all the instructions from the current block up to the
+                # index for the current instruction so that we can scan it for
+                # instructions that are an identical call in the same block.
+                instructions = cls.block(mba, mblock)[:index]
+                filtered = ((minsn, processor.instruction.call(minsn)) for minsn in filter(processor.instruction.call, instructions[::-1]))
+                selected = (minsn for minsn, mcall in filtered if processor.instruction.equal(mcall, call))
+                if assigned:
+                    iterable = (minsn for minsn in selected if minsn.opcode == ida_hexrays.m_mov)
+                else:
+                    iterable = selected
+                prior = next(iterable, None)
+
+                # If we couldn't find an identical call, there's nothing to do.
+                if prior is None:
+                    continue
+
+                # If the call has a result, then try to fold it together.
+                elif assigned and processor.chain.fold(mba, prior, top):
+                    pass
+
+                # Otherwise, we couldn't fold it and so we can just skip it.
+                elif assigned:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because the result of the identical call at {:#x} cannot be reused safely.".format(caller_format, Fdescribe_target(target), call.ea, prior.ea))
+                    continue
+
+                # Otherwise it's a bare duplicate that doesn't do anything with
+                # the result that it returns and we can straight-up remove it.
+                else:
+                    processor.instruction.remove(mba, top)
+
+                # Now we can rebuild the control-flow-graph with our changes.
+                cls.rebuild(mba)
+                continue
+
+            # If `frozenset` was specified as a target, then the user is asking
+            # us to drop any of the side effects for the grafted function.
+            elif target is types.frozenset:
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because changing the information of a call is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                else:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it only takes effect below a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                continue
+
+            # If the target is an ellipsis, then the user is basically telling
+            # us that the call spoils/clobbers all of its available outputs.
+            elif isinstance(target, types.ellipsis):
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because changing the information of a call is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # Mature microcode already has registers assigned to variables.
+                logging.warning(u"{:s} : Skipping the register half of the {!s} for the call at {:#x} because the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, mba.maturity))
+
+                # The stores for the call result will always follow it, so we
+                # ignore any nested ones since we can't really handle them.
+                if nested:
+                    logging.warning(u"{:s} : Skipping the memory half of the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # The stack candidates are variables whose address is taken.
+                iterable = (local for local, (_, taken, _) in cls.locals(mba).items() if taken)
+                escaped = [(local, mba.vars[local]) for local in sorted(iterable)]
+
+                # Iterate through the variables and identify the ones that are
+                # scalars, since are able to actually store those ones. Anything
+                # else are aggregates that we will need to store in components.
+                iterable = ((local, variable) for local, variable in escaped if variable.is_stk_var())
+                typed = [(local, variable, variable.type()) for local, variable in iterable if variable.width > 0]
+                scalars = [(local, variable, ti) for local, variable, ti in typed if variable.width in register_types and not ti.is_udt() and not ti.is_array()]
+                aggregates = [(local, variable) for local, variable, ti in typed if variable.width not in register_types or ti.is_udt() or ti.is_array()]
+
+                # Start by identifying the variables that are stack candidates.
+                stack = []
+                for location, variable, ti in scalars:
+                    size = interface.tinfo.size(ti)
+                    if size == variable.width:
+                        ti = interface.tinfo.copy(ti)
+                    else:
+                        ti = idaapi.tinfo_t(register_types[variable.width])
+                    mop = processor.operand.variable(mba, location, 0, variable.width)
+                    stack.append((mop, ti))
+
+                # Next we split each aggregate into the largest pieces that are
+                # still aligned to their offset so each fits a register.
+                for location, variable in aggregates:
+                    offset, register_sizes = 0, sorted(register_types)[::-1]
+                    while offset < variable.width:
+                        iterable = ((size, divmod(offset, size)) for size in register_sizes if offset + size <= variable.width)
+                        size = next(size for size, (_, padding) in iterable if padding == 0)
+                        mop = processor.operand.variable(mba, location, offset, size)
+                        stack.append((mop, idaapi.tinfo_t(register_types[size])))
+                        offset += size
+                    continue
+
+                # Then we iterate through the globals with the intention of
+                # finding all of the static ones that are sized for us.
+                statics, globals = [], cls.globals(mba)
+                for ea, size in sorted(globals.items()):
+                    if size in register_types:
+                        mop = processor.operand.globalvar(ea, size)
+                        ti = idaapi.tinfo_t(register_types[size])
+                        statics.append((mop, ti))
+                    continue
+
+                # Keep only the candidates that are certainly read after the
+                # call, before anything else might get to overwrite them.
+                considered = [moptype for moptype in itertools.chain(stack, statics)]
+                locations = [processor.operand.reads(mba, mop) for mop, _ in considered]
+                reachable = cls.blocks.reachable(mba, mblock.serial)
+                reached = processor.chain.reached(mba, reachable, (mblock.serial, index), locations)
+                requested = (selected for _, selected in reached.items())
+                used = processor.instruction.mustuses(mba, [minsn for minsn in itertools.chain(*requested)])
+                clobber = [candidate for candidate, location in zip(considered, locations) if list.overlaps(used, location)]
+
+                # Store a fresh value into each location after the call, with
+                # each store following the one that was added before it.
+                anchor = top
+                for number, (destination, ti) in enumerate(clobber):
+                    fresh = processor.operand.opaque(mba, mblock, destination.size, ti, name="__clobber_{:x}_{:d}".format(top.ea, number), ea=top.ea)
+                    lvar = mba.vars[fresh.l.idx]
+                    lvar.set_user_name()
+
+                    # Store the fresh value into the location after the anchor.
+                    # Create a store instruction for storing the fresh value
+                    # into the location after the anchor instruction at the top.
+                    left, destination = processor.operand.copy(fresh), destination
+                    store = processor.instruction.new(top.ea, ida_hexrays.m_mov, left=left, destination=destination)
+                    mblock, anchor = cls.block.append(mblock, store, anchor), store
+
+                # If we clobbered anything, then we need to rebuild the graph.
+                if clobber:
+                    cls.rebuild(mba)
+                continue
+
+            # If the user specified `id` as the target, then we're going to
+            # assume that the callee is an identity-function for its parameter.
+            elif target is builtins.id:
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # We only care about these function if it assigns its results.
+                elif not replaceable:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # Grab the the avaialble arguments from the call instruction.
+                else:
+                    index, arguments = 0, processor.instruction.arguments(call)
+
+                # If there are no arguments, then there is nothing to return.
+                if not arguments:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no arguments.".format(caller_format, Fdescribe_target(target), call.ea))
+
+                # The argument has to be convertible to the size of the result.
+                elif arguments[index].size <= 0:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because its argument ({:d}) cannot be converted to the size of its result ({:d}).".format(caller_format, Fdescribe_target(target), call.ea, index, result_size))
+                elif result_size not in compiler_types:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because its argument ({:d}) cannot be converted to the size of its result ({:d}).".format(caller_format, Fdescribe_target(target), call.ea, index, result_size))
+                elif arguments[index].t == ida_hexrays.mop_fn and arguments[index].size != result_size:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because its argument ({:d}) cannot be converted to the size of its result ({:d}).".format(caller_format, Fdescribe_target(target), call.ea, index, result_size))
+
+                # Grab the operand and resize it to fit so that we can assign.
+                else:
+                    type = mcallinfo.args[index].type if index < arity else None
+                    mop = processor.operand.resize(top.ea, arguments[index], -result_size if type and type.is_signed() else +result_size)
+                    top.l.assign(mop)
+                    cls.rebuild(mba)
+                continue
+
+            # A type keeps the call and makes its result opaque with that type,
+            # unless the microcode is immature which is unsupported.
+            elif any([isinstance(target, types.type) and issubclass(target, ctypes_types), isinstance(target, (idaapi.tinfo_t, types.ordered))]):
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, target, ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # If we were given a target type for the callee result, then we
+                # make a copy of it so it is not shared with any variables.
+                elif isinstance(target, idaapi.tinfo_t):
+                    ti = interface.tinfo.copy(target)
+
+                # If we were given a tuple, then unpack its size so that we can
+                # return an unsigned integer for the type.
+                elif isinstance(target, types.tuple) and len(target) == 2 and target[0] is int and target[1] in register_types:
+                    ti = idaapi.tinfo_t(idaapi.BTMT_UNSIGNED | register_types[target[1]])
+
+                # If we were given a ctype, then just resolve the target.
+                elif isinstance(target, types.type) and issubclass(target, ctypes_types):
+                    ti = interface.typemap.resolvectype(target)
+
+                # If we were given a list of ctypes, then try to resolve it too.
+                elif isinstance(target, types.list) and len(target) == 2 and isinstance(target[0], types.type) and issubclass(target[0], ctypes_types):
+                    ti = interface.typemap.resolvectype(target)
+
+                # If given a list of ctypes instances, then resolve those too.
+                elif isinstance(target, types.list) and len(target) == 2 and isinstance(target[0], ctypes_types):
+                    ti = interface.typemap.resolvectype(target)
+
+                # Any other list should be pythonic or a ctype.
+                elif isinstance(target, types.list):
+                    ti = interface.typemap.resolvectype(target)
+
+                # Whatever is remaining should definitely be pythonic.
+                else:
+                    ti = interface.typemap.resolvetype(target)
+
+                # If it's not an assignment for the result, then abandon since
+                # there's nothing available for us to actually make opaque.
+                if not replaceable:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # A register can only hold a result of 1, 2, 4 or 8 bytes.
+                elif result_size not in register_types:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because the size of its result ({:d}) is unsupported.".format(caller_format, Fdescribe_target(target), call.ea, result_size))
+                    continue
+
+                # If the type is not the same size, then abandon this value.
+                elif interface.tinfo.size(ti) != result_size:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because its type {!s} is {:d} byte{:s} and the result is {:d} byte{:s}.".format(caller_format, Fdescribe_target(target), call.ea, interface.tinfo.quoted(ti), interface.tinfo.size(ti), '' if interface.tinfo.size(ti) == 1 else 's', result_size, '' if result_size == 1 else 's'))
+                    continue
+
+                # This way we can make an opaque value that is never written to.
+                fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
+                mba.vars[fresh.l.idx].set_user_name()
+
+                # Now we copy the top instruction that moves an opaque value
+                # into the destination, append the block, and rebuild the graph.
+                minsn = processor.instruction.copy(top, left=fresh, iprops=top.iprops & ida_hexrays.IPROP_FPINSN)
+                top = processor.instruction.copy(processor.instruction.copy(top.l.d), top)
+                mblock = cls.block.append(mblock, minsn, top)
+                cls.rebuild(mba)
+                continue
+
+            # If we were given a ctypes instance with a value, then we replace
+            # the result of the call with the value from the ctype instance.
+            elif isinstance(target, ctypes._SimpleCData):
+
+                # If the microcode is immature, then we abort the constant.
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # Only an assignment has a result to replace with a constant.
+                elif not replaceable:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # If the constant size does not fit in the available register
+                # sizes, then we just skip it beforehand (INTERR 51617).
+                elif result_size not in register_types:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because the size of its result ({:d}) is unsupported.".format(caller_format, Fdescribe_target(target), call.ea, result_size))
+                    continue
+
+                # If the ctypes value is floating-point, then abort because we
+                # can't replace the integer result with it.
+                elif not floating and isinstance(target.value, types.float):
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because a floating-point value cannot be assigned to its integer result.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # A floating-point result needs a floating-point constant, so
+                # an integer value is converted into a double for it instead.
+                if floating and target._type_ in frozenset('bBhHiIlLqQ?'):
+                    value = ctypes.c_double(types.float(target.value))
+                else:
+                    value = target
+
+                # The constant is the size of the value used by the top
+                # instruction. Make a copy of that instruction that assigns it.
+                constant = processor.operand.constant(value, result_size)
+                minsn = processor.instruction.copy(top, left=constant, iprops=top.iprops & ida_hexrays.IPROP_FPINSN)
+                mblock = cls.block.append(mblock, minsn, top)
+                cls.rebuild(mba)
+                continue
+
+            # If the user gave us a string for the target, then that string will
+            # contain the helper that we will update the callee to.
+            elif isinstance(target, types.string):
+
+                # If the code is immature, then we can just abort things here.
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # Relabel the call and avoid rebuilding. If we rebuild a bare
+                # call that returns a value, then it would fail (INTERR 51974).
+                elif target:
+                    processor.instruction.helper(call, target)
+
+                # An empty name is refused to avoid complaints (INTERR 50782).
+                else:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the name of a helper cannot be empty.".format(caller_format, Fdescribe_target(target), ea))
+                continue
+
+            # If the user gave us a set of some sort, then we will proceed to
+            # write opaque values to all of the indices we were given.
+            elif isinstance(target, (types.set, types.frozenset)):
+
+                # If the microcode is immature, then abandon its modification.
+                if immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                    continue
+
+                # If there were no indices specified as the target, then abort.
+                elif not target:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because no slots were specified for any of the arguments ({:d}).".format(caller_format, Fdescribe_target(target), call.ea, arity))
+                    continue
+
+                # If any the indices are not an integer or within the number of
+                # arguments, then abort. We have to explicitly test the boolean.
+                elif not all(isinstance(item, types.integer) and not isinstance(item, types.bool) and 0 <= item <= arity for item in target):
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because its slots are not argument numbers between 0 and {:d}.".format(caller_format, Fdescribe_target(target), call.ea, arity))
+                    continue
+
+                # If slot 0 was specified but the result isn't assigned, then
+                # we can just let it go without and skip the result slot.
+                if 0 in target and not replaceable:
+                    logging.warning(u"{:s} : Skipping the specified slot ({:d}) of the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, 0, Fdescribe_target(target), call.ea))
+
+                # We can only store a result in a register of a specific size.
+                elif 0 in target and result_size not in register_types:
+                    logging.warning(u"{:s} : Skipping the specified slot ({:d}) of the {!s} for the call at {:#x} because the size of its result ({:d}) is unsupported.".format(caller_format, 0, Fdescribe_target(target), call.ea, result_size))
+
+                # If the result was specified as an opaque target, then do it.
+                elif 0 in target:
+
+                    # A converted value just uses the return type of the call.
+                    if converted:
+                        ti = result_type
+
+                    # If there is a variable and the size matches, then copy it.
+                    elif result_lvar and interface.tinfo.size(result_lvar.type()) == result_size:
+                        ti = interface.tinfo.copy(result_lvar.type())
+
+                    # Otherwise we can just use the register size for the type.
+                    else:
+                        ti = idaapi.tinfo_t(register_types[result_size])
+
+                    # Make a fresh value that is opaque and never written to.
+                    fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
+                    mba.vars[fresh.l.idx].set_user_name()
+
+                    # Use the call to assign an opaque value to a move so that
+                    # we can append it to the block and rebuild the graph.
+                    opaque = processor.instruction.copy(top, left=fresh, iprops=top.iprops & ida_hexrays.IPROP_FPINSN)
+                    top = processor.instruction.copy(processor.instruction.copy(top.l.d), top)
+                    mblock = cls.block.append(mblock, opaque, top)
+                    cls.rebuild(mba)
+
+                    # The call is now the instruction that we kept at the site.
+                    call = top
+
+                # Write a fresh value through each argument of the slots.
+                slots, anchor, stored = sorted(item for item in target if item), top, False
+                for slot in slots:
+                    argument = call.d.f.args[slot - 1]
+                    ti, pointer = argument.type, argument.type.is_ptr()
+                    pointee = ti.get_pointed_object() if pointer else None
+                    size = interface.tinfo.size(pointee) if pointer else 0
+
+                    # Only a pointer to a scalar can have a value stored to it.
+                    if not pointer or size not in register_types:
+                        Fchoices = lambda sizes: itertools.chain(map("{:d}".format, sizes[:-1]), map("or {:d}".format, sizes[-1:]))
+                        logging.warning(u"{:s} : Skipping the specified slot ({:d}) of the {!s} for the call at {:#x} because its argument is not a pointer to {:s} bytes.".format(caller_format, slot, Fdescribe_target(target), call.ea, ', '.join(Fchoices(sorted(register_types)))))
+                        continue
+
+                    # Make a fresh value of the pointed type for the store.
+                    fresh = processor.operand.opaque(mba, mblock, size, pointee, name="__opaque_parameter_{:x}_{:d}".format(call.ea, slot), ea=call.ea)
+                    mba.vars[fresh.l.idx].set_user_name()
+
+                    # An address argument is stored to the location it takes.
+                    if argument.t == ida_hexrays.mop_a:
+                        left, mop = map(processor.operand.copy, [fresh, argument.a])
+                        mop.size = size
+                        minsn = processor.instruction.new(call.ea, ida_hexrays.m_mov, left=left, destination=mop)
+
+                    # If it's another pointer, then create the store for it.
+                    else:
+                        minsn = processor.instruction.store(call.ea, *map(processor.operand.copy, [fresh, argument]))
+
+                    # Append the new store to the end of the microblock.
+                    mblock = cls.block.append(mblock, minsn, anchor)
+                    anchor, stored = minsn, True
+                    continue
+
+                # If we created any store instructions then rebuild the graph.
+                if stored:
+                    cls.rebuild(mba)
+                continue
+
+            # If the user gave us an address or a function, then just inline it.
+            elif isinstance(target, (types.integer, idaapi.func_t)):
+                if nested:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # Extract the callee address from the specified target
+                elif isinstance(target, types.integer):
+                    callee = target
+                else:
+                    callee, _ = interface.range.unpack(target)
+
+                # Without a function at the address there is no body to inline.
+                if not interface.function.has(callee):
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it could not be resolved to a function.".format(caller_format, Fdescribe_target(target), ea))
+                    continue
+
+                # Grab the function and then use it to get the microcode.
+                fn = interface.function.by(callee)
+                res, candidate, failure = cls.get(fn, flags, mba.maturity)
+                if failure:
+                    description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because its microcode could not be generated due to {:s}.".format(caller_format, Fdescribe_target(target), ea, description))
+                    continue
+                supplied, target = False, candidate
+
+            # Microcode or a decompilation is copied and inlined at the site.
+            elif isinstance(target, ida_hexrays_types.hexrays_func_types):
+                if nested:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction, and inlining a nested call is not supported.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # Grab the target address and microcode from the pseudocode.
+                supplied, callee, target = True, cls.address(target), cls.copy(target)
+
+            # Anything else is not a supported sentinel, so we skip it entirely.
+            else:
+                logging.warning(u"{:s} : Abandoning the graft for the site at {:#x} because its target is an unsupported type ({!s}).".format(caller_format, ea, target.__class__))
+                continue
+
+            # Follow any external block types so that we can find a JUMPOUT
+            # stub and extract the region of code that starts there. We avoid
+            # building a frame since a mid-function region cannot build one.
+            res, visited, cyclic, outside, noframe = ida_hexrays.MERR_OK, {ea for ea in []}, False, idaapi.BADADDR, flags | getattr(ida_hexrays, 'DECOMP_NO_FRAME', 0)
+            while res == ida_hexrays.MERR_OK and not supplied and target.qty == 3:
+                interior = target.get_mblock(1)
+                if interior.type != ida_hexrays.BLT_XTRN:
+                    break
+
+                # If we already visited this address, then the function is
+                # cyclic and we can just mark it and abort this entire loop.
+                elif interior.start in visited:
+                    cyclic = True
+                    break
+
+                # If the external branch does not go into a function, then
+                # there are no boundaries that we can generate microcode for.
+                elif not interface.function.has(interior.start):
+                    outside = interior.start
+                    break
+
+                # Otherwise, we can add it to our set of visited addresses.
+                else:
+                    visited.add(interior.start)
+
+                # Use the interior address to grab the function boundaries, and
+                # then use those boundaries to grab the target microcode.
+                fn, address = interface.function.by(interior.start), interior.start
+                bounds = {(address, interface.range.end(fn))}
+                res, code, failure = cls.get(bounds, noframe, mba.maturity)
+
+                # If we couldn't get the microcode for the target, then preserve
+                # the failure and avoid following this external branch.
+                target = code if res == ida_hexrays.MERR_OK else target
+
+            # If the stub is cyclic and loops back onto a region we already
+            # visited, then we need to abort the graft with a warning.
+            if cyclic:
+                logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch that forms a cycle and cannot be resolved to a region of code.".format(caller_format, ea, callee))
+                continue
+
+            # If the external branch leaves every function, then there is no
+            # region of code to graft, so we abandon the graft with a warning.
+            elif outside != idaapi.BADADDR:
+                logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch to an address ({:#x}) that is not within a function.".format(caller_format, ea, callee, outside))
+                continue
+
+            # If the microcode for the region could not be generated, then we
+            # abandon the graft with a warning that describes the failure.
+            elif res != ida_hexrays.MERR_OK:
+                description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because the microcode for the region ({:#x}) being branched to ({:#x}) could not be generated due to {:s}.".format(caller_format, ea, address, callee, description))
+                continue
+
+            # If the callee has under 3 microblocks, then it has no interior
+            # blocks and cannot be inlined, So, we abandon the graft for splice.
+            elif target.qty < 3:
+                logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format(caller_format, ea, callee, target.qty))
+                continue
+
+            # Now we can just splice the target function onto the coordinate of
+            # the instruction and save any scratch registers as anchors.
+            scratch, callmap = cls.splice(mba, mblock, top, target)
+            anchors.extend(scratch)
+
+            # Then we can queue each call in our set that is not already on the
+            # path. We inline as if the user provided the `callable` sentinel.
+            for ea, fn in callmap.items():
+                if fn in candidates and fn not in path:
+                    queue.append((ea, builtins.callable, False, path | {callee}, None))
+                continue
+            continue
+
+        # Removing the blocks left behind by a collapsed branch renumbers the
+        # blocks, so it has to wait until every site has been processed.
+        if branched:
+            cls.prune(mba)
+
+        # Next we anchor each scratch and hoisted variable to their defblk.
+        for local in anchors:
+            cls.anchor(mba, local)
+
+        # Define a closure to gather the block references for addressable
+        # variables found in the microoperands from each grafted block.
+        temporaries, referenced = ida_hexrays.get_temp_regs(), {}
+        def collect(mop, *args):
+            '''Collect the specified `block` if there is an addressable variable being referenced by the operand in `mop`.'''
+            [block], inner = args, mop.a if mop.t == ida_hexrays.mop_a and mop.a else mop
+            if inner and inner.t == ida_hexrays.mop_l:
+                referenced.setdefault(inner.l.idx, {id for id in []}).add(block)
+            return
+
+        # Now we can perform the actual collection of the block references.
+        for id, mblock in cls.blocks(mba):
+            cls.apply_operands(mblock, collect, id)
+
+        # Go through all of the referenced blocks and rebase variables that
+        # reference a temporary register onto a slack slot for use-def.
+        rebased, is_temporary = [], temporaries.reg.has
+        for index, serials in referenced.items():
+            variable = mba.vars[index]
+            if len(serials) > 1 and variable.location.is_reg1() and is_temporary(variable.location.reg1()):
+                width = variable.width if variable.width > 0 else nbytes
+                stkoff = cls.frame_reserve(mba, width)
+                variable.location.set_stkoff(int(stkoff))
+                mba.minstkref = min(mba.minstkref, int(stkoff))
+                rebased.append(index)
+            continue
+
+        # If we had something to rebase, then we can go ahead and rebuild.
+        rebased and cls.rebuild(mba)
+
+        # Now we need to go ahead and fix all of the decompiler errors (INTERR)
+        # that we encountered before the verifier gets ahold it.
+        void = idaapi.tinfo_t(BTF_VOID | idaapi.BTMT_SIZE0)
+        representable = {1, 2, 4, 8, 16, 32}
+
+        # Define a closure to add a minimal `ida_hexrays.mcallinfo_t` when its
+        # destination is actually missing one (INTERR 50403).
+        def attach_callinfo(minsn):
+            '''Assign a a minimal `ida_hexrays.mcallinfo_t` to the instruction specified by `minsn` when its destination is missing one.'''
+            callinfo, return_type = ida_hexrays.mcallinfo_t(), interface.tinfo.copy(void)
+            callinfo.cc, callinfo.return_type = idaapi.CM_CC_FASTCALL, return_type
+            callinfo.solid_args = 0
+            minsn.d._make_callinfo(callinfo)
+            callinfo.thisown, minsn.d.size = False, 0
+
+        # Define a closure for partitioning the specified width into chunks that
+        # are powers-of-2 so that we can compose them as decompiler integers.
+        def partition(width):
+            '''Partition `width` into representable power-of-two chunks as a list of (offset, size).'''
+            chunks, offset = [], 0
+            for size in [32, 16, 8, 4, 2, 1]:
+                while width >= size:
+                    chunks.append((offset, size))
+                    offset, width = offset + size, width - size
+                continue
+            return chunks
+
+        # Split stores and loads for the given block and instruction into a move
+        # that aggregates the width as powers-of-2. (INTERR 50708/50757).
+        def split_move(mblock, minsn):
+            '''Split an aggregate move of unrepresentable width for the instruction specified by `minsn` from the microblock `mblock` into power-of-two chunks.'''
+            source = minsn.l and minsn.l.t == ida_hexrays.mop_l and minsn.l.l
+            destination = minsn.d and minsn.d.t == ida_hexrays.mop_l and minsn.d.l
+
+            if not all([source, destination]):
+                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to split an aggregate move of an unrepresentable width ({:d}) at {:#x} because its operands are not both variables.".format('.'.join([__name__, cls.__name__]), cls.address(mba), minsn.d.size, minsn.ea))
+                return
+
+            # Clone a template of the move, resize the original to the first
+            # chunk, and append a resized clone for each remaining chunk.
+            template = ida_hexrays.minsn_t(minsn)
+            lbase, dbase, chunks = source.off, destination.off, partition(minsn.d.size)
+
+            # Resize the assignment to the first chunk, and rebase its operands.
+            (offset, size), rest = chunks[0], chunks[1:]
+            minsn.l.size = minsn.d.size = size
+            source.off, destination.off = lbase + offset, dbase + offset
+
+            # Append the resized clone from the assignment for remaining chunks.
+            previous = minsn
+            for offset, size in rest:
+                clone = ida_hexrays.minsn_t(template)
+                clone.l.size = clone.d.size = size
+                clone.l.l.off, clone.d.l.off = lbase + offset, dbase + offset
+                mblock.insert_into_block(clone, previous)
+                previous = clone
+            return
+
+        # Define a closure for expressing an unrepresentable-width for a stack
+        # variable as a stack reference (INTERR 50708/50757).
+        def reexpress_stack(mop):
+            '''Re-express the stack-based operand specified by `mop` as a stack reference for a variable.'''
+            if not mop:
+                return
+            elif mop.size in representable or mop.size <= 0:
+                return
+            elif mop.t == ida_hexrays.mop_l and mop.l:
+                reference, variable = ida_hexrays.mop_t(), mba.vars[mop.l.idx]
+            else:
+                return
+
+            # If it's a stack-variable, fix its size and set its UDT flag.
+            if variable and variable.is_stk_var():
+                reference._make_stkvar(mba, variable.get_stkoff() + mop.l.off)
+                reference.size = mop.size
+                reference.set_udt(), mop.assign(reference)
+            else:
+                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to re-express an aggregate load or store operand of an unrepresentable width ({:d}) because it is not stack-based.".format('.'.join([__name__, cls.__name__]), cls.address(mba), mop.size))
+            return
+
+        # Now we can iterate through all of the blocks for all of the
+        # instructions and fix each of the errors produced by the decompiler.
+        for id, mblock in cls.blocks(mba):
+            for minsn in cls.block(mba, mblock):
+
+                # (INTERR 51974)
+                # Remove any value-range assertions that we carried across the
+                # graft since the decompiler will add them back anyways.
+                if minsn.iprops & ida_hexrays.IPROP_ASSERT:
+                    mblock.remove_from_block(minsn)
+
+                # (INTERR 50403)
+                # Ensure each call carries an `ida_hexrays.mcallinfo_t` in its
+                # destination operand before attaching any call information.
+                elif minsn.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall}:
+                    if minsn.d and minsn.d.t == ida_hexrays.mop_z:
+                        attach_callinfo(minsn)
+                    continue
+
+                # (INTERR 50708/50757)
+                # An aggregate operand whose width has no scalar or vector
+                # representation (1, 2, 4, 8, 16, 32) becomes an illegal array
+                # lvalue. so, we split it into power-of-2 chunks and re-express
+                # the oversized operand as a stack reference instead.
+                elif minsn.opcode == ida_hexrays.m_mov and minsn.d and minsn.d.size > 0 and minsn.d.size not in representable:
+                    split_move(mblock, minsn)
+                elif minsn.opcode == ida_hexrays.m_ldx:
+                    reexpress_stack(minsn.d)
+                elif minsn.opcode == ida_hexrays.m_stx:
+                    reexpress_stack(minsn.l)
+                continue
+            continue
+
+        # (INTERR 50895)
+        # Last thing to do is to anchor each missed scratch and hoisted variable
+        # to their definition block so that the verifier doesn't bitch about it.
+        for index in range(mba.vars.size()):
+            lvar = mba.vars[index]
+            if 0 <= lvar.defblk < mba.qty:
+                block = lvar.defblk
+            else:
+                block = cls.anchor(mba, index)
+            continue
+
+        # Verify the microcode before the caller does anything sketchy (heh).
+        mba.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
+        result = mba.verify(True)
+
+        if result:
+            error_description = result
+            raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), caller, ", {!r}".format(calls) if calls else '', cls.address(mba), error_description))
+        return mba
 
 class ctree(object):
     """
