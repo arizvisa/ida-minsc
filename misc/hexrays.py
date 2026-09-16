@@ -1256,6 +1256,216 @@ class variables(object):
         location = interface.tinfo.location(width, microarchitecture, *alocinfo)
         return location + delta if isinstance(location, interface.integerish) else location
 
+    class chains(object):
+        """
+        This namespace exposes the decompiler's def-use and use-def dataflow
+        chains for the microcode of an ``ida_hexrays.mba_t``, resolved to the
+        minsc-native identity types. The chains are read directly from the
+        microcode graph without marking the block lists dirty, so the
+        local-variable allocation that the locations rely upon is preserved.
+
+        A location is a plain integer for a variable, a microarchitecture
+        register for a register, or an ``interface.location_t`` for a stack
+        location.
+        """
+
+        def __new__(cls, mba):
+            '''Return the chains of the microcode `mba` collated as a dictionary mapping each block to a list of location and chain pairs.'''
+            mcode, result = code.ready(mba), {}
+            for serial, chain in cls.get(mcode):
+                result.setdefault(serial, []).append((cls.identity(mcode, chain), chain))
+            return result
+
+        @classmethod
+        def apply(cls, mba, callable, *args, **kwds):
+            '''Apply the given `callable` to every def-use and use-def chain of the blocks from the microcode specified by `mba`.'''
+            visitor = chain_visitor_t(callable, *args, **kwds)
+
+            # Take the chains directly when we were given a graph of them.
+            # Otherwise collect both directions from the ready microcode.
+            if isinstance(mba, ida_hexrays.graph_chains_t):
+                mcode, directions = mba, [mba]
+            else:
+                mcode = code.ready(mba)
+                graph, category = code.graph(mcode), ida_hexrays.GC_REGS_AND_STKVARS
+                directions = (Fgraph_get(category) for Fgraph_get in [graph.get_du, graph.get_ud])
+
+            # now we can just dispatch to our visitor to visit all the chains.
+            for direction in directions:
+                direction.acquire()
+                try:
+                    ok = not direction.for_all_chains(visitor, ida_hexrays.GCA_EMPTY | ida_hexrays.GCA_SPEC)
+                finally:
+                    direction.release()
+                if not ok:
+                    break
+                continue
+            return mcode
+
+        @classmethod
+        def get(cls, mba):
+            '''Return each block and chain from both the def-use and use-def chains of the microcode specified by `mba`.'''
+            rows = []
+            cls.apply(mba, lambda serial, chain: rows.append((serial, chain)))
+            return rows
+
+        @classmethod
+        def identity(cls, mba, chain):
+            '''Return the location for the ``ida_hexrays.chain_t`` in `chain` for the microcode specified by `mba`.'''
+            if 0 <= chain.varnum < mba.vars.size():
+                return int(chain.varnum)
+            elif chain.is_reg():
+                return microarchitecture.by_partial(chain.get_reg(), 0, chain.width)
+            elif chain.is_stkoff():
+                fn = interface.function.by(mba.entry_ea)
+                return interface.function.frame_offset(fn, interface.location_t(chain.get_stkoff(), chain.width))
+            return None
+
+        @classmethod
+        def location(cls, mba, item):
+            '''Return the location for the specified `item` from the microcode `mba`.'''
+            if isinstance(item, types.string):
+                iterable = (index for index in range(mba.vars.size()) if mba.vars[index].name == item)
+                return next(iterable, None)
+            elif isinstance(item, ida_hexrays_types.hexrays_varloc_types):
+                identity = variable.identity(variable.get_locator(item))
+                iterable = (index for index in range(mba.vars.size()) if variable.identity(variable.get_locator(mba.vars[index])) == identity)
+                return next(iterable, None)
+            return item
+
+        @classmethod
+        def dependencies(cls, mba):
+            '''Return the variable-dependency graph for the microcode specified by `mba` as a tuple of locations affected and locations required.'''
+            mcode = code.ready(mba)
+
+            # Collect every chain's location together with the memory that it covers.
+            information = []
+            for _, chain in cls.get(mcode):
+                location = cls.identity(mcode, chain)
+                if location is not None:
+                    mlist = ida_hexrays.mlist_t()
+                    chain.append_list(mcode, mlist)
+                    information.append((location, mlist))
+                continue
+
+            # Reduce a memory list to the set of locations whose chains it intersects.
+            def Flocations(mlist):
+                res = {item for item in []}
+                for location, candidate in information:
+                    if mlist.empty():
+                        continue
+                    elif mlist.has_common(candidate):
+                        res.add(location)
+                    continue
+                return res
+
+            # Link each used location to the locations defined by the same instruction.
+            forward, reverse = {}, {}
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                for minsn in code.block(mcode, mblock):
+                    defined = Flocations(snippet.block.defs(mblock, minsn, ida_hexrays.MUST_ACCESS))
+                    for use in Flocations(snippet.block.uses(mblock, minsn)):
+                        definitions = defined - {use}
+                        forward.setdefault(use, {item for item in []}).update(definitions)
+                        for definition in definitions:
+                            reverse.setdefault(definition, {item for item in []}).add(use)
+                        continue
+                    continue
+                continue
+            return forward, reverse
+
+        @classmethod
+        def reaching(cls, mba, location):
+            '''Return the locations reachable for the specified `location` from the microcode specified by `mba`.'''
+            if isinstance(mba, types.dictionary):
+                graph, seed = mba, location
+            else:
+                mcode = code.ready(mba)
+                _, graph = cls.dependencies(mcode)
+                seed = cls.location(mcode, location)
+
+            # Iterate through the the graph for the microcode while looking for
+            # the locations reachable for the given location.
+            seen, queue = {item for item in []}, [seed]
+            while queue:
+                for item in graph.get(queue.pop(), []):
+                    if item not in seen:
+                        seen.add(item), queue.append(item)
+                    continue
+                continue
+            seen.discard(seed)
+            return seen
+
+        @classmethod
+        def overlapping(cls, pairs, location):
+            '''Return a list of tuples for each location whose chain overlaps a chain of the given `location`.'''
+            if not isinstance(pairs, types.list):
+                chains, collection = cls(pairs), []
+                for _, items in chains.items():
+                    for pair in items:
+                        collection.append(pair)
+                    continue
+                pairs = collection
+
+            # Unpack all of the chains from the pairs we were given.
+            subjects = [ chain for candidate, chain in pairs if candidate == location ]
+
+            # Measure how far every other location's chains overlap the requested one.
+            seen, result = {}, []
+            for subject in subjects:
+                for candidate, chain in pairs:
+                    if candidate == location or not subject.overlap(chain):
+                        continue
+
+                    # Take the byte interval covered by the requested chain.
+                    skey = subject.key()
+                    sleft, sright = skey.off, skey.off + subject.width
+
+                    # Take the byte interval covered by the candidate chain.
+                    ckey = chain.key()
+                    cleft, cright = ckey.off, ckey.off + chain.width
+
+                    # Keep the widest overlap that has been seen for the candidate.
+                    left, right = max(sleft, cleft), min(sright, cright)
+                    if candidate not in seen:
+                        seen[candidate] = len(result)
+                        result.append((candidate, right - left))
+                    elif right - left > result[seen[candidate]][1]:
+                        result[seen[candidate]] = (candidate, right - left)
+                    continue
+                continue
+            return result
+
+        @classmethod
+        def enumerate(cls, mba):
+            '''Return a location, memory list, and span of blocks for every chain from the microcode specified by `mba`.'''
+            mcode, result = code.ready(mba), []
+            for _, items in cls(mcode).items():
+                for location, chain in items:
+                    mlist = ida_hexrays.mlist_t()
+                    chain.append_list(mcode, mlist)
+                    result.append((location, mlist, [block for block in chain]))
+                continue
+            return result
+
+        @classmethod
+        def spans(cls, mba):
+            '''Return a dictionary mapping each location to the set of blocks its chains span for the microcode specified by `mba`.'''
+            result, iterable = {}, mba if isinstance(mba, types.list) else cls.enumerate(mba)
+            for location, mlist, blocks in iterable:
+                result.setdefault(location, {item for item in []}).update(blocks)
+            return result
+
+        @classmethod
+        def unique(cls, locations):
+            '''Return the given `locations` de-duplicated while preserving their order.'''
+            seen, result = {item for item in []}, []
+            for location in locations:
+                if location not in seen:
+                    seen.add(location), result.append(location)
+                continue
+            return result
+
     @classmethod
     def address(cls, *args):
         '''Attempt to return the address for the variable identified by the given `args`.'''
