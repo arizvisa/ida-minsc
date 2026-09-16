@@ -1564,6 +1564,267 @@ class variables(object):
         raise exceptions.InvalidTypeOrValueError(u"{:s}.repr({!r}, {!r}) : Unable to render the specified variable using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), func, arg, func.__class__))
 
     @classmethod
+    def requires(cls, function, *variables):
+        '''Return a list of the `variables` from the specified `function` containing each variable and what it is computed from.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        forward, reverse = cls.chains.dependencies(mcode)
+        [iterable] = variables if variables else [range(mcode.vars.size())]
+        if isinstance(iterable, (types.integer, types.string, interface.bounds_t, interface.location_t, ida_hexrays_types.hexrays_varloc_types)):
+            selected = [iterable]
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            selected = sorted(iterable)
+        else:
+            selected = iterable
+
+        # Go through each of the selected seeds and collect the normalized items
+        # that we will be returning to the caller.
+        result = []
+        for seed in selected:
+            locations, reaching = [], cls.chains.reaching(reverse, cls.chains.location(mcode, seed))
+            for item in reaching:
+                locations.append(Flocation(item))
+
+            # If there are any locations, then go ahead and add to our results.
+            location = cls.by(mcode, seed)
+            if locations:
+                result.append((location, locations))
+            continue
+        return result
+
+    @classmethod
+    def affects(cls, function, *variables):
+        '''Return a list of the `variables` from the specified `function` containing each variable and what it affects.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        forward, reverse = cls.chains.dependencies(mcode)
+        [iterable] = variables if variables else [range(mcode.vars.size())]
+        if isinstance(iterable, (types.integer, types.string, interface.bounds_t, interface.location_t, ida_hexrays_types.hexrays_varloc_types)):
+            selected = [iterable]
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            selected = sorted(iterable)
+        else:
+            selected = iterable
+
+        # Go through each of the selected seeds and collect the normalized items
+        # that we will be returning to the caller.
+        result = []
+        for seed in selected:
+            locations, reaching = [], cls.chains.reaching(forward, cls.chains.location(mcode, seed))
+            for item in reaching:
+                locations.append(Flocation(item))
+
+            # If there are any locations, then go ahead and add to our results.
+            location = cls.by(mcode, seed)
+            if locations:
+                result.append((location, locations))
+            continue
+        return result
+
+    @classmethod
+    def aliases(cls, function, *variables):
+        '''Return a list of the `variables` from the specified `function` containing each variable and what it overlaps.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        pairs = [pair for _, items in cls.chains(mcode).items() for pair in items]
+        [iterable] = variables if variables else [range(mcode.vars.size())]
+        if isinstance(iterable, (types.integer, types.string, interface.bounds_t, interface.location_t, ida_hexrays_types.hexrays_varloc_types)):
+            selected = [iterable]
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            selected = sorted(iterable)
+        else:
+            selected = iterable
+
+        # Go through each of the selected seeds and collect the normalized items
+        # that we will be returning to the caller.
+        result = []
+        for seed in selected:
+            locations, overlapping = [], cls.chains.overlapping(pairs, cls.chains.location(mcode, seed))
+            for item, width in overlapping:
+                locations.append((Flocation(item), width))
+            location = cls.by(mcode, seed)
+            if locations:
+                result.append((location, locations))
+            continue
+        return result
+
+    @classmethod
+    def dead(cls, function, *blocks):
+        '''Return a list of blocks from the specified `blocks` and the locations that are dead from the specified `function`.'''
+        mcode, Fblock = cls.ready(function), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        information = cls.chains.enumerate(mcode)
+        [iterable] = blocks if blocks else [range(mcode.qty)]
+        if isinstance(iterable, (types.integer, ida_hexrays_types.mblock_t, interface.bounds_t, interface.location_t)):
+            ordered = map(Fblock, [iterable])
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            ordered = sorted(map(Fblock, iterable))
+        else:
+            ordered = map(Fblock, iterable)
+
+        # Now we can iterate through and collect all of the locations that are
+        # dead for the blocks that are selected.
+        result = {}
+        for block in ordered:
+            mblock = mcode.get_mblock(block)
+            dead = snippet.block.dead(mblock)
+            iterable = ((location, mlist) for location, mlist, _ in information if not dead.empty())
+            selected = (location for location, mlist in iterable if dead.has_common(mlist))
+            locations = cls.chains.unique(selected)
+            if locations:
+                result[block] = [Flocation(item) for item in locations]
+            continue
+        return result
+
+    @classmethod
+    def live(cls, function, *blocks):
+        '''Return a list of blocks from the specified `blocks` and the locations that are live from the specified `function`.'''
+        mcode, Fblock = cls.ready(function), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        information = cls.chains.enumerate(mcode)
+        [iterable] = blocks if blocks else [range(mcode.qty)]
+        if isinstance(iterable, (types.integer, ida_hexrays_types.mblock_t, interface.bounds_t, interface.location_t)):
+            ordered = map(Fblock, [iterable])
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            ordered = sorted(map(Fblock, iterable))
+        else:
+            ordered = map(Fblock, iterable)
+
+        # Now we can iterate through all of the selected blocks to gather the
+        # locations that are alive for each of them.
+        result = {}
+        for block in ordered:
+            mblock = mcode.get_mblock(block)
+            dead = snippet.block.dead(mblock)
+            iterable = ((location, span) for location, _, span in information) # if block in span and any(predecessor < block for predecessor in span))
+            filtered = ((location, span) for location, span in iterable if block in span)
+            selected = (location for location, span in filtered if any(predecessor < block for predecessor in span))
+            locations = cls.chains.unique(selected)
+            if locations:
+                result[block] = [Flocation(item) for item in locations]
+            continue
+        return result
+
+    @classmethod
+    def origin(cls, function, *variables):
+        '''Return a list of locations and immediate sources for each of the `variables` from the specified `function`.'''
+        mcode = code.ready(function)
+        forward, reverse = cls.chains.dependencies(mcode)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        [iterable] = variables if variables else [range(mcode.vars.size())]
+        if isinstance(iterable, (types.integer, types.string, interface.bounds_t, interface.location_t, ida_hexrays_types.hexrays_varloc_types)):
+            selected = [iterable]
+        elif isinstance(iterable, (types.unordered, types.dictionary)):
+            selected = sorted(iterable)
+        else:
+            selected = iterable
+
+        # Use the selection to get the immediate source for the given variables.
+        result, empty = [], {item for item in []}
+        for seed in selected:
+            location = cls.chains.location(mcode, seed)
+            sources = reverse.get(location, empty)
+            locations = [Flocation(item) for item in sources - {location}]
+            if locations:
+                result.append((cls.by(mcode, seed), locations))
+            continue
+        return result
+
+    @classmethod
+    def results(cls, function):
+        '''Return a list of locations and callsite address for each variable in the specified `function` that stores a result.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        information = cls.chains.enumerate(mcode)
+        seen, result = {item for item in []}, []
+        for mblock, index, minsn in snippet.calls(mcode):
+            iterable = (mop.f.return_regs for mop in [minsn.l, minsn.r, minsn.d] if mop and mop.t == ida_hexrays.mop_f)
+            returned = next(iterable, None)
+            if not returned:
+                continue
+            elif returned.empty():
+                continue
+
+            call = processors.hexrays.instruction.callee(minsn)
+            ea = None if call == idaapi.BADADDR else call
+            for location, mlist, span in information:
+                if returned.has_common(mlist) and (location, ea) not in seen:
+                    seen.add((location, ea)), result.append((Flocation(location), ea))
+                continue
+            continue
+        return result
+
+    @classmethod
+    def arguments(cls, function):
+        '''Return a list of locations and callsite address for each variable in the specified `function` that is used as an argument to a called function.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        seen, result = {item for item in []}, []
+        for mblock, index, minsn in snippet.calls(mcode):
+            call = processors.hexrays.instruction.callee(minsn)
+            ea = None if call == idaapi.BADADDR else call
+            for argument in processors.hexrays.instruction.arguments(minsn):
+                location = processors.hexrays.operand.chain_location(mcode, argument)
+                if location and (location, ea) not in seen:
+                    seen.add((location, ea)), result.append((Flocation(location), ea))
+                continue
+            continue
+        return result
+
+    @classmethod
+    def selectors(cls, function):
+        '''Return the variable indices used in a branch condition for the specified `function`.'''
+        mcode = code.ready(function)
+        roles = snippet.roles(mcode)
+        return [ cls.by(mcode, index) for index in sorted(roles) if 'condition' in roles[index] ]
+
+    @classmethod
+    def addressed(cls, function):
+        '''Return the locations whose address is taken within the specified `function`.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+
+        # Define a closure for collecting all of the microoperand locations.
+        locations = []
+        def collect(mop):
+            location = None
+            if mop.t == ida_hexrays.mop_a and mop.a:
+                location = processors.hexrays.operand.chain_location(mcode, mop.a)
+            location and locations.append(location)
+
+        # Apply the specified callable to collect all of the locations.
+        for serial, mblock in snippet.blocks(mcode):
+            snippet.block.apply_operands(mblock, collect)
+        return [Flocation(item) for item in cls.chains.unique(locations)]
+
+    @classmethod
+    def inducers(cls, function):
+        '''Return the locations of all the loop induction-variable candidates from the specified function.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+        dominators = snippet.blocks.dominators(mcode)
+
+        # First gather tall of the backedges from the microblocks.
+        backedges = []
+        for block, mblock in snippet.blocks(mcode):
+            dominating = dominators.get(block, {block for block in []})
+            for successor in mblock.succset:
+                if successor in dominating:
+                    backedges.append((block, successor))
+                continue
+            continue
+
+        # Now we can iterate through all the chains extracting the inducers.
+        locations = []
+        for location, mlist, span in cls.chains.enumerate(mcode):
+            extent = {block for block in span}
+            iterable = (tail in extent and header in extent for tail, header in backedges)
+            if len(extent) > 1 and any(iterable):
+                locations.append(location)
+            continue
+        return [Flocation(item) for item in cls.chains.unique(locations)]
+
+    @classmethod
     def index(cls, func, locator):
         '''Return the index of the specified `variable` into the vector of variables from the function `func`.'''
         owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
