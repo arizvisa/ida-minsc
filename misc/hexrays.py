@@ -1818,6 +1818,189 @@ class variable(object):
         return ea
 
     @classmethod
+    def requires(cls, function, variable):
+        '''Return the locations that the `variable` from the specified `function` is computed from.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        return [Flocation(item) for item in variables.chains.reaching(mcode, variable)]
+
+    @classmethod
+    def affects(cls, function, variable):
+        '''Return the locations that are affected by the `variable` from the specified `function`.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        forward, reverse = variables.chains.dependencies(mcode)
+        return [Flocation(item) for item in variables.chains.reaching(forward, variables.chains.location(mcode, variable))]
+
+    @classmethod
+    def aliases(cls, function, variable):
+        '''Return a list of locations whose storage overlaps the `variable` from the specified `function`.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        location = variables.chains.location(mcode, variable)
+        return [(Flocation(item), width) for item, width in variables.chains.overlapping(mcode, location)]
+
+    @classmethod
+    def live(cls, function, variable):
+        '''Return the indices of the blocks from the specified `function` where the given `variable` is live.'''
+        mcode, empty = code.ready(function), {item for item in []}
+        location = variables.chains.location(mcode, variable)
+        spans = variables.chains.spans(mcode)
+        res = spans.get(location, empty)
+        return sorted(res)
+
+    @classmethod
+    def origin(cls, function, variable):
+        '''Return the locations that are immediately required by the `variable` from the specified `function`.'''
+        mcode, empty = code.ready(function), {item for item in []}
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        forward, reverse = variables.chains.dependencies(mcode)
+        location = variables.chains.location(mcode, variable)
+        return [Flocation(item) for item in reverse.get(location, empty) - {location}]
+
+    @classmethod
+    def upstream(cls, function, variable, coordinate):
+        '''Return a list of coordinates and locations for the defining sites of the `variable` reaching the given `coordinate` in the specified `function`.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        location = variables.chains.location(mcode, variable)
+
+        # Gather the memory covered by every dataflow chain that belongs to
+        # the chosen variable into a single list to test for intersections.
+        mlist = ida_hexrays.mlist_t()
+        for candidate, chain_mlist, span in variables.chains.enumerate(mcode):
+            if candidate == location:
+                mlist.add(chain_mlist)
+            continue
+
+        # Give up when the variable has no chains to follow. Otherwise resolve
+        # the requested point into a block serial and an instruction index.
+        if mlist.empty():
+            return []
+        elif isinstance(coordinate, tuple):
+            block, index = coordinate
+        else:
+            block, index = coordinate, -1
+
+        # Group every instruction of the function underneath the serial of the
+        # block that contains it, preserving their order for scanning.
+        table = {}
+        for mblock, position, minsn in snippet.instructions(mcode):
+            points = table.setdefault(mblock.serial, [])
+            points.append((position, minsn))
+
+        # Search a single block, from its last instruction backwards, for the
+        # nearest definition of the variable that precedes the given point.
+        result, sites = [], {item for item in []}
+        def firstdefinition(block, until):
+            entries = table.get(block, [])
+            for position in range(len(entries))[::-1]:
+                index, minsn = entries[position]
+                if isinstance(until, types.integer) and index >= until:
+                    continue
+                elif not snippet.block.defs(mcode.get_mblock(block), minsn, ida_hexrays.MUST_ACCESS).has_common(mlist):
+                    continue
+                elif (block, index) not in sites:
+                    sites.add((block, index))
+                    result.append(((block, index), location))
+                return True
+            return False
+
+        # Look for the first definition at the requested point.
+        queue, visited = [], {item for item in []}
+        if not firstdefinition(block, index):
+            queue.extend(snippet.blocks.predecessors(mcode, block))
+
+        # Walk outward through the queued predecessor blocks one at a time,
+        while queue:
+            block = queue.pop()
+            if block in visited:
+                continue
+
+            # Mark the block as examined. When it holds no definition of the
+            # variable, queue its own predecessors so the walk keeps climbing.
+            visited.add(block)
+            if not firstdefinition(block, None):
+                queue.extend(snippet.blocks.predecessors(mcode, block))
+            continue
+        return [point for point, where in result]
+
+    @classmethod
+    def downstream(cls, function, variable, coordinate):
+        '''Return a list of coordinates and locations for the usage sites of the `variable` that are reached from the given `coordinate` in the specified `function`.'''
+        mcode = code.ready(function)
+        Flocation = lambda item: variables.by(mcode, item) if isinstance(item, types.integer) else item
+        location = variables.chains.location(mcode, variable)
+
+        # Gather the memory covered by every dataflow chain that belongs to
+        # the chosen variable into a single list to test for intersections.
+        mlist = ida_hexrays.mlist_t()
+        for candidate, chain_mlist, span in variables.chains.enumerate(mcode):
+            if candidate == location:
+                mlist.add(chain_mlist)
+            continue
+
+        # Give up when the variable has no chains to follow. Otherwise resolve
+        # the requested point into a block serial and an instruction index.
+        if mlist.empty():
+            return []
+        elif isinstance(coordinate, tuple):
+            block, index = coordinate
+        else:
+            block, index = coordinate, -1
+
+        # Group every instruction of the function underneath the serial of the
+        # block that contains it, preserving their order for scanning.
+        table = {}
+        for mblock, position, minsn in snippet.instructions(mcode):
+            points = table.setdefault(mblock.serial, [])
+            points.append((position, minsn))
+
+        # Scan a block forward from the given point, recording every available
+        # instruction that uses the variable and is reporting a redefinition.
+        result, sites = [], {item for item in []}
+        def collect(block, after):
+            mblock = mcode.get_mblock(block)
+            for index, minsn in table.get(block, []):
+                if isinstance(after, types.integer) and index <= after:
+                    continue
+
+                # Fetch the memory that this instruction reads together with the
+                # memory that it is guaranteed to overwrite.
+                uses = snippet.block.uses(mblock, minsn)
+                defs = snippet.block.defs(mblock, minsn, ida_hexrays.MUST_ACCESS)
+
+                # Record a use site the first time this instruction actually
+                # reads the variable and the coordinate has not been seen yet.
+                if uses.has_common(mlist) and (block, index) not in sites:
+                    sites.add((block, index))
+                    result.append(((block, index), location))
+
+                # Stop following once the instruction redefines the variable.
+                if defs.has_common(mlist):
+                    return True
+                continue
+            return False
+
+        # Record the uses at the requested point first.
+        queue, visited = [], {item for item in []}
+        if not collect(block, index):
+            queue.extend(snippet.blocks.successors(mcode, block))
+
+        # Walk outward through the queued successor blocks one at a time.
+        while queue:
+            block = queue.pop()
+            if block in visited:
+                continue
+
+            # Mark the block as examined and queue its own successors.
+            visited.add(block)
+            if not collect(block, None):
+                queue.extend(snippet.blocks.successors(mcode, block))
+            continue
+        return [point for point, where in result]
+
+    @classmethod
     def get_storage(cls, locator, size):
         '''Return the storage location of the variable described by the given `locator` and `size`.'''
         ea = locator.defea
