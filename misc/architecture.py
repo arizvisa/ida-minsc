@@ -183,7 +183,7 @@ class architecture_t(object):
     @classmethod
     def __get_dtype_by_size__(cls, type, bits):
         '''Return the disassembler data type (``idaapi.dt_*``) for the specified number of `bits` and `type`.'''
-        dtype_size, dtype_by_size = (idaapi.get_dtyp_size(op.dtyp), internal.utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int)) if idaapi.__version__ < 7.0 else (idaapi.get_dtype_size, idaapi.get_dtype_by_size)
+        dtype_size, dtype_by_size = (idaapi.get_dtyp_size(op.dtyp), utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int)) if idaapi.__version__ < 7.0 else (idaapi.get_dtype_size, idaapi.get_dtype_by_size)
 
         # normally we'd just use get_dtype_by_size to map the size to its dtype, but this is
         # actually borked in the disassembler for both tbyte and packreal (10 bytes each). So,
@@ -213,8 +213,8 @@ class architecture_t(object):
 
         # check if the key has already been registered in the cache.
         if (key, dtype) in self.__cache__ or key in self.__cache__:
-            cls, realname_description = self.__class__, '' if idaname is None else " for \"{:s}\"".format(internal.utils.string.escape(idaname, '"')) if isinstance(idaname, internal.types.string) else " ({:d})".format(idaname)
-            raise internal.exceptions.DuplicateItemError(u"{:s}.new({!r}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, idaname, ", {:s}".format(internal.utils.string.kwargs(kwargs)) if kwargs else '', internal.utils.string.escape(name, '"'), realname_description, dtype))
+            cls, realname_description = self.__class__, '' if idaname is None else " for \"{:s}\"".format(utils.string.escape(idaname, '"')) if isinstance(idaname, internal.types.string) else " ({:d})".format(idaname)
+            raise internal.exceptions.DuplicateItemError(u"{:s}.new({!r}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # now we can come up with the namespace and create the register.
         namespace = {key : value for key, value in interface.register_t.__dict__.items()}
@@ -247,8 +247,8 @@ class architecture_t(object):
         # confirm that the key hasn't already beeen used to register something else.
         key = name if idaname is None else idaname
         if (key, dtype) in self.__cache__:
-            cls, realname_description = self.__class__, '' if idaname is None else " for \"{:s}\"".format(internal.utils.string.escape(idaname, '"')) if isinstance(idaname, internal.types.string) else " ({:d})".format(idaname)
-            raise internal.exceptions.DuplicateItemError(u"{:s}.child({!s}, {!r}, {:d}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), parent, name, position, bits, idaname, ", {:s}".format(internal.utils.string.kwargs(kwargs)) if kwargs else '', internal.utils.string.escape(name, '"'), realname_description, dtype))
+            cls, realname_description = self.__class__, '' if idaname is None else " for \"{:s}\"".format(utils.string.escape(idaname, '"')) if isinstance(idaname, internal.types.string) else " ({:d})".format(idaname)
+            raise internal.exceptions.DuplicateItemError(u"{:s}.child({!s}, {!r}, {:d}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), parent, name, position, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # populate the namespace for the child register, and then use it.
         namespace = {key : value for key, value in interface.register_t.__dict__.items() }
@@ -291,7 +291,7 @@ class architecture_t(object):
         key = name if idaname is None else idaname
         if (key, dtype) in self.__cache__ or key in self.__cache__:
             cls = self.__class__
-            raise internal.exceptions.DuplicateItemError(u"{:s}.pseudo({!r}, {:d}, {!s}{:s}) : Unable to create the \"{:s}\" pseudo-register with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, pseudo_t, ", {:s}".format(internal.utils.string.kwargs(kwargs)) if kwargs else '', internal.utils.string.escape(name, '"'), dtype))
+            raise internal.exceptions.DuplicateItemError(u"{:s}.pseudo({!r}, {:d}, {!s}{:s}) : Unable to create the \"{:s}\" pseudo-register with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, pseudo_t, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), dtype))
 
         # prepare the register's namespace for attachment.
         namespace = {key : value for key, value in pseudo_t.__dict__.items() }
@@ -334,9 +334,9 @@ class architecture_t(object):
 
         # If it's not a temporary register, or has children, then abort.
         if selected not in self.__temporary__:
-            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it was not added as a temporary register.".format('.'.join([cls.__module__, cls.__name__]), register, internal.utils.string.escape(selected.name, '"')))
+            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it was not added as a temporary register.".format('.'.join([cls.__module__, cls.__name__]), register, utils.string.escape(selected.name, '"')))
         elif selected.__children__:
-            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it still has {:d} child register{:s} that depend on it.".format('.'.join([cls.__module__, cls.__name__]), register, internal.utils.string.escape(selected.name, '"'), len(selected.__children__), '' if len(selected.__children__) == 1 else 's'))
+            raise internal.exceptions.InvalidParameterError(u"{:s}.remove({!r}) : Refusing to remove the register \"{:s}\" as it still has {:d} child register{:s} that depend on it.".format('.'.join([cls.__module__, cls.__name__]), register, utils.string.escape(selected.name, '"'), len(selected.__children__), '' if len(selected.__children__) == 1 else 's'))
 
         # If the selected is a child, then detach it from its parent.
         parent = selected.__parent__
@@ -551,16 +551,16 @@ class architecture_t(object):
 
         # If the selected bits are less than requested, then climb the parents.
         elif selected.bits < bits:
-            parent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
+            parent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
             while selected and selected.bits < bits:
                 iterable = parent(selected)
                 selected = next(iterable, None)
             return True if selected and selected.bits == bits else False
 
         # Otherwise descend through the children until we find one specifically.
-        Fchilditems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        Ffirsttype = internal.utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter)
-        Ffirstchild = internal.utils.fcompose(Fchilditems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter)
+        Fchilditems = utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
+        Ffirsttype = utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter)
+        Ffirstchild = utils.fcompose(Fchilditems, functools.partial(sorted, key=utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter)
         while selected and selected.bits > bits:
             iterable = Ffirstchild(selected)
             selected = next(iterable, None)
@@ -576,7 +576,7 @@ class architecture_t(object):
 
     def promote(self, register, bits=None):
         '''Promote the specified `register` to its next larger size as specified by `bits`.'''
-        Fparent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
+        Fparent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -609,9 +609,9 @@ class architecture_t(object):
 
     def demote(self, register, bits=None, type=None):
         '''Demote the specified `register` to its next smaller size as specified by `bits`.'''
-        Fchilditems = internal.utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        Ffirsttype = internal.utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter, next, operator.itemgetter(1))
-        Ffirstchild = internal.utils.fcompose(Fchilditems, functools.partial(sorted, key=internal.utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter, next, operator.itemgetter(1))
+        Fchilditems = utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
+        Ffirsttype = utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter, next, operator.itemgetter(1))
+        Ffirstchild = utils.fcompose(Fchilditems, functools.partial(sorted, key=utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter, next, operator.itemgetter(1))
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -663,7 +663,7 @@ class architecture_t(object):
 
     def full(self, register):
         '''Return the register that is responsible for containing the specified `register`.'''
-        Fparent = internal.utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
+        Fparent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -738,7 +738,7 @@ else:
         @utils.multicase(bitset=types.ordered)
         def by_rlist(self, bitset):
             '''Yield each register (partial and complete) that is represented by the indices specified in `bitset`.'''
-            dtype_by_size = internal.utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
+            dtype_by_size = utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
             byteset = [item for item in bitset]
 
             # iterate through all of our contiguous points in the interval.
