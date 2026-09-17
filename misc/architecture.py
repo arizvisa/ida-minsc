@@ -913,7 +913,7 @@ else:
                     return getattr(self.__register__, res)
                 return self.by_name(res)
             raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_index({!r}) : Unable to find a microregister for the specified index ({!r}).".format('.'.join([cls.__module__, cls.__name__]), index, index))
-        byindex = internal.utils.alias(by_index)
+        byindex = utils.alias(by_index)
 
         def by_indextype(self, index, dtype):
             '''Return the (complete) microregister for the given `index` and `dtype`.'''
@@ -923,11 +923,11 @@ else:
                     return getattr(self.__register__, name)
                 return self.by_name(name)
             raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({!r}, {:d}) : Unable to find a microregister for the specified index ({!r}) and dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, dtype))
-        byindextype = internal.utils.alias(by_indextype)
+        byindextype = utils.alias(by_indextype)
 
         def by_indexsize(self, index, size):
             '''Return the (complete or partial) microregister for the given `index` and `size`.'''
-            dtype_by_size = internal.utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
+            dtype_by_size = utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
             dtype = dtype_by_size(size)
 
             # if the register exists in the cache, then we can return the whole thing.
@@ -936,7 +936,7 @@ else:
 
             # otherwise, this is a part of a uregister and we need to return that.
             return self.by_partial(index, size)
-        byindexsize = internal.utils.alias(by_indexsize)
+        byindexsize = utils.alias(by_indexsize)
 
         def __init__(self, architecture, **cache):
             self.__owner__ = owner = architecture
@@ -1316,7 +1316,7 @@ else:
         @utils.multicase(register=interface.register_t, size=types.integer)
         def by(self, register, size):
             '''Return the (complete) microregister for the specified `size` based on the given `register`.'''
-            dtype_by_size = internal.utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
+            dtype_by_size = utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
             dtype = dtype_by_size(size)
 
             if isinstance(register.realname, types.string):
