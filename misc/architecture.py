@@ -912,7 +912,7 @@ else:
                 if hasattr(self.__register__, res):
                     return getattr(self.__register__, res)
                 return self.by_name(res)
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_index({!r}) : Unable to find a microregister for the specified index ({!r}).".format('.'.join([cls.__module__, cls.__name__]), index, index))
+            raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by_index({!r}) : Unable to find a microregister for the specified index ({!r}).".format('.'.join([cls.__module__, cls.__name__]), index, index))
         byindex = utils.alias(by_index)
 
         def by_indextype(self, index, dtype):
@@ -1317,7 +1317,7 @@ else:
         def by(self, register, size):
             '''Return the (complete) microregister for the specified `size` based on the given `register`.'''
             dtype_by_size = utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
-            dtype = dtype_by_size(size)
+            cls, dtype = self.__class__, register.dtype if size == register.size else dtype_by_size(size)
 
             if isinstance(register.realname, types.string):
                 realname = ida_hexrays.reg2mreg(register.id)
@@ -1326,13 +1326,17 @@ else:
             # If we were given a uarchitecture register, then just scale it up
             # according to whatever the requested size is.
             elif isinstance(register.realname, types.integer):
+                if getattr(register, 'architecture', None) is self and size == register.size:
+                    return register
+                ridx = ida_hexrays.mreg2reg(register.id, size)
                 if hasattr(ida_hexrays, 'is_kreg') and ida_hexrays.is_kreg(register.id):
                     return self.by_indextype(register.id, dtype)
-                ridx = ida_hexrays.mreg2reg(register.id, size)
-                realname = idaapi.ph.regnames[ridx]
-                basereg = self.by_name(realname)
-                realname = basereg.id
-                return self.by_indextype(realname, dtype)
+                elif self.has_indextype(register.id, dtype):
+                    return self.by_indextype(register.id, dtype)
+                elif ridx < 0:
+                    raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) for the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
+                base = self.by_name(idaapi.ph.regnames[ridx])
+                return self.by_indextype(base.id, dtype)
 
             # If we're too small, then promote it as far as we can.
             elif register.size < size:
@@ -1344,8 +1348,7 @@ else:
                 return register
 
             # Otherwise we couldn't find a matching register. So throw it up.
-            cls = self.__class__
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
+            raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
 
         def add(self, index, bits, name=None, **kwargs):
             '''Add a temporary microregister for the specified `index` with the given `name` and `bits` to the architecture.'''
