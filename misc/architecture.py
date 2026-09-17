@@ -1723,7 +1723,7 @@ class operands(object):
             return fn
         return registered_decoder
 
-    __call__ = internal.utils.alias(define, 'operands')
+    __call__ = utils.alias(define, 'operands')
 
     def lookup(self, type, processor=None):
         '''Lookup the operand decoder and type for a specific `type` and `processor`.'''
@@ -1777,7 +1777,7 @@ class processors(object):
             self.cache.setdefault(processor, []).insert(0, callable)
         return registered_architecture
 
-    __call__ = internal.utils.alias(register, 'processors')
+    __call__ = utils.alias(register, 'processors')
 
     def unregister(self, processor):
         '''Unregister the callable at the end of the queue for the specified `processor`.'''
@@ -1791,7 +1791,7 @@ class processors(object):
         for callable in self.cache.get(processor, []):
             res = callable(processor)
             if res:
-                description = internal.utils.pycompat.function.documentation(callable)
+                description = utils.pycompat.function.documentation(callable)
                 return res, description
             continue
         return
