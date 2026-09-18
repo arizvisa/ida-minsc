@@ -8417,7 +8417,7 @@ class structure_t(object):
 
         # then its name...which we need to check since we wouldn't be able to parse it.
         originalname = naming.get(sptr) or ''
-        validname = internal.declaration.unmangled.parsable(originalname)
+        validname = internal.declaration.mangled.parsable(originalname)
         if originalname != validname:
             logging.warning(u"{:s}({:#x}) : Structure name \"{:s}\" will not be parsable by the disassembler and could be changed to \"{:s}\" during deserialization.".format('.'.join([__name__, cls.__name__]), self.id, utils.string.escape(originalname, '"'), utils.string.escape(validname, '"')))
         name = originalname if originalname == validname else (originalname, validname)
@@ -9070,7 +9070,7 @@ class member_t(object):
 
         # grab its parent name along with its name and a parsable name.
         parentname, name = fullname.split('.', 1)
-        validname = internal.declaration.unmangled.parsable(parentname)
+        validname = internal.declaration.mangled.parsable(parentname)
 
         # now we need to check if the parent name is parsable, because if it isn't
         # then we need to pack both the original and valid name for the parent.
@@ -10646,9 +10646,8 @@ class members_t(object):
     ## Serialization
     def __getstate__(self):
         owner, items = self.owner, [self[idx] for idx in range(len(self))]
-
         originalname = naming.get(owner.ptr) or ''
-        validname = internal.declaration.unmangled.parsable(originalname)
+        validname = internal.declaration.mangled.parsable(originalname)
         name = originalname if originalname == validname else (originalname, validname)
         parent = owner.ptr.props, name
 
