@@ -4042,6 +4042,23 @@ class name(object):
     # regular expressions for different parts of the name.
     __regex_bare_function__ = re.compile(r'^(?:_|@)?[^@]+@@?\d+$')
 
+    # suffixes to strip that are appended after a mangled name.
+    __suffixes__ = [
+        'part',
+        'cold',
+        'isra',
+        'constprop',
+        'lto_priv',
+        'llvm',
+        '__uniq',
+        'hot',
+        'clone'
+    ]
+
+    # suffixes that the disassembler appends to the name of a slot that refers
+    # to a symbol, such as the entry for an import in the global offset table.
+    __slot_suffixes__ = ['_ptr', '_tlsind']
+
     # Itanium operator table.
     __operator_itanium__ = {
         'nw': 'operator new',
@@ -4553,12 +4570,33 @@ class name(object):
                 continue
             continue
 
-        # strip the numeric suffix added by the disassembler to make it unique.
+        # strip the numeric suffix added by the disassembler to make it unique,
+        # unless it is consumed by the encoding of an itanium-mangled name.
         trimmed = string.rstrip('0123456789')
-        if trimmed == string:
-            return string
-        elif trimmed[-1:] == '_':
-            return trimmed[:-1]
+        if trimmed != string and trimmed[-1:] == '_':
+            itanium = string.startswith(('_Z', '__Z'))
+            consumed = itanium and cls.__skip_itanium_mangled(string, len(trimmed) - 1) == len(string)
+            string = string if consumed else trimmed[:-1]
+
+        # strip the suffix that the disassembler adds to name the slot of a
+        # symbol, unless it is consumed by the encoding of an itanium name.
+        slot = next((suffix for suffix in cls.__slot_suffixes__ if string.endswith(suffix)), '')
+        if slot and string.startswith(('_Z', '__Z')):
+            consumed = cls.__skip_itanium_mangled(string, len(string) - len(slot)) == len(string)
+            string = string if consumed else string[:-len(slot)]
+
+        # if we're processing an itanium-mangled name, there's a chance that it
+        # has a vendor suffix that we need to strip to get at the mangled name.
+        if string.startswith(('_Z', '__Z')):
+            changed = True
+            while changed and '.' in string:
+                changed = False
+                head, separator, suffix = string.rpartition('.')
+                if not head:
+                    continue
+                elif suffix in cls.__suffixes__ or suffix.isdigit():
+                    string, changed = head, True
+                continue
         return string
 
     @classmethod
