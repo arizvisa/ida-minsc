@@ -11746,10 +11746,16 @@ class register_t(symbol_t):
         # otherwise we need to look in our register index for the name.
         res = idaapi.ph.regnames
         try:
-            return res.index(self.realname or self.name)
+            index = res.index(self.realname or self.name)   # FIXME: this should be an O(1) lookup...
         except ValueError:
-            pass
-        return -1
+            return -1
+
+        # check the architecture to see if we're using the disassembler
+        # architecture or the decompiler microarchitecture.
+        architecture = getattr(self, 'architecture', None)
+        if hasattr(architecture, 'by_rlist') and hasattr(idaapi, 'reg2mreg'):
+            return idaapi.reg2mreg(index)
+        return index
 
     @property
     def name(self):
