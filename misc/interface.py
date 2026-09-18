@@ -11899,6 +11899,49 @@ class register_t(symbol_t):
     def __reduce__(self):
         return '.'.join(['architecture', 'register', self.__name__.replace('.', '_')])
 
+class uregister_t(register_t):
+    """
+    An object representing a temporary (synthetic) register that is scoped to
+    the decompiler microcode at a specific maturity. This is necessary because a
+    temporary register's relationships and width only hold meaning within the
+    microcode that produced it. Thus we need to preserve its scope that it can
+    remain queryable and consistent even after its microcode has been freed or
+    regenerated..
+    """
+
+    __scope__ = idaapi.BADADDR, idaapi.MMAT_ZERO
+    __reserved__ = 0
+
+    @property
+    def scope(self):
+        '''Return the address and maturify for the scope that owns this register.'''
+        return self.__scope__
+
+    @property
+    def reserved(self):
+        '''Return the reserved allocation size that this register was created with.'''
+        return self.__reserved__
+
+    def __hash__(self):
+        identity = self.name if self.realname is None else self.realname
+        items = self.__scope__, identity, self.dtype, self.position, self.size
+        return hash(items)
+
+    def __description__(self):
+        '''Return a short description of the current register using its class and name.'''
+        cls = uregister_t
+        return "{:s}<{:s}>".format(cls.__name__, self.name)
+
+    def __repr__(self):
+        '''Return the register formatted as an instance of an object, including its scope and reserved width.'''
+        cls, iterable = self.__class__, (name for name in dir(idaapi) if name.startswith('dt_') and getattr(idaapi, name) == self.dtype)
+        dt, scope_description = next(iterable, 'unknown'), "{:#x}:{:d}".format(*self.__scope__)
+        if self.__scope__ == cls.__scope__ and self.__reserved__:
+            return "<class '{:s}' index={:d} dtype={:s} name='{!s}' position={:d}{:+d} reserved={:d}>".format(cls.__name__, self.id, dt, internal.utils.string.escape(self.name, '\''), self.position, self.bits, self.__reserved__)
+        elif self.__scope__ == cls.__scope__:
+            return "<class '{:s}' index={:d} dtype={:s} name='{!s}' position={:d}{:+d}>".format(cls.__name__, self.id, dt, internal.utils.string.escape(self.name, '\''), self.position, self.bits)
+        return "<class '{:s}' index={:d} dtype={:s} name='{!s}' position={:d}{:+d} scope={!s} reserved={:d}>".format(cls.__name__, self.id, dt, internal.utils.string.escape(self.name, '\''), self.position, self.bits, scope_description, self.__reserved__)
+
 class instruction(object):
     """
     This namespace provides some basic utilities to extract an instruction
