@@ -402,7 +402,10 @@ class architecture_t(object):
 
     def by_indexsize(self, index, size):
         '''Return a register from the given architecture by its `index` and `size`.'''
-        ptype = self.by_index(index).__ptype__
+        register = self.by_index(index)
+        ptype = register.__ptype__
+        if size == register.size:
+            return self.by_indextype(index, register.dtype)
         dtype = self.__get_dtype_by_size__(ptype, 8 * size)
         return self.by_indextype(index, dtype)
     byindexsize = utils.alias(by_indexsize)
