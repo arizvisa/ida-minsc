@@ -491,6 +491,20 @@ class architecture_t(object):
         cls = self.__class__
         raise internal.exceptions.RegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
 
+    @classmethod
+    def __climb_parent(cls, register):
+        iterable = [register.__parent__]
+        ordered = [parent for parent in iterable if parent is not None]
+        return ordered
+
+    @classmethod
+    def __descend_children(cls, register):
+        iterable = register.__children__.items()
+        unpacked = ((key, value, value.__position__, value.__position__ + value.bits, value.bits) for key, value in iterable)
+        filtered = ((key, value) for key, value, left, right, bits in unpacked if 0 <= left and right <= register.bits and bits < register.bits)
+        ordered = sorted((value for _, value in filtered), key=operator.attrgetter('__position__'))
+        return ordered
+
     @utils.multicase(name=types.string)
     def has(self, name):
         '''Return true if a register with the given `name` exists within the architecture.'''
@@ -554,20 +568,15 @@ class architecture_t(object):
 
         # If the selected bits are less than requested, then climb the parents.
         elif selected.bits < bits:
-            parent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
             while selected and selected.bits < bits:
-                iterable = parent(selected)
+                iterable = iter(self.__climb_parent(selected))
                 selected = next(iterable, None)
             return True if selected and selected.bits == bits else False
 
         # Otherwise descend through the children until we find one specifically.
-        Fchilditems = utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        Ffirsttype = utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter)
-        Ffirstchild = utils.fcompose(Fchilditems, functools.partial(sorted, key=utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter)
         while selected and selected.bits > bits:
-            iterable = Ffirstchild(selected)
+            iterable = iter(self.__descend_children(selected))
             selected = next(iterable, None)
-            selected = selected[1] if selected else None
         return True if selected and selected.bits == bits else False
 
     def has_indextype(self, index, dtype):
@@ -579,7 +588,6 @@ class architecture_t(object):
 
     def promote(self, register, bits=None):
         '''Promote the specified `register` to its next larger size as specified by `bits`.'''
-        Fparent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter, next)
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -595,12 +603,13 @@ class architecture_t(object):
 
         # Go ahead and try to promote the selected register to the given bits.
         try:
+            iterable = iter(self.__climb_parent(selected))
             if bits is None:
-                parent = Fparent(selected)
+                parent = next(iterable)
                 if parent.bits <= selected.bits:
                     raise StopIteration
                 return parent
-            return selected if selected.bits == bits else self.promote(Fparent(selected), bits=bits)
+            return selected if selected.bits == bits else self.promote(next(iterable), bits=bits)
         except StopIteration:
             pass
 
@@ -612,9 +621,6 @@ class architecture_t(object):
 
     def demote(self, register, bits=None, type=None):
         '''Demote the specified `register` to its next smaller size as specified by `bits`.'''
-        Fchilditems = utils.fcompose(operator.attrgetter('__children__'), operator.methodcaller('items'))
-        Ffirsttype = utils.fcompose(Fchilditems, lambda items: ((key, value) for key, value in items if key[1] == type), iter, next, operator.itemgetter(1))
-        Ffirstchild = utils.fcompose(Fchilditems, functools.partial(sorted, key=utils.fcompose(operator.itemgetter(0), operator.itemgetter(0))), iter, next, operator.itemgetter(1))
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -630,9 +636,12 @@ class architecture_t(object):
 
         # Start traversing children to find a child register of the given size.
         try:
+            iterable = iter(self.__descend_children(selected))
             if bits is None:
-                return Ffirstchild(selected)
-            return selected if selected.bits == bits else self.demote(Ffirstchild(selected), bits=bits)
+                return next(iterable)
+            elif bits == selected.bits:
+                return selected
+            return self.demote(next(iterable), bits=bits)
         except StopIteration: pass
 
         # If we couldn't find a matching child, then go and raise an exception.
@@ -666,7 +675,6 @@ class architecture_t(object):
 
     def full(self, register):
         '''Return the register that is responsible for containing the specified `register`.'''
-        Fparent = utils.fcompose(operator.attrgetter('__parent__'), (lambda *items: items), functools.partial(filter, None), iter)
         if isinstance(register, types.integer):
             selected = self.by_index(register)
         elif isinstance(register, types.string):
@@ -684,7 +692,7 @@ class architecture_t(object):
         result = selected
         while selected:
             result = selected
-            iterable = Fparent(selected)
+            iterable = iter(self.__climb_parent(selected))
             parent = next(iterable, None)
             if parent is None:
                 selected = parent
