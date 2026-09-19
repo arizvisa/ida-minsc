@@ -604,6 +604,16 @@ class architecture_t(object):
         else:
             selected = register
 
+        # Guard the promotion of a temporary register beyond its reserve size.
+        reserved = getattr(selected, '__reserved__', 0)
+        if bits is None:
+            pass
+        elif not isinstance(selected, interface.uregister_t):
+            pass
+        elif reserved and bits > reserved:
+            cls = self.__class__
+            raise internal.exceptions.InvalidParameterError(u"{:s}.promote({!s}{:s}) : Refusing to promote the temporary microregister {!r} beyond its reserved allocation bits ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, '' if bits is None else ", bits={:d}".format(bits), selected, reserved))
+
         # Go ahead and try to promote the selected register to the given bits.
         try:
             iterable = iter(self.__climb_parent(selected))
