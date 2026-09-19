@@ -160,6 +160,7 @@ class architecture_t(object):
     of the registers `%ax`, `%eax`, and `%rax` use the very same index.
     """
     __slots__ = ('__register__', '__cache__', '__temporary__',)
+    __register_type__ = interface.register_t
 
     @property
     def register(self):
@@ -217,14 +218,15 @@ class architecture_t(object):
             raise internal.exceptions.DuplicateItemError(u"{:s}.new({!r}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # now we can come up with the namespace and create the register.
-        namespace = {key : value for key, value in interface.register_t.__dict__.items()}
+        register_t = getattr(self, '__register_type__', interface.register_t)
+        namespace = {key : value for key, value in register_t.__dict__.items()}
         namespace.update({'__name__':name, '__parent__':None, '__children__':{}, '__dtype__':dtype, '__position__':0, '__size__':bits, '__ptype__':ptype})
         namespace['realname'] = idaname
         namespace['alias'] = kwargs.get('alias', {item for item in []})
         namespace['architecture'] = self
 
         # create the register and assign it into our namespace.
-        res = type(name, (interface.register_t,), namespace)()
+        res = type(name, (register_t,), namespace)()
         self.__register__.__state__[name] = res
 
         # now we need to update the cache so that the register name can be looked up. we
@@ -251,7 +253,8 @@ class architecture_t(object):
             raise internal.exceptions.DuplicateItemError(u"{:s}.child({!s}, {!r}, {:d}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), parent, name, position, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # populate the namespace for the child register, and then use it.
-        namespace = {key : value for key, value in interface.register_t.__dict__.items() }
+        register_t = getattr(self, '__register_type__', interface.register_t)
+        namespace = {key : value for key, value in register_t.__dict__.items() }
         namespace.update({'__name__':name, '__parent__':parent, '__children__':{}, '__dtype__':dtype, '__position__':position, '__size__':bits, '__ptype__':ptype})
         namespace['realname'] = idaname
         namespace['alias'] = kwargs.get('alias', {item for item in []})
@@ -259,7 +262,7 @@ class architecture_t(object):
 
         # create the child register, add it to our namespace, and update its parent
         # to reference it so that we can traverse downard from the parent to it.
-        res = type(name, (interface.register_t,), namespace)()
+        res = type(name, (register_t,), namespace)()
         self.__register__.__state__[name] = res
         parent.__children__[position, ptype] = res
 
@@ -735,6 +738,7 @@ else:
         `partialregister_t` type. The semantics of this type is exactly how it
         sounds and intends to represent a portion of a complete register.
         """
+        __register_type__ = interface.uregister_t
 
         # 0..7: condition codes
         # 8..n: all processor registers (including fpu registers, if necessary) this range may also include temporary registers used during the initial microcode generation
@@ -909,6 +913,28 @@ else:
             else:
                 selected = register
             return super(uarchitecture_t, self).has(selected, bits)
+        @utils.multicase(mba=ida_hexrays.mba_t, register=(interface.register_t, types.integer, types.string))
+        def has(self, mba, register):
+            '''Return true if the specified `register` exists within the architecture for the microcode specified by `mba`.'''
+            scope = mba.entry_ea, mba.maturity
+            if isinstance(register, types.integer):
+                mreg = register
+            elif isinstance(register, types.string):
+                return self.has(register)
+            elif isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+                mreg = idaapi.reg2mreg(register.id)
+            elif isinstance(register.realname, types.integer):
+                mreg = register.realname
+            else:
+                cls = self.__class__
+                raise internal.exceptions.InvalidParameterError(u"{:s}.has({:#x}, {!r}) : Unable check for the existence of the specified microregister ({!r}) due to the type ({!s}) being unsupported.".format('.'.join([cls.__module__, cls.__name__]), mba.entry_ea, register, register, register.__class__))
+
+            # if it's a valid temporary register, then check the references. if
+            # it isn't, then check that the register is in the regular cache.
+            if hasattr(idaapi, 'is_kreg') and idaapi.is_kreg(mreg):
+                references = getattr(self, '__references__', {})
+                return (scope, mreg) in references
+            return mreg in self.__cache__
 
         def has_indextype(self, index, dtype):
             '''Return true if the microregister for the given `index` and `dtype` exists within the architecture.'''
@@ -1360,9 +1386,64 @@ else:
 
             # Otherwise we couldn't find a matching register. So throw it up.
             raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by({!s}, {:d}) : Unable to find the specified register ({!s}) in the given size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), register, size, register, size))
+        @utils.multicase(mba=ida_hexrays.mba_t, register=(interface.register_t, types.integer, types.string))
+        def by(self, mba, register):
+            '''Return the scratch microregister for `register` if it is cached for the microcode specified by `mba`.'''
+            scope = mba.entry_ea, mba.maturity
+            if isinstance(register, types.integer):
+                mreg, size = register, -1
+            elif isinstance(register, types.string):
+                return self.by_name(register)
+            elif isinstance(register.realname, types.string) and hasattr(idaapi, 'reg2mreg'):
+                mreg, size = idaapi.reg2mreg(register.id), register.size
+            elif isinstance(register.realname, types.integer):
+                mreg, size = register.realname, register.size
+            else:
+                cls = self.__class__
+                raise internal.exceptions.InvalidParameterError(u"{:s}.by({:#x}, {!r}) : Unable return the specified microregister ({!r}) due to the type ({!s}) being unsupported.".format('.'.join([cls.__module__, cls.__name__]), mba.entry_ea, register, register, register.__class__))
 
-        def add(self, index, bits, name=None, **kwargs):
+            # check if it is a valid temporary register and get its key.
+            if not hasattr(idaapi, 'is_kreg'):
+                return self.by_index(mreg) if size < 0 else self.by_indexsize(mreg, size)
+            elif idaapi.is_kreg(mreg):
+                pass
+            else:
+                return self.by_index(mreg) if size < 0 else self.by_indexsize(mreg, size)
+
+            # if the scope and register is in our references, then return it.
+            references = getattr(self, '__references__', {})
+            if (scope, mreg) in references:
+                count, width, register = references[scope, mreg]
+                return register if size < 0 else self.select(register, 8 * size)
+
+            # otherwise, we couldn't find the register requested by the caller.
+            cls, description = self.__class__, "{!s}".format(register) if isinstance(register, types.integer) else "{!r}".format(register)
+            raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by({:#x}, {!s}) : Unable to find the specified register ({!s}) for the given microcode ({:#x}).".format('.'.join([cls.__module__, cls.__name__]), mba.entry_ea, description, description, mba.entry_ea))
+
+        @utils.multicase(index=types.integer, bits=types.integer)
+        def add(self, index, bits, **kwargs):
             '''Add a temporary microregister for the specified `index` with the given `name` and `bits` to the architecture.'''
+            return self.__add_temporary(index, bits, None, **kwargs)
+        @utils.multicase(none=types.none, index=types.integer, bits=types.integer)
+        def add(self, none, index, bits, **kwargs):
+            '''Add an synthetic root microregister for the specified `index` with the given `name` and `bits` to the architecture.'''
+            return self.__add_temporary(index, bits, None, **kwargs)
+        @utils.multicase(mba=ida_hexrays.mba_t, index=types.integer, bits=types.integer)
+        def add(self, mba, index, bits, **kwargs):
+            '''Add a temporary microregister scoped to the microcode specified by `mba` for the specified `index` with the given `name` and `bits`.'''
+            scope = mba.entry_ea, mba.maturity
+            root = self.__add_temporary(index, bits, scope, **kwargs)
+            references = self.__references__ = getattr(self, '__references__', {})
+            count, width, register = references[scope, index] if (scope, index) in references else (0, root.size, root)
+            references[scope, index] = count, root.size, root
+            return root
+        @utils.multicase(parent=interface.register_t, position=types.integer, bits=types.integer)
+        def add(self, parent, position, bits, **kwargs):
+            '''Add a synthetic child register with the specified `position`, and `bits` within the temporary register `parent`.'''
+            return self.__add_temporary_child(parent, position, bits, **kwargs)
+
+        def __add_temporary(self, index, bits, scope, name=None, **kwargs):
+            '''Mint a temporary microregister for `index`/`bits`, scoped to `scope` (unscoped when `scope` is None).'''
             ptype = builtins.next((kwargs[item] for item in ['ptype'] if item in kwargs), int)
             dtype = builtins.next((kwargs[item] for item in ['dtyp', 'dtype', 'type'] if item in kwargs), self.__get_dtype_by_size__(ptype, bits))
             bytes, _ = divmod(bits, 8)
@@ -1374,9 +1455,31 @@ else:
                 raise internal.exceptions.InvalidParameterError(u"{:s}.add({!r}, {:d}{:s}) : Unable to add a temporary microregister with the specified number of bits ({:d}) due to it being smaller than {:d} byte{:s} or {:d} bit{:s}.".format('.'.join([cls.__module__, cls.__name__]), index, bits, '' if name is None else ", name={!r}".format(name), bits, minimum, '' if minimum == 1 else 's', minimumbits, '' if minimumbits == 1 else 's'))
 
             # If we're supposed to use a default name, and the register already
-            # exists, then just hand back whatever is in the cache.
-            elif name is None and (index, dtype) in self.__cache__:
-                return self.by_indextype(index, dtype)
+            # exists, then we can juse use the cache to get the register.
+            elif not name and (index, dtype) in self.__cache__:
+                realname, state, stale = self.__cache__[index, dtype], self.__register__.__state__, []
+                existing, realscope = self.by_name(realname), scope or (idaapi.BADADDR, idaapi.MMAT_ZERO)
+
+                # If the register has already been scoped or it is an unscoped
+                # or global register, then go ahead and return it to the caller.
+                existingscope = getattr(existing, '__scope__', (idaapi.BADADDR, idaapi.MMAT_ZERO))
+                if existingscope == realscope:
+                    return existing
+
+                # Since it doesnt exist, we ensure that we purge every entry for
+                # the register index so that we can mint a fresh register.
+                matching = []
+                for key in self.__cache__:
+                    if isinstance(key, types.tuple):
+                        cacheindex, cachedtype = key
+                        matching.append(key) if cacheindex == index else matching
+                    elif key == index:
+                        matching.append(key)
+                    continue
+                for key in matching:
+                    stale.append(self.__cache__.pop(key))
+                removed = [state.pop(realname) for realname in stale if realname in state]
+                [self.__temporary__.discard(register) for register in removed]
 
             # Create a closure for naming a register using the given name or
             # deriving it from the default register name.
@@ -1392,7 +1495,13 @@ else:
             else:
                 username = name
             kwargs.setdefault('ptype', ptype)
-            root = super(uarchitecture_t, self).add(username, bits, idaname=index, **kwargs)
+
+            # Assign the attributes for the scope we were given as a parameter,
+            # and then we can use the parent class to add the custom register.
+            scoped = {} if scope is None else {'scope': scope, 'reserved': bits}
+            iterable = ((key, value) for key, value in itertools.chain(*(keywords.items() for keywords in [scoped, kwargs])))
+            attributes = {key : value for key, value in iterable}
+            root = super(uarchitecture_t, self).add(username, bits, idaname=index, **attributes)
 
             # Define a closure for splicing a register into the position index
             # which gets used to find all of its sub-registers.
@@ -1408,13 +1517,48 @@ else:
             iterable = map(functools.partial(pow, 2), range(1 + math.trunc(math.log2(bytes))))
             parent, subwidths = root, [size for size in iterable if 8 * size < bits]
             for size in subwidths[::-1]:
-                child = self.child(parent, Fname(size), 0, 8 * size, idaname=index, ptype=ptype)
+                child = self.child(parent, Fname(size), 0, 8 * size, idaname=index, **attributes)
                 self.__temporary__.add(child), Fsplice(child)
                 parent = child
 
             # Update the maximum width in our positions index.
             self.__positions__ = max(width, maximum), positions
             return root
+
+        def __add_temporary_child(self, parent, position, bits, name=None, **kwargs):
+            '''Add a synthetic child register `bits` wide at the bit-`position` within the temporary register `parent`.'''
+            cls = self.__class__
+            ptype = builtins.next((kwargs[item] for item in ['ptype'] if item in kwargs), int)
+
+            # Climb to the root of the specified parent's hierarchy.
+            root = parent
+            while root.__parent__ is not None:
+                root = root.__parent__
+            if root not in self.__temporary__:
+                raise internal.exceptions.InvalidParameterError(u"{:s}.add({!s}, {:d}, {:d}{:s}) : Refusing to add a synthetic child to the register \"{:s}\" as its root register \"{:s}\" is not a temporary register.".format('.'.join([cls.__module__, cls.__name__]), parent, position, bits, '' if name is None else ", name={!r}".format(name), utils.string.escape(parent.name, '"'), utils.string.escape(root.name, '"')))
+
+            # Make sure that the child actually fits within the parent.
+            if not (0 <= position and position + bits <= parent.bits and bits < parent.bits):
+                raise internal.exceptions.InvalidParameterError(u"{:s}.add({!s}, {:d}, {:d}{:s}) : Unable to add a synthetic child that does not fit strictly within the parent register \"{:s}\" ({:d} bits).".format('.'.join([cls.__module__, cls.__name__]), parent, position, bits, '' if name is None else ", name={!r}".format(name), utils.string.escape(parent.name, '"'), parent.bits))
+
+            # ...and double-check that the slot for the child is free.
+            elif (position, ptype) in parent.__children__:
+                raise internal.exceptions.DuplicateItemError(u"{:s}.add({!s}, {:d}, {:d}{:s}) : Unable to add a synthetic child to the parent register \"{:s}\" as it already has a child of the same type at position {:d}.".format('.'.join([cls.__module__, cls.__name__]), parent, position, bits, '' if name is None else ", name={!r}".format(name), utils.string.escape(parent.name, '"'), position))
+
+            # Set some properties for the synthetic child register.
+            sentinel = idaapi.BADADDR, idaapi.MMAT_ZERO
+            scope = getattr(parent, '__scope__', sentinel)
+            username = name if name is not None else "{:s}_{:d}".format(parent.name, bits)
+            kwargs.setdefault('ptype', ptype)
+
+            # Assign the attributes for the given scope, and then we can wire
+            # the child with it under the parent and register it as temporary.
+            scoped = {} if scope == sentinel else {'scope': scope, 'reserved': getattr(parent, '__reserved__', bits)}
+            iterable = ((key, value) for key, value in itertools.chain(*(keywords.items() for keywords in [scoped, kwargs])))
+            attributes = {key : value for key, value in iterable}
+            res = self.child(parent, username, position, bits, idaname=None, **attributes)
+            self.__temporary__.add(res)
+            return res
 
         def remove(self, register):
             '''Remove the temporary microregister specified by `register` from the architecture.'''
@@ -1490,6 +1634,13 @@ else:
             [self.__cache__.pop(item) for item in [(key, dtype), key] if item in self.__cache__]
             res = super(uarchitecture_t, self).new(name, bits, idaname, **kwargs)
 
+            # if there's a scope or reserved width in our keyword parameters,
+            # then we can attach them directly to the register we created.
+            if 'scope' in kwargs:
+                res.__scope__ = kwargs.pop('scope')
+            if 'reserved' in kwargs:
+                res.__reserved__ = kwargs.pop('reserved')
+
             # last thing to do is to ensure its registered in the cache. we overwrite any
             # previous instances with the new register due to the way they get created.
             self.__cache__[key, dtype] = self.__cache__[key] = name
@@ -1506,6 +1657,13 @@ else:
             # go through the cache removing any other registers so that we can chain to the parent method.
             [self.__cache__.pop(item) for item in [(key, dtype), key] if item in self.__cache__]
             res = super(uarchitecture_t, self).child(parent, name, position, bits, idaname, **kwargs)
+
+            # if we were given a scope and a reserved width, then we can attach
+            # it to the new register that we created with the super-class.
+            if 'scope' in kwargs:
+                res.__scope__ = kwargs.pop('scope')
+            if 'reserved' in kwargs:
+                res.__reserved__ = kwargs.pop('reserved')
 
             # all we need to do is to ensure its registered. uregisters are pretty much
             # guaranteed to be unique since we use their index. so we overwrite everything.
