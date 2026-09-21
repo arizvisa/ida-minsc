@@ -3280,11 +3280,19 @@ class snippet(object):
     @classmethod
     def graph(cls, mba):
         '''Return the ``ida_hexrays.mbl_graph_t`` dataflow graph for the microcode specified by `mba`.'''
-        mbr = snippet(mba)
-        ok = mbr.build_graph()
-        if ok == ida_hexrays.MERR_OK:
-            return mbr.get_graph()
-        raise exceptions.DecompilerError(u"{:s}.graph({:#x}) : Unable to build a dataflow graph for the microcode at address {:#x} due to an error ({:d}).".format('.'.join([__name__, snippet.__name__, cls.__name__]), snippet.address(mba), snippet.address(mbr), ok))
+        mbr = cls(mba)
+        if mbr.maturity < ida_hexrays.MMAT_LOCOPT:
+            ok = mbr.build_graph()
+        else:
+            ok = ida_hexrays.MERR_OK
+
+        # Now we'll try to get the dataflow graph so we can return it.
+        graph = mbr.get_graph() if ok == ida_hexrays.MERR_OK else None
+        if graph and ok == ida_hexrays.MERR_OK:
+            return graph
+        elif ok == ida_hexrays.MERR_OK:
+            raise exceptions.DecompilerError(u"{:s}.graph({:#x}) : Unable to get a dataflow graph for the microcode at the specified address ({:#x}).".format('.'.join([__name__, snippet.__name__, cls.__name__]), snippet.address(mbr), snippet.address(mbr)))
+        raise exceptions.DecompilerError(u"{:s}.graph({:#x}) : Unable to build a dataflow graph for the microcode at the specified address ({:#x}) due to an error ({:d}).".format('.'.join([__name__, snippet.__name__, cls.__name__]), snippet.address(mbr), snippet.address(mbr), ok))
 
     @classmethod
     def address(cls, mba):
@@ -6187,7 +6195,8 @@ class code(snippet):
     @classmethod
     def ready(cls, func):
         '''Return the microcode from the function `func` with its dataflow chains built and ready to be accessed.'''
-        mcode = func if isinstance(func, ida_hexrays_types.mba_t) else cls(func)
+        mba = func if isinstance(func, ida_hexrays_types.mba_t) else cls.address(func)
+        mcode = mba if isinstance(mba, ida_hexrays_types.mba_t) else cls.maturity(mba, ida_hexrays.MMAT_LVARS)
 
         # Now that the microcode is at the right maturity, make its lists. We
         # make sure to not dirty the lists like `snippet.ready` so that we avoid
@@ -6966,6 +6975,18 @@ class code(snippet):
                 block = cls.anchor(mba, index)
             continue
         return mba
+
+    @classmethod
+    def maturity(cls, function, *maturity, **flags):
+        '''Return the microcode for the `function` matured to the requested `maturity` level.'''
+        iterable = (getattr(ida_hexrays, attribute, 0) for attribute in ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE'])
+        default = functools.reduce(operator.or_, iterable, 0)
+
+        # a whole function can be regenerated at any maturity, so build it directly.
+        if isinstance(function, (types.integer, idaapi.func_t)):
+            res = flags.get('flags', default) | ida_hexrays.DECOMP_ALL_BLKS
+            return cls.get(interface.function.by(function), res, *maturity if maturity else [ida_hexrays.MMAT_LVARS])
+        return super(code, cls).maturity(cls(function), *maturity)
 
 class ctree(object):
     """
