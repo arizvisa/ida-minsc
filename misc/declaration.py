@@ -1161,6 +1161,38 @@ class nested(object):
             new[key if key is None else invert(mapped[key])] = segments
         return new
 
+    @classmethod
+    def subrange(cls, string, tree, range, *index):
+        '''Return the substring and subtree from the specified `range` at the given `index` of `tree`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        if not(start <= stop):
+            raise internal.exceptions.InvalidParameterError(u"{:s}.subrange({!r}, {!s}, {!s}{!s}) : An invalid range {!s} was specified as a parameter.".format('.'.join([__name__, cls.__name__]), string, "{!s}".format(tree or {}), "{:d}..{:d}".format(*range), ", {:d}".format(*index) if index else '', "{:d}..{:d}".format(*range)))
+        substring = string[start : stop]
+
+        # calculate the new root and how to translate indices.
+        [root] = index or [None]
+        Ftranslate = functools.partial(operator.add, -start)
+
+        # iterate through all of the nodes that were selected.
+        translated, nodes = {}, [index for index in index] or [None]
+        while nodes:
+            key, segments = nodes.pop(), []
+
+            # translate each in-range segment. if a branch is opened up, then
+            # add it to our queue of branches to process.
+            for left, right in tree.get(key, []):
+                if start <= left and right <= stop:
+                    segments.append(tuple(map(Ftranslate, [left, right])))
+                    if left in tree:
+                        nodes.append(left)
+                    continue
+                continue
+
+            # figure out whether we're at the root of the new tree, or if we're
+            # just a translation of one of its branches.
+            translated[None if key == root else Ftranslate(key)] = segments
+        return substring, translated
+
 class token(nested):
     """
     This namespace contains basic utilities for processing a string
