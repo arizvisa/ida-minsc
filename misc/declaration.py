@@ -751,7 +751,7 @@ class extract(object):
         return start, start
 
     @classmethod
-    def operator(cls, tree, string, range):
+    def operator(cls, tree, string, range=()):
         '''Use the given `tree` and `range` to return the segment for the operator component from the specified `string`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         keyword, toplevel = 'operator', tree.get(None, [])
@@ -782,20 +782,58 @@ class extract(object):
             '''Return whether the `specified` index is within one of the captured `groups`.'''
             return any(left < index < right for left, right in groups)
 
-        def Fgroup(start, stop, character):
+        def Fgroup(range, character):
+            '''Return whether a captured group that opens with `character` begins within the given `range`.'''
+            start, stop = range
             return any(start <= left < stop and string[left] == character for left, right in groups)
 
-        def Fend(index, stop):
-            '''Return the end of the operator token at `index`, clamped to where its parameter list begins.'''
+        # the calling conventions that can lead a pointer or reference declarator,
+        # so a parameter type such as "__int64" is not mistaken for one when
+        # deciding whether a group is a declarator.
+        conventions = {'__cdecl', '__clrcall', '__stdcall', '__fastcall', '__thiscall', '__vectorcall', '__regcall'}
+        def Fpointer(range):
+            '''Return whether the group at the given `range` matches a pointer or reference declarator such as "(*)", "(&)", or "(__cdecl *)".'''
+            left, right = range
+            if string[left : left + 1] + string[right - 1 : right] != '()':
+                return False
+            inner = string[left + 1 : right - 1].strip()
+            leading = inner.split(' ', 1)[0]
+            inner = inner[len(leading):].strip() if leading in conventions else inner
+            return inner[:1] in {'*', '&'}
+
+        def Fend(range):
+            '''Return the end of the operator token at the given `range`, clamped to where its parameter list begins.'''
+            index, stop = range
+            pointer, previous = False, None
             for left, right in sorted(groups):
                 if left <= index:
                     continue
                 elif left >= stop:
                     break
+
+                # an "[N]" array shape belongs to a declarator target, so keep
+                # scanning past it rather than treating it as a parameter list.
                 elif string[left : left + 1] + string[right - 1 : right] != '()':
+                    pointer, previous = False, right
                     continue
+
+                # the call operator's "()" is no parameter list to clamp at.
                 elif string[index : left].rstrip().endswith(keyword):
+                    pointer, previous = False, right
                     continue
+
+                # a "(*)"/"(&)"/"(__cdecl *)" declarator introduces a pointer
+                # or reference target whose own shape group follows it.
+                elif Fpointer((left, right)):
+                    pointer, previous = True, right
+                    continue
+
+                # the shape groups "()", "(int)" that're immediately following a
+                # declarator belongs to the target, not to the operator.
+                elif pointer and previous is not None and not string[previous : left].strip():
+                    pointer, previous = False, right
+                    continue
+
                 return left
             return stop
 
@@ -805,7 +843,7 @@ class extract(object):
                 continue
             elif Fenclosed(index):
                 continue
-            return index, Fend(index, stop)
+            return index, Fend((index, stop))
 
         # find the nearest operator anchor before the `start` index.
         indices = {index for index in anchors if index < start}
@@ -818,9 +856,9 @@ class extract(object):
                 continue
             elif Fenclosed(index):
                 continue
-            elif Fgroup(index, stop, '('):
+            elif Fgroup((index, stop), '('):
                 continue
-            return index, Fend(index, stop)
+            return index, Fend((index, stop))
         return stop, stop
 
 class nested(object):
