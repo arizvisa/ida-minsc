@@ -6988,6 +6988,76 @@ class code(snippet):
             return cls.get(interface.function.by(function), res, *maturity if maturity else [ida_hexrays.MMAT_LVARS])
         return super(code, cls).maturity(cls(function), *maturity)
 
+    @classmethod
+    def view(cls, function, criteria=(), blocks=(), *maturity):
+        '''Return the microcode for the `blocks` from the specified `function` producing its result and any locations in `criteria`.'''
+        mcode = cls.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+        if mcode.maturity > ida_hexrays.MMAT_GLBOPT2:
+            ea = cls.address(mcode)
+            raise exceptions.InvalidParameterError(u"{:s}.view({:#x}, {!r}{:s}) : Unable to view the microcode for the specified function ({:#x}) because its maturity ({:d}) is greater than the required maturity ({:d}).".format('.'.join([__name__, cls.__name__]), ea, criteria, ", {:d}".format(*maturity) if maturity else '', ea, mcode.maturity, ida_hexrays.MMAT_GLBOPT2))
+
+        def Frequires(mcode, selection):
+            writers = snippet.chain.writers(mcode, selection)
+            requires = code.chain.requires(mcode, selection)
+            unioned = cls.slice.union(requires, writers)
+            return cls.slice.closed(mcode, unioned)
+
+        def Faffects(mcode, selection):
+            readers = snippet.chain.readers(mcode, selection)
+            affects = code.chain.affects(mcode, selection)
+            controlled = cls.slice.controlled(mcode, affects)
+            unioned = cls.slice.union(controlled, readers)
+            return cls.slice.closed(mcode, unioned)
+
+        def Fblock(mblock):
+            if isinstance(mblock, ida_hexrays.mblock_t):
+                return mblock.serial
+            return mblock
+
+        # always keep the blocks producing the result for the given microcode.
+        result = variables.criteria.result(mcode)
+        keep = {id for id in Frequires(mcode, result)}
+
+        # each criterion contributes its definition and its forward slice.
+        if criteria:
+            seed = criteria if isinstance(criteria, types.dictionary) else variables.criteria(mcode, criteria)
+            keep |= {id for id in Frequires(mcode, seed)}
+            keep |= {id for id in Faffects(mcode, seed)}
+
+        # keep any blocks that the user is requiring us to keep. if there is
+        # nothing left, then there's no body and we raise an exception.
+        iterable = [blocks] if isinstance(blocks, (types.integer, ida_hexrays.mblock_t)) else blocks
+        keep |= {block for block in map(Fblock, iterable)}
+        if not (keep - {0, mcode.qty - 1}):
+            ea = cls.address(mcode)
+            raise exceptions.InvalidParameterError(u"{:s}.view({:#x}, {!r}{:s}) : Unable to view the microcode for function {:#x} because the given criteria select nothing reachable between the entry and exit blocks.".format('.'.join([__name__, cls.__name__]), ea, criteria, ", {:d}".format(*maturity) if maturity else '', ea))
+
+        # now we can go through and contract each of the blocks that we are
+        # supposed to keep so that we can exclude everything that is irrelevant.
+        keep, exit = cls.keep(mcode, keep), mcode.qty - 1
+        for block in range(mcode.qty):
+            if block == exit:
+                continue
+            elif block not in keep:
+                continue
+            mblock = mcode.get_mblock(block)
+            leaving = [target for target in mblock.succset if target not in keep]
+            [cls.reroute(mcode, block, {target}, cls.contraction(mcode, target, keep)) for target in leaving]
+
+        # now we can set the decompiler off to drop all of the unreachable
+        # blocks and merge all of the ones that we contracted.
+        result = cls.rebuild(mcode)
+        result.combine_blocks()
+
+        # advance only when a greater maturity was requested.
+        [target] = maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]
+        if target > ida_hexrays.MMAT_GLBOPT2:
+            cls.immature.advance(result, target)
+
+        # verify the result before returning a graftable body.
+        result.verify(True)
+        return result
+
 class ctree(object):
     """
     This namespace provides basic utility functions for the elements that
