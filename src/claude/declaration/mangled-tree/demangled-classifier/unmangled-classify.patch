@@ -1,0 +1,59 @@
+--- a/misc/declaration.py
++++ b/misc/declaration.py
+@@ -10124,6 +10124,10 @@
+         "`local static thread guard'": 'local-static-thread-guard',
+     }
+ 
++    # the demangled spellings of the space-separated operators that are not
++    # conversion operators, used to tell "operator <type>" from "operator new".
++    __operator_keywords = frozenset({'new', 'delete', 'new[]', 'delete[]'})
++
+     # operator-glyph neutralisation so that we can distinguish operator-related
+     # pairs from templates, parameters, braes, and the like.
+     __operator_glyphs = ['<=>', '<<=', '>>=', r'->\*', '<<', '>>', '<=', '>=', '->', '<', '>']
+@@ -11153,6 +11157,45 @@
+         return left, right
+ 
+     @classmethod
++    def classify(cls, string, tree, range=()):
++        '''Use the given `string` and `tree` to classify its leaf as a conversion ("cast"), an "operator", a "constructor", or a "destructor", returning the kind and interval (the target type for a cast, the operator span otherwise) or an empty tuple when the leaf is an ordinary name.'''
++        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
++        components = cls.__name(string, tree, (start, stop))
++        if not components:
++            return ()
++
++        # isolate the leaf component's name and its enclosing component's name.
++        (leaf_left, leaf_right), _ = components[-1]
++        leaf = string[leaf_left : leaf_right]
++        enclosing = ''
++        if len(components) >= 2:
++            (enclosing_left, enclosing_right), _ = components[-2]
++            enclosing = string[enclosing_left : enclosing_right]
++
++        # a destructor leads with a "~", and a constructor repeats the name of
++        # its enclosing type verbatim.
++        keyword = 'operator'
++        if leaf.startswith('~'):
++            return 'destructor', (leaf_left, leaf_right)
++        elif enclosing and leaf == enclosing and not leaf.startswith(keyword):
++            return 'constructor', (leaf_left, leaf_right)
++
++        # otherwise the leaf is special only when it is an operator; the
++        # keyword must end the token or be followed by a glyph or a space so a
++        # plain name that merely begins with "operator" is not misread as one.
++        elif not leaf.startswith(keyword):
++            return ()
++        elif leaf[len(keyword):] and leaf[len(keyword)].isalnum():
++            return ()
++
++        # a conversion operator renders as "operator <type>"; the allocation
++        # operators are the only space-separated operators that are not casts.
++        rest = leaf[len(keyword):]
++        if rest[:1] == ' ' and rest.strip() not in cls.__operator_keywords:
++            return 'cast', cls.cast(string, tree, (start, stop))
++        return 'operator', cls.__operator(string, tree, (start, stop))
++
++    @classmethod
+     def host(cls, string, tree, range=()):
+         '''Use the given `string` and `tree` to return the interval for the type that owns its special-name.'''
+         return cls.__host(string, tree, range)
