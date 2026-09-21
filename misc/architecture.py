@@ -205,6 +205,8 @@ class architecture_t(object):
 
         If `idaname` is a string, then use it to identify the disassembler register instead of `name`.
         """
+        register = self.__register_type__
+        attributes = {"__{:s}__".format(item) : kwargs.pop(item) for item in ['scope', 'reserved'] if item in kwargs}
         key = name if idaname is None else idaname
 
         # now we just figure out which ptype, and then we can use it to
@@ -218,15 +220,19 @@ class architecture_t(object):
             raise internal.exceptions.DuplicateItemError(u"{:s}.new({!r}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), name, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # now we can come up with the namespace and create the register.
-        register_t = getattr(self, '__register_type__', interface.register_t)
-        namespace = {key : value for key, value in register_t.__dict__.items()}
+        namespace = {key : value for key, value in interface.register_t.__dict__.items()}
+        if register is not interface.register_t:
+            namespace.update({item : value for item, value in register.__dict__.items()})
         namespace.update({'__name__':name, '__parent__':None, '__children__':{}, '__dtype__':dtype, '__position__':0, '__size__':bits, '__ptype__':ptype})
         namespace['realname'] = idaname
         namespace['alias'] = kwargs.get('alias', {item for item in []})
         namespace['architecture'] = self
 
+        # for a scoped temporary, bake its owning scope and reserved backing width in at construction.
+        namespace.update(attributes)
+
         # create the register and assign it into our namespace.
-        res = type(name, (register_t,), namespace)()
+        res = type(name, (register,), namespace)()
         self.__register__.__state__[name] = res
 
         # now we need to update the cache so that the register name can be looked up. we
@@ -240,6 +246,8 @@ class architecture_t(object):
         If `idaname` is a string, then use it to identify the disassembler register instead of `name`.
         """
         assert(isinstance(parent, interface.register_t))
+        register = self.__register_type__
+        attributes = {"__{:s}__".format(item) : kwargs.pop(item) for item in ['scope', 'reserved'] if item in kwargs}
 
         # grab the type from the parameter if it exists, and then try to
         # calculate the dtype with it if we weren't given one explicitly.
@@ -253,16 +261,20 @@ class architecture_t(object):
             raise internal.exceptions.DuplicateItemError(u"{:s}.child({!s}, {!r}, {:d}, {:d}, {!r}{:s}) : Unable to create the \"{:s}\" register{:s} with dtype {:d} as there is one that already exists.".format('.'.join([cls.__module__, cls.__name__]), parent, name, position, bits, idaname, ", {:s}".format(utils.string.kwargs(kwargs)) if kwargs else '', utils.string.escape(name, '"'), realname_description, dtype))
 
         # populate the namespace for the child register, and then use it.
-        register_t = getattr(self, '__register_type__', interface.register_t)
-        namespace = {key : value for key, value in register_t.__dict__.items() }
+        namespace = {key : value for key, value in interface.register_t.__dict__.items() }
+        if register is not interface.register_t:
+            namespace.update({item : value for item, value in register.__dict__.items()})
         namespace.update({'__name__':name, '__parent__':parent, '__children__':{}, '__dtype__':dtype, '__position__':position, '__size__':bits, '__ptype__':ptype})
         namespace['realname'] = idaname
         namespace['alias'] = kwargs.get('alias', {item for item in []})
         namespace['architecture'] = self
 
+        # for a scoped temporary, adds its scope and reservation width.
+        namespace.update(attributes)
+
         # create the child register, add it to our namespace, and update its parent
         # to reference it so that we can traverse downard from the parent to it.
-        res = type(name, (register_t,), namespace)()
+        res = type(name, (register,), namespace)()
         self.__register__.__state__[name] = res
         parent.__children__[position, ptype] = res
 
@@ -1644,13 +1656,6 @@ else:
             [self.__cache__.pop(item) for item in [(key, dtype), key] if item in self.__cache__]
             res = super(uarchitecture_t, self).new(name, bits, idaname, **kwargs)
 
-            # if there's a scope or reserved width in our keyword parameters,
-            # then we can attach them directly to the register we created.
-            if 'scope' in kwargs:
-                res.__scope__ = kwargs.pop('scope')
-            if 'reserved' in kwargs:
-                res.__reserved__ = kwargs.pop('reserved')
-
             # last thing to do is to ensure its registered in the cache. we overwrite any
             # previous instances with the new register due to the way they get created.
             self.__cache__[key, dtype] = self.__cache__[key] = name
@@ -1667,13 +1672,6 @@ else:
             # go through the cache removing any other registers so that we can chain to the parent method.
             [self.__cache__.pop(item) for item in [(key, dtype), key] if item in self.__cache__]
             res = super(uarchitecture_t, self).child(parent, name, position, bits, idaname, **kwargs)
-
-            # if we were given a scope and a reserved width, then we can attach
-            # it to the new register that we created with the super-class.
-            if 'scope' in kwargs:
-                res.__scope__ = kwargs.pop('scope')
-            if 'reserved' in kwargs:
-                res.__reserved__ = kwargs.pop('reserved')
 
             # all we need to do is to ensure its registered. uregisters are pretty much
             # guaranteed to be unique since we use their index. so we overwrite everything.
