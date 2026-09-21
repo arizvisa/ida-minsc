@@ -702,6 +702,79 @@ class extract(object):
             continue
         return start, start
 
+    @classmethod
+    def operator(cls, tree, string, range):
+        '''Use the given `tree` and `range` to return the segment for the operator component from the specified `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        keyword, toplevel = 'operator', tree.get(None, [])
+
+        # grab the toplevel slices that are types of groups.
+        groups = [(left, right) for left, right in toplevel if left in tree]
+        boundaries = {right for left, right in toplevel if string[left : right] in {' ', '::'}}
+        anchors = boundaries | {0}
+
+        # look for keyword at the specified index of `string`.
+        def Fkeyword(index, keyword=keyword):
+            '''Look for the given keyword at the specified `index` of the captured `string`.'''
+            following = string[index + len(keyword)] if 0 <= index + len(keyword) < len(string) else ''
+            if string[index : index + len(keyword)] != keyword:
+                return False
+            elif index > 0 and index not in boundaries:
+                return False
+            elif index + len(keyword) >= len(string):
+                return True
+            elif following.isalnum():
+                return False
+            elif following == '_':
+                return False
+            return True
+
+        # write a closure for checking if the specified index is in a group.
+        def Fenclosed(index):
+            '''Return whether the `specified` index is within one of the captured `groups`.'''
+            return any(left < index < right for left, right in groups)
+
+        def Fgroup(start, stop, character):
+            return any(start <= left < stop and string[left] == character for left, right in groups)
+
+        def Fend(index, stop):
+            '''Return the end of the operator token at `index`, clamped to where its parameter list begins.'''
+            for left, right in sorted(groups):
+                if left <= index:
+                    continue
+                elif left >= stop:
+                    break
+                elif string[left : left + 1] + string[right - 1 : right] != '()':
+                    continue
+                elif string[index : left].rstrip().endswith(keyword):
+                    continue
+                return left
+            return stop
+
+        # find the first anchor that is a keyword, and is not within a pair.
+        for index in sorted(index for index in anchors if start <= index < stop):
+            if not Fkeyword(index):
+                continue
+            elif Fenclosed(index):
+                continue
+            return index, Fend(index, stop)
+
+        # find the nearest operator anchor before the `start` index.
+        indices = {index for index in anchors if index < start}
+        for index in sorted(indices)[::-1]:
+            if not Fkeyword(index):
+                continue
+            elif index + len(keyword) >= len(string):
+                continue
+            elif string[index + len(keyword)] != ' ':
+                continue
+            elif Fenclosed(index):
+                continue
+            elif Fgroup(index, stop, '('):
+                continue
+            return index, Fend(index, stop)
+        return stop, stop
+
 class nested(object):
     """
     This namespace contains basic utilities for processing a string
