@@ -4633,6 +4633,1237 @@ class snippet(object):
                 continue
             return blocks
 
+    class immature(object):
+        """
+        This namespace provides a couple of tools for interacting with microcode
+        at a maturity that is less than `ida_hexrays.MMAT_LVARS`. Basically, it
+        scans the operands in order to understand the required semantics to
+        implement the other tools from the parent `snippet` namespace.
+        """
+
+        def __new__(cls, mba):
+            '''Return whether the microcode is below ``ida_hexrays.MMAT_LVARS`` and handled by this namespace.'''
+            mcode = snippet(mba)
+            return mcode.maturity < ida_hexrays.MMAT_LVARS
+
+        @classmethod
+        def kregs(cls, mba):
+            '''Collect the temporary registers and their widths referenced from the microcode specified by `mba`.'''
+            result, (nbytes, _) = {}, divmod(interface.database.bits(), 8)
+
+            # Define a closure that goes through all of the register operands.
+            def collect(mop):
+                '''Grab the widest access of every register from the operand specified by `mop`.'''
+                if mop and mop.t == ida_hexrays.mop_r and ida_hexrays.is_kreg(mop.r):
+                    width = mop.size if mop.size > 0 else nbytes
+                    result[mop.r] = max(result.get(mop.r, 0), width)
+                return
+
+            # Iterate through each operand from each block.
+            mcode = snippet(mba)
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                snippet.apply_operands(mblock, collect)
+
+            # A temporary register can also be used by its parts, and all of
+            # them have to stay together. So if any of the registers overlap,
+            # then we merge them into the one that starts first.
+            merged, first = {}, None
+            for index in sorted(result):
+                if first is None:
+                    first, merged[index] = index, result[index]
+                elif index >= first + merged[first]:
+                    first, merged[index] = index, result[index]
+                else:
+                    merged[first] = max(merged[first], index - first + result[index])
+                continue
+            return merged
+
+        @classmethod
+        def stackvars(cls, mba):
+            '''Collect the stack offsets and their widths referenced from the microcode specified by `mba`.'''
+            result, (nbytes, _) = {}, divmod(interface.database.bits(), 8)
+
+            # Define a closure that goes through the stack-variable operands.
+            def collect(mop):
+                '''Grab the widest access of every stack-variable from the operand specified by `mop`.'''
+                if mop and mop.t == ida_hexrays.mop_S:
+                    width = mop.size if mop.size > 0 else nbytes
+                    result[mop.s.off] = max(result.get(mop.s.off, 0), width)
+
+                # A scattered operand can also have some of its parts there.
+                elif mop and mop.t == ida_hexrays.mop_sc:
+                    _, parts = interface.tinfo.location_raw(mop.scif)
+                    for atype, (offset, _, width) in parts:
+                        if atype == idaapi.ALOC_STACK:
+                            result[offset] = max(result.get(offset, 0), width)
+                        continue
+                    return
+                return
+
+            # Iterate through each operand from each block.
+            mcode = snippet(mba)
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                snippet.apply_operands(mblock, collect)
+            return result
+
+        @classmethod
+        def addressed(cls, mba):
+            '''Return the stack offsets whose address is taken by the immature microcode `mba`.'''
+            mcode = snippet(mba)
+            Ftaken = lambda mop: mop.t == ida_hexrays.mop_a and mop.a and mop.a.t == ida_hexrays.mop_S
+            return {mop.a.s.off for mop in snippet.operands(mcode, Ftaken)}
+
+        @classmethod
+        def stackvar_extents(cls, target):
+            '''Measure the frame extents spanned by the stack-variable operands of the `target` microcode.'''
+            layout = cls.stackvars(target)
+            if not layout:
+                return (), layout
+
+            # Since we have a layout, we can actually return the extents.
+            minimum = min(layout)
+            maximum = max(offset + width for offset, width in layout.items())
+
+            # A pointer to a stack variable can reach everything above it, and
+            # none of the operands tell us how much of that is being used. So
+            # if one of them has its address taken, then we also include what
+            # is left of the frame up to the registers that are saved in it.
+            if target.minstkref < target.stacksize:
+                minimum = min(minimum, target.minstkref)
+                maximum = max(maximum, target.stacksize - target.frregs)
+            return interface.bounds_t(minimum, maximum), layout
+
+        @classmethod
+        def foreign(cls, mba, other):
+            '''Collect the stack-variable operands from the microcode specified by `mba` that does not belong to the `other` microcode.'''
+            result = []
+
+            # Define a closure that goes through the stack-variable operands.
+            def collect(mop):
+                '''Collect every stack-variable from the operand specified by `mop` that does not belong to the current microcode.'''
+                if mop and mop.t == ida_hexrays.mop_S and mop.s.mba.this != other.this:
+                    result.append(mop)
+                return
+
+            # Iterate through each operand from each block.
+            mcode = snippet(mba)
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                snippet.apply_operands(mblock, collect)
+            return result
+
+        @classmethod
+        def unscoped(cls, mba, other):
+            '''Collect the register operands from the microcode specified by `mba` that does not belong to the `other` microcode.'''
+            processor, result = processors.hexrays, []
+
+            # Define a closure that goes through all the register operands.
+            def collect(mop):
+                '''Collect every register from the operand specified by `mop` that is not within scope of the microcode.'''
+                if mop and mop.t == ida_hexrays.mop_r and not processor.register.has(other, mop):
+                    result.append(mop)
+                return
+
+            # Iterate through each operand from each block.
+            mcode = snippet(mba)
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                snippet.apply_operands(mblock, collect)
+            return result
+
+        @classmethod
+        def spanning_kregs(cls, mba):
+            '''Collect the temporary registers referenced by more than one block from the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+
+            # Define a closure that goes through all of the register operands.
+            registers = {mreg for mreg in []}
+            def collect(mop):
+                '''Add every register from the operand specified by `mop` to a set.'''
+                if mop and mop.t == ida_hexrays.mop_r and ida_hexrays.is_kreg(mop.r):
+                    registers.add(mop.r)
+                return
+
+            # Iterate through each of the mba microblocks and tally up a
+            # histogram for each available microregister in the microblock.
+            counts = {}
+            for mblock in map(mcode.get_mblock, range(mcode.qty)):
+                registers.clear()
+                snippet.apply_operands(mblock, collect)
+                for mreg in registers:
+                    counts[mreg] = counts.get(mreg, 0) + 1
+                continue
+            return {mreg for mreg, count in counts.items() if count > 1}
+
+        @classmethod
+        def reserve(cls, mba, source, *align):
+            '''Reserve space in the frame of the microcode specified by `mba` for the stack variables from the `source` microcode.'''
+            bounds, _ = cls.stackvar_extents(source)
+            if bounds:
+                return snippet.frame_allocate(mba, bounds, *align)
+            return 0
+
+        @classmethod
+        def rehome_stackvars(cls, mba, source, delta):
+            '''Rehome the stack-variable operands shifted by `delta` from the `source` microcode onto the microcode specified by `mba`.'''
+            mcode, processor = snippet(mba), processors.hexrays
+
+            # Define a closure that goes through the stack-variable operands.
+            def rewrite(mop):
+                '''Re-assign a translated offset for each stack-variable operand specified by `mop`.'''
+                if mop and mop.t == ida_hexrays.mop_S:
+                    moved = processor.operand.stackvar(mba, mop.s.off + delta, mop.size)
+                    moved.set_udt() if mop.is_udt() else None
+                    mop.assign(moved)
+
+                # A scattered operand also refers to its microcode, and it can
+                # have some of its parts in the frame. Python would give up the
+                # microcode if we assign it, so we use the one from a block.
+                elif mop and mop.t == ida_hexrays.mop_sc:
+                    mop.scif.mba = mcode.get_mblock(0).mba
+                    for part in mop.scif.scattered():
+                        if part.is_stkoff():
+                            part.set_stkoff(part.stkoff() + delta)
+                        continue
+                    return
+                return
+
+            # Iterate through each operand from each source block.
+            snippet.apply_operands(source, rewrite)
+            return
+
+        @classmethod
+        def allocate_kregs(cls, mba, source):
+            '''Allocate a fresh caller register in `mba` for each temporary register of the `source` microcode.'''
+            mapping, processor, kregs = {}, processors.hexrays, cls.kregs(source)
+            for kreg, width in kregs.items():
+                mapping[kreg] = processor.register.allocate(mba, width)
+            return mapping
+
+        @classmethod
+        def rehome_calls(cls, mba, source, bounds, delta, *reachable):
+            '''Rehome the memory that each call from the `source` microcode can reach within the `bounds` of its frame onto the microcode specified by `mba` by moving it by `delta`, and add the `reachable` memory to every call that can reach anything.'''
+            mcode, processor = snippet(mba), processors.hexrays
+            start, stop = bounds.bounds if isinstance(bounds, interface.location_t) else sorted(bounds)
+            regions = map(mcode.get_std_region, [ida_hexrays.MMIDX_LVARS, ida_hexrays.MMIDX_GLBHIGH])
+            base, limit = (region.off for region in regions)
+            region = interface.bounds_t(base + start, base + stop)
+
+            # Define a closure that translates the memory for a call. Its stack
+            # is the frame of the callee, and only the part within the bounds
+            # is still there. If it can reach all of the global memory, then it
+            # was given a pointer that the decompiler knows nothing about. So,
+            # it can also reach whatever the callee was able to.
+            [memory] = reachable if reachable else [ida_hexrays.ivlset_t()]
+            def relocate(locations):
+                '''Return the memory from the `locations` that a call can reach in the microcode.'''
+
+                # Find every access within the given bounds that intersect with
+                # the locations we were passed.
+                interval = ida_hexrays.ivl_t(region.left, region.size)
+                inside = list.intersection(locations, interval)
+
+                # Find every location access that is outside the lvars region.
+                interval = ida_hexrays.ivl_t(base, limit - base)
+                outside = list.difference(locations, interval)
+
+                # Translate the inner lvars region of accesses, and join them
+                # back together with every location outside the lvars region.
+                translated = list.translate(inside, region, delta)
+                result = list.union(outside, translated)
+                if locations.contains(0):
+                    unioned = list.union(result, memory)
+                else:
+                    unioned = result
+                return list.memory(unioned)
+
+            # Go through the call information from each call and grab its
+            # visible memory so that we can relocate it and update the operand.
+            for mop in snippet.operands(source, processor.operand.is_callinfo):
+                visible = processor.operand.call.visible(mop)
+                relocated = relocate(visible)
+                processor.operand.call.visible(mop, relocated)
+
+                # Grab whatever is spoiled by the call information, and then
+                # translate its memory locations to update its operand.
+                spoiled = processor.operand.call.spoiled(mop)
+                registers = list.registers(spoiled)
+                relocated = relocate(list.memory(spoiled))
+                processor.operand.call.spoiled(mop, list.union(registers, relocated))
+
+                # Reset its sp value and adjust the top of the stack arguments.
+                mop.f.call_spd = mop.f.stkargs_top = 0
+            return
+
+        @classmethod
+        def rename_kregs(cls, mba, registers, *blocks):
+            '''Rename the temporary registers in the specified `blocks` or every block of the microcode `mba` according to the mapping in `registers`.'''
+            mcode, mapping, expanded, sized = snippet(mba), {}, {}, {index for index in []}
+
+            # Go through each register and the one that it gets renamed to.
+            for register, selected in registers.items():
+                indices = []
+
+                # Resolve both of them to an index. An integer is already an
+                # index, and anything else is selected from the architecture.
+                for item in [register, selected]:
+                    resolved = item if isinstance(item, types.integer) else microarchitecture.select_partial(item)
+
+                    # If it's a part of a register, then convert its position
+                    # from bits to bytes and add it to the register's index.
+                    if isinstance(resolved, interface.partialregister_t):
+                        shift, _ = divmod(resolved.position, 8)
+                        indices.append(resolved.register.id + shift)
+
+                    # If it's already an index, then we can use it as-is.
+                    elif isinstance(resolved, types.integer):
+                        indices.append(resolved)
+
+                    # Otherwise, it's a register and we just need its index.
+                    else:
+                        indices.append(resolved.id)
+                    continue
+
+                # Map the first byte of the register to its new index.
+                operator.setitem(mapping, *indices)
+
+                # Refuse a replacement that is too narrow for the register.
+                if isinstance(register, interface.register_t) and isinstance(selected, (interface.register_t, interface.partialregister_t)) and selected.bits < register.bits:
+                    raise exceptions.InvalidParameterError(u"{:s}.rename_kregs({:#x}, {!r}) : Unable to rename the register ({!r}) to a register ({!r}) whose width ({:d}) is narrower than its own ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), registers, register, selected, selected.bits, register.bits))
+
+                # Get the size from the register, or its replacement if we were
+                # only given an index.
+                source, target = indices
+                sizes = [item.size for item in [register, selected] if isinstance(item, interface.register_t)]
+
+                # The first byte has already been mapped. So we expand each of
+                # the others to the byte at the same offset in the new one.
+                indices = range(1, sizes[0]) if sizes else []
+                for index in indices:
+                    expanded[source + index] = target + index
+
+                # If we know the size, then track every byte of the register.
+                # This is used to check if an operand gets split up by this.
+                if sizes:
+                    sized.update(range(source, source + sizes[0]))
+                continue
+
+            # Now we can add the expanded bytes to the mapping. If any of them
+            # were explicitly given to us, then those are already in the mapping
+            # and we can just leave them alone.
+            for key, value in expanded.items():
+                mapping.setdefault(key, value)
+
+            # If the mapping is empty, then there's nothing for us to rename.
+            if not mapping:
+                return
+
+            # Define a closure that renames the register for an operand. An
+            # operand can also cover two registers that are next to each other,
+            # like a 64-bit value that is stored in two 32-bit registers. If
+            # they aren't next to each other after being renamed, then we need
+            # to collect the operands so that we can turn them into a pair.
+            pairs = []
+            def rewrite(mop):
+                '''Re-assign the microregisters for each register microoperand specified by `mop`.'''
+                if mop and mop.t == ida_hexrays.mop_r:
+                    half, _ = divmod(mop.size, 2)
+
+                    # Get the new index for the first byte of the operand, and
+                    # the first byte of its upper half. If one of them is not in
+                    # the mapping, then it just keeps the index that it has.
+                    low, high = (mapping.get(index, index) for index in [mop.r, mop.r + half])
+
+                    # If the upper half does not follow the lower-half anymore,
+                    # then collect it. We can only tell if we know the size of
+                    # one of the registers. Otherwise only the first byte is
+                    # mapped, and it would look like the upper half was left.
+                    if half > 0 and high != low + half and {mop.r, mop.r + half} & sized:
+                        pairs.append((mop, low, high, half))
+
+                    # If both halves are still together, then we only need to
+                    # change the index that the operand starts at.
+                    elif mop.r in mapping:
+                        mop.r = low
+                    return
+                return
+
+            # Apply our closure to every operand from each of the blocks. If we
+            # weren't given any blocks to use, then this means all of them.
+            for block in snippet.blocks.ordered(mcode, *blocks):
+                snippet.apply_operands(mcode.get_mblock(block), rewrite)
+
+            # Now we can turn the operands we collected into pairs. We had to
+            # wait until every operand was visited, because the visitor also
+            # goes through the halves of a pair which could rename them twice.
+            for mop, low, high, half in pairs:
+                mop.make_reg_pair(low, high, half)
+            return
+
+        @classmethod
+        def attempt(cls, mba, *maturity):
+            '''Advance the immature microcode in `mba` to the specified `maturity` to allow the decompiler to reoptimize and allocate its local variables.'''
+            [mmat] = maturity if maturity else [ida_hexrays.MMAT_LVARS]
+            if mba.maturity >= mmat:
+                return ida_hexrays.MERR_OK, mba
+
+            # Advance through each maturity until we get to the one that was
+            # requested, and return the error code if the decompiler refuses.
+            soft = {ida_hexrays.MERR_BLOCK, ida_hexrays.MERR_REDO, ida_hexrays.MERR_STOP}
+            source, guard = mba.maturity, 2 * (mmat - mba.maturity) + 4
+            while mba.maturity < mmat and guard > 0:
+                guard, before, mba.reqmat = guard - 1, mba.maturity, mmat
+
+                # Attempt to optimize the microcode globally.
+                rc = mba.optimize_global()
+
+                # Stop on a hard error, after rescoping the registers.
+                if rc and rc not in soft:
+                    processors.hexrays.register.rescope(mba, source)
+                    return rc, mba
+
+                # A redo request marks the microcode as optimized without
+                # advancing. So we clear the flag to optimize it again so that
+                # register operands don't remain in the CTREE (INTERR 50391),
+                # and so `mba_t.alloc_lvars` won't freak out (INTERR 50356).
+                elif rc == ida_hexrays.MERR_REDO:
+                    mba.clr_mba_flags(ida_hexrays.MBA_GLBOPT)
+
+                # Stop on a stall, as the maturity did not change.
+                elif mba.maturity == before:
+                    break
+                continue
+
+            # Stopping before the last maturity of the optimizer is an error.
+            if mba.maturity < min(mmat, ida_hexrays.MMAT_GLBOPT3):
+                processors.hexrays.register.rescope(mba, source)
+                return rc or ida_hexrays.MERR_STOP, mba
+
+            # The pre-allocation of local variables (`MBA_LVARS0`) leaves the
+            # decompiler trusting its chains, but rebuilding the graph drops
+            # them. So, we make them again to avoid `mba_t.alloc_lvars`
+            # dereferencing a null graph for use-def (INTERR 50346) or def-use
+            # (INTERR 50347).
+            if mba.maturity < ida_hexrays.MMAT_LVARS <= mmat and mba.get_mba_flags() & ida_hexrays.MBA_LVARS0:
+                graph = mba.get_graph()
+                graph.get_ud(ida_hexrays.GC_REGS_AND_STKVARS), graph.get_du(ida_hexrays.GC_REGS_AND_STKVARS)
+
+            # Now it should be safe to allocate local variables in the code.
+            if mba.maturity < ida_hexrays.MMAT_LVARS <= mmat:
+                mba.alloc_lvars()
+
+            # Finally we can rescope and return the final maturity.
+            processors.hexrays.register.rescope(mba, source)
+            return ida_hexrays.MERR_OK, mba
+
+        @classmethod
+        def advance(cls, mba, *maturity):
+            '''Advance the immature microcode in `mba` to the specified `maturity` to allow the decompiler to reoptimize and allocate its local variables.'''
+            [mmat] = maturity if maturity else [ida_hexrays.MMAT_LVARS]
+            soft = {ida_hexrays.MERR_BLOCK, ida_hexrays.MERR_REDO, ida_hexrays.MERR_STOP}
+            rc, mcode = cls.attempt(mba, *maturity)
+
+            # A hard error means that the decompiler refused to advance it.
+            if rc and rc not in soft:
+                raise internal.exceptions.DisassemblerError(u"{:s}.advance({:#x}{!s}) : Refused to advance the microcode to maturity ({:d}) ({:d}).".format('.'.join([__name__, 'snippet', 'immature']), snippet.address(mba), ", {!s}".format(*maturity) if maturity else '', mmat, rc))
+
+            # Any other error means that the microcode stopped short of it.
+            elif rc:
+                raise internal.exceptions.DisassemblerError(u"{:s}.advance({:#x}{!s}) : Unable to advance the microcode past maturity ({:d}) to the requested maturity ({:d}) ({:d}).".format('.'.join([__name__, 'snippet', 'immature']), snippet.address(mba), ", {!s}".format(*maturity) if maturity else '', mba.maturity, mmat, rc))
+            return mcode
+
+        @classmethod
+        def containers(cls, mba, target, registers):
+            '''Return the full registers for the list `registers` of the microcode `mba` that can be replaced by a temporary one in the callee `target`.'''
+            (nbytes, _), result = divmod(interface.database.bits(), 8), {register for register in []}
+            stack = list.encode(microarchitecture.select(microarchitecture.full('sp'), 8 * nbytes))
+            physical = list.encode(microarchitecture.physical)
+            temporaries = ida_hexrays.get_temp_regs()
+
+            # Remove the stack pointer, the condition codes, the temporary
+            # registers of the decompiler, and the temporary registers of the
+            # callee. The temporary registers of the decompiler are also
+            # removed because they cannot cross a block (INTERR 50920).
+            selected = ida_hexrays.mlist_t()
+            selected.add(registers)
+            selected.sub(stack)
+            selected.sub(ida_hexrays.mlist_t(0, 8))
+            selected.sub(temporaries)
+            for index, width in cls.kregs(target).items():
+                selected.sub(ida_hexrays.mlist_t(index, width))
+            selected.intersect(physical)
+
+            # Now we can resolve whatever is left to the register holding it,
+            # but only up to the widest temporary register (16 bytes) so that
+            # one can be allocated for it (INTERR 50421).
+            register_sizes = {1, 2, 4, 8, 16}
+            for item in list(mba, selected):
+                full = item.register if isinstance(item, interface.partialregister_t) else microarchitecture.full(item)
+                if microarchitecture.has(full, 8 * nbytes) and item.bits <= 8 * nbytes < full.bits:
+                    container = microarchitecture.select(full, 8 * nbytes)
+                else:
+                    container = full
+
+                # Use the first that can be allocated and contains the item. If
+                # it is wider than a pointer, then we prefer the item itself.
+                candidates, encoded = [item, container] if item.bits > 8 * nbytes else [container, item, full], list.encode(item)
+                fitting = [register for register in candidates if isinstance(register, interface.register_t) and register.size in register_sizes]
+                holding = [register for register in fitting if register.id >= 0 and list.encode(register).includes(encoded)]
+                result.update(holding[:1])
+            return result
+
+        @classmethod
+        def preserved(cls, mba, target, call):
+            '''Return the full registers that the interior blocks of `target` may define, or that the `call` in `mba` passes an argument in, and that the `call` does not spoil.'''
+            processor = processors.hexrays
+
+            # Collect the registers that the interior blocks may define. The
+            # registers of a temporary list do not outlive it (INTERR 50313),
+            # so we hold onto the list while adding its registers.
+            interior = snippet.blocks.interior(target)
+            defined = snippet.blocks.maydefs(target, interior)
+            registers = list.encode(defined.reg)
+
+            # Passing an argument in a register also defines it.
+            callinfo = processor.instruction.callinfo(call) or []
+            for _, _, storage in callinfo[1:]:
+                if isinstance(storage, (internal.types.list, interface.register_t, interface.partialregister_t)):
+                    registers.add(list.encode(storage))
+                continue
+
+            # The result can be in a single register or a pair of them. If the
+            # call does not return anything, then there aren't any registers.
+            results = []
+            for _, _, storage in callinfo[:1]:
+                if isinstance(storage, internal.types.list):
+                    results.extend(storage)
+                elif isinstance(storage, (interface.register_t, interface.partialregister_t)):
+                    results.append(storage)
+                continue
+
+            # The result of the call has to survive, so remove each register
+            # that holds it. The call might only spoil a part of it, so we also
+            # need to remove the full one unless it's a container without an
+            # index, such as the one for the registers of the FPU.
+            for register in results:
+                selected = register.register if isinstance(register, interface.partialregister_t) else register
+                full = microarchitecture.full(selected)
+                for item in [selected, full] if full.id >= 0 else [selected]:
+                    registers.sub(list.encode(item))
+                continue
+
+            # Remove the registers that the call spoils, since the caller does
+            # not expect any of them to survive.
+            registers.sub(processor.instruction.spoiled(call))
+            return cls.containers(mba, target, registers)
+
+        @classmethod
+        def protect(cls, mba, *opcode):
+            '''Mark every definition reaching an instruction from the microcode `mba` containing the given `opcode` so that it does not propagate and return the modified microcode.'''
+            [selected] = opcode if len(opcode) == 1 else [ida_hexrays.m_ext]
+            if len(opcode) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.protect({:#x}{:s}) : Unable to protect the definitions within the given microcode ({:#x}) due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mba), ''.join(", {!r}".format(item) for item in opcode), snippet.address(mba), len(opcode)))
+
+            # The optimizer folds a value into an operand of a copied external
+            # instruction which is refused by the verifier (INTERR 50808),
+            # unless what it reaches does not propagate. So, we start from each
+            # marked instruction.
+            mcode, coordinates, pending = snippet(mba), {}, []
+            for block in range(mcode.qty):
+                for _, index, minsn in snippet.blocks.iterate(mcode, block):
+                    identity = int(minsn.this)
+                    coordinates[identity] = block, index
+                    if minsn.iprops & ida_hexrays.IPROP_DONT_PROP and minsn.contains_opcode(selected):
+                        pending.append((block, index, minsn))
+                    continue
+                continue
+
+            # Walk transitively because the optimizer can see through a copy
+            # and fold the value into the "l" operand (INTERR 50807), the "r"
+            # operand (INTERR 50808), or the "d" operand (INTERR 50809).
+            protected = {int(minsn.this) for _, _, minsn in pending}
+            while pending:
+                block, index, minsn = pending.pop()
+                mblock = mcode.get_mblock(block)
+                uses = list.copy(snippet.block.uses(mblock, minsn))
+
+                # Find where to search backwards from. If the instruction does
+                # not use anything, then there is nothing that reaches it.
+                if uses.empty():
+                    continue
+                elif index > 0:
+                    origins = [(block, index - 1)]
+                else:
+                    origins = [predecessor for predecessor in snippet.blocks.predecessors(mcode, block)]
+
+                # Go through every definition that reaches the instruction.
+                for origin in origins:
+                    chains = processors.hexrays.chain.reaching(mcode, snippet.chain.reaching, origin, uses)
+                    for _, definitions in chains.items():
+                        for definition in definitions:
+                            identity = int(definition.this)
+                            if identity in protected:
+                                continue
+
+                            # Mark the definition and everything nested in it,
+                            # since the optimizer can replace a move with its
+                            # nested instruction.
+                            for item in processors.hexrays.instruction.subinstructions(definition):
+                                item.iprops |= ida_hexrays.IPROP_DONT_PROP
+                            container, place = coordinates[identity]
+                            pending.append((container, place, definition))
+                            protected.add(identity)
+                        continue
+                    continue
+                continue
+            return mcode
+
+        @classmethod
+        def splice(cls, mba, location, target, *align):
+            """Splice the immature `target` microcode into the microcode specified by `mba` at the coordinate selected by `location`.
+
+            This function returns a tuple containing the scratch and a
+            dictionary mapping the coordinate of each call that was spliced into
+            `mba` to the address of its callee. The scratch is a dictionary of
+            every register or frame location that was allocated in order to lift
+            a call, evaluate an argument, or rename and preserve a register
+            while performing the splice.
+            """
+            mcode, processor = snippet(mba), processors.hexrays
+            nbytes, _ = divmod(interface.database.bits(), 8)
+            entry, calls = 1, {ida_hexrays.m_call, ida_hexrays.m_icall}
+            description = ''.join(", {!r}".format(item) for item in align)
+
+            # Define some closures for identifying instructions and operands.
+            Fis_call = lambda minsn: minsn.opcode in calls
+            Fop_call = lambda mop: processor.operand.is_instruction(mop, calls)
+            Fop_register = lambda mop: mop.t == ida_hexrays.mop_r
+
+            # The alignment is a single optional value, so we abort if we were
+            # given anything more than that.
+            if len(align) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), len(align)))
+
+            # Validate the target to make sure that it has something to splice.
+            elif target.qty < 3:
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} as it has no interior microblocks ({:d}) that can be spliced.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), target.qty))
+
+            # The location must be an instruction or operand coordinate.
+            elif not isinstance(location, types.tuple):
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that is not the coordinate of an instruction or an operand.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), location))
+            elif len(location) not in {2, 3}:
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that is not the coordinate of an instruction or an operand.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), location))
+            elif not isinstance(location[0], (types.integer, ida_hexrays_types.mblock_t)):
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that is not the coordinate of an instruction or an operand.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), location))
+
+            # Unpack the location, and identify each instruction in its block.
+            block, selected = snippet.blocks.id(mcode, location[0]), location[1]
+            mblock, path = mcode.get_mblock(block), location[2] if len(location) == 3 else u''
+            identities = {int(minsn.this) for minsn in snippet.block(mcode, mblock)}
+
+            # If the instruction is not in the block, then search for the
+            # operand that it is nested in.
+            if len(location) == 2 and isinstance(selected, ida_hexrays_types.minsn_t) and int(selected.this) not in identities:
+                iterable = ((coordinate, item) for coordinate, item in snippet.site(mcode, selected) if len(coordinate) == 3)
+                filtered = (coordinate for coordinate, item in iterable if coordinate[0] == block and int(item.d.this) == int(selected.this))
+                _, instruction, path = builtins.next(filtered, (block, None, path))
+
+            # Otherwise it's a coordinate, and it only needs to be normalized.
+            elif len(location) == 2:
+                _, instruction = processor.chain.coordinate(mcode, (mblock, selected))
+
+            else:
+                _, instruction = processor.chain.coordinate(mcode, location)
+
+            # Now we can grab the instruction. If there isn't a path and it
+            # closes its block, then it can also be a branch that has an edge.
+            top, edge = None, None
+            if isinstance(instruction, types.integer) and 0 <= instruction < len(identities):
+                top = snippet.block(mcode, mblock, instruction)
+
+            if top and not path and not top.next:
+                edge = processor.instruction.edge(top)
+
+            # Figure out what was selected. If the call has to be lifted out of
+            # its instruction, then we keep its path in `nested`.
+            if top is None:
+                call, nested = None, u''
+
+            # If it's a branch, then there's no call and we just needs its edge.
+            elif edge:
+                call, nested = None, u''
+
+            # Without a path, the call is the instruction or the source of an
+            # assignment. If it is not assigned to a register or a stack
+            # variable, then we treat it as nested.
+            elif not path:
+                if Fis_call(top):
+                    nested = u''
+                elif processor.instruction.is_assignment(top):
+                    nested = u''
+                else:
+                    nested = u'l'
+                call = processor.instruction.call(top)
+
+            # If the path is for the source of an assignment, then it selects
+            # the same call that we would get without a path. So, whether it is
+            # nested also depends on where the assignment puts its result.
+            elif path == u'l' and top.opcode == ida_hexrays.m_mov:
+                if processor.instruction.is_assignment(top):
+                    nested = u''
+                else:
+                    nested = u'l'
+                call = processor.instruction.call(top)
+
+            # Any other path has got to be for an operand that is exactly a call
+            # that is nested inside of the instruction.
+            else:
+                operand = processor.operand(top, path)
+                call, nested = operand.d if Fop_call(operand) else None, path
+
+            # If there's no branch or call, then there is nothing to replace.
+            if not edge and not call:
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Unable to splice the microcode for {:#x} at a location ({!r}) that does not select a call or a branch.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), location))
+
+            # If it's a call, then check that we support each of the locations
+            # it uses. This needs to be done before changing any microcode.
+            elif call and not cls.graftable_call(call):
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the call at {:#x} because it uses a location for an argument or its result that is unsupported.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, call.ea))
+
+            # Get the arguments of the call and where each one is passed.
+            sitearguments, storages = [], []
+            if call:
+                callinfo = processor.instruction.callinfo(call) or []
+                sitearguments = processor.instruction.arguments(call)
+                storages = [storage for _, _, storage in callinfo[1:]]
+
+            # Only the arguments after the fixed ones are variadic.
+            remaining = storages
+            if storages and call.d.f.is_vararg():
+                remaining = storages[call.d.f.solid_args:]
+            stacked = all(isinstance(storage, interface.location_t) for storage in remaining)
+
+            # If the callee saved its variadic arguments outside of the shadow
+            # area, then we can only pass them on the stack.
+            incoming = int(target.inargoff - target.shadow_args)
+            if target.minargref < incoming and not stacked:
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the call at {:#x} because one of its arguments can not be passed to the microcode for {:#x}.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, call.ea, snippet.address(target)))
+
+            # Find the first argument that is on the stack. The distance from
+            # it to any others is the same for both the caller and callee.
+            offsets = [storage.offset for storage in storages if isinstance(storage, interface.location_t)]
+            first = min(offsets) if offsets else 0
+
+            # Find the slot in the frame of the callee for each argument. A
+            # register only has one if there is a shadow area.
+            slots, (extents, layout) = {}, cls.stackvar_extents(target)
+            for position, (argument, storage) in enumerate(zip(sitearguments, storages)):
+                size = argument.size if argument.size > 0 else nbytes
+                if isinstance(storage, interface.location_t):
+                    left = int(target.inargoff + int(storage - first))
+                elif position * nbytes < target.shadow_args:
+                    left, size = incoming + position * nbytes, min(size, nbytes)
+                else:
+                    continue
+
+                # Check if any operand of the callee uses a part of this slot.
+                slot, accessed = interface.bounds_t(left, left + size), False
+                for offset, width in layout.items():
+                    if slot.overlaps(interface.bounds_t(offset, offset + width)):
+                        accessed = True
+                    continue
+
+                # Keep it if the callee uses or can reach it with a pointer.
+                if accessed or target.minargref <= left:
+                    slots[position] = slot
+                continue
+
+            # Get the boundaries of everything that needs space in the frame.
+            # This is each slot that the callee reads, and its stack variables.
+            needed = [slots[position] for position in sorted(slots)]
+            if extents:
+                needed.append(extents)
+
+            bounds = interface.bounds_t(0, 0)
+            if needed:
+                bounds = functools.reduce(operator.or_, needed)
+
+            # An argument or nested call might need a temporary. A register can
+            # not be wider than 16 bytes (INTERR 50421), so anything wider than
+            # that needs to be stored in the frame.
+            sizes = []
+            if call:
+                sizes.extend(mop.size for mop in sitearguments)
+                sizes.extend(mop.size for _, mop in processor.operand.paths(top, Fop_call))
+            sizes = [size for size in sizes if size > 16]
+
+            # Align all of the sizes so that we can take their total to get the
+            # extent. If there is not enough space and the frame can't grow,
+            # then we refuse the splice before changing any microcode.
+            scale = max(itertools.chain([nbytes], align))
+            iterable = ((size, divmod(-size, scale)) for size in itertools.chain([bounds.size], sizes))
+            extent = sum(size + adjustment for size, (_, adjustment) in iterable)
+            if extent and snippet.frame_space(mcode, extent) < 0 and snippet.frame_fixed(mcode):
+                raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the microcode for {:#x} at {:#x} because it needs space in a frame that can not grow due to its variable argument list.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, snippet.address(target), top.ea))
+
+            # Figure out the path of the call within the nested instruction.
+            # Everything nested under this path is evaluated before the call.
+            if nested:
+                prefix = nested
+            elif edge or Fis_call(top):
+                prefix = u''
+            else:
+                prefix = u'l'
+
+            # Lift each of the other calls that can change something, since
+            # they still have to run before the arguments are passed.
+            lifted = []
+            paths = processor.operand.paths(top, Fop_call) if call else []
+            for path, mop in paths:
+                if path == prefix:
+                    pass
+                elif not path.startswith(prefix):
+                    pass
+                elif mop.d.has_side_effects():
+                    lifted.append((block, instruction, path))
+                elif not processor.instruction.overwrites(mcode, mop.d).empty():
+                    lifted.append((block, instruction, path))
+                continue
+
+            # If the call is nested, then it needs to be lifted too because
+            # only an entire instruction can be replaced.
+            if nested:
+                lifted.append((block, instruction, nested))
+
+            # Now we can proceed to lift them. Each one is put into a statement
+            # in front of the original instruction, in the order that they run.
+            scratch, statement = {}, top
+            if lifted:
+                scratch = snippet.hoist(mcode, lifted)
+
+            # If the call was nested, then its statement is the last one.
+            if nested:
+                statement = snippet.block(mcode, mblock, instruction + len(scratch) - 1)
+
+            # Get the targeted block now, since its id can change later.
+            ea, edgeblock = statement.ea, None
+            if edge:
+                edgeblock = mcode.get_mblock(edge.b)
+
+            # Allocate a kernel register for each one used by the callee, so
+            # that they don't clash with the ones that are used by the caller.
+            renaming = cls.allocate_kregs(mcode, target)
+            scratch.update(renaming)
+
+            # Sort the registers of the callee to figure out which ones can be
+            # renamed. They can be used without an operand (unnamed), be read
+            # next to a call that spoils them (spoiled), have to be kept
+            # (fixed), or be written to by an operand (assigned).
+            unnamed, spoiled, fixed, assigned = (ida_hexrays.mlist_t() for _ in range(4))
+            for id in snippet.blocks.interior(target):
+                original = target.get_mblock(id)
+                for minsn in snippet.block(target, original):
+                    used = snippet.block.uses(original, minsn)
+                    defined = snippet.block.defs(original, minsn)
+                    external = minsn.contains_opcode(ida_hexrays.m_ext)
+
+                    # Get the registers spoiled by each nested call.
+                    spoils = []
+                    for callpath, mop in processor.operand.paths(minsn, Fop_call):
+                        spoils.append((callpath, processor.instruction.spoiled(mop.d)))
+
+                    # The destination of a call is its arguments, which are
+                    # only read.
+                    modifies = minsn.modifies_d() and not processor.operand.is_callinfo(minsn.d)
+
+                    # Separate the registers that are named by an operand. An
+                    # external instruction uses the same registers regardless
+                    # of its operands.
+                    named = [] if external else processor.operand.paths(minsn, Fop_register)
+                    for path, mop in named:
+                        register = ida_hexrays.mlist_t(mop.r, mop.size)
+                        if modifies and path.startswith(u'd'):
+                            defined.sub(register)
+                            assigned.add(register)
+                            continue
+
+                        # Check if it's spoiled by a call that it is not passed.
+                        used.sub(register)
+                        for callpath, changed in spoils:
+                            if path.startswith(callpath):
+                                pass
+                            elif changed.has_common(register):
+                                spoiled.add(register)
+                            continue
+                        continue
+
+                    # Anything remaining is not named by an operand.
+                    unnamed.add(used)
+                    unnamed.add(defined)
+
+                    # Keep any registers that are used implicitly, assigned by
+                    # an external instruction, or used to return a result.
+                    fixed.add(used)
+                    if external:
+                        fixed.add(defined)
+
+                    for _, mop in processor.operand.paths(minsn, processor.operand.is_callinfo):
+                        fixed.add(mop.f.return_regs)
+                    continue
+                continue
+
+            # Define a closure that creates an instruction to copy a register.
+            Fregister = processor.operand.register
+            Fcopy = lambda source, destination, size: processor.instruction.move(ea, Fregister(source, size), Fregister(destination, size))
+
+            # Preserve the registers that the caller still needs after the
+            # call. A branch does not promise to preserve anything.
+            moves, restores = [], []
+            preserved = [] if edge else cls.preserved(mcode, target, statement)
+            for register in sorted(preserved, key=operator.attrgetter('id')):
+                width, _ = divmod(register.bits, 8)
+                temporary = processor.register.allocate(mcode, width)
+                moves.append(Fcopy(register, temporary, width))
+
+                # If the callee uses the register without naming it, then we
+                # can't rename it. So we have to restore its value afterwards.
+                if list.overlaps(unnamed, register):
+                    scratch[register] = temporary
+                    restores.append(Fcopy(temporary, register, width))
+
+                # Otherwise, the callee can use the kernel register instead.
+                else:
+                    renaming[register] = temporary
+                    scratch[register.id] = temporary
+                    fixed.add(list.encode(register))
+                continue
+
+            # The optimizer loses the value of a register if it is used after a
+            # call in the same instruction spoils it. A kernel register is
+            # never spoiled, so we use one of those instead.
+            containers = cls.containers(mcode, target, spoiled)
+            for register in sorted(containers, key=operator.attrgetter('id')):
+                if list.overlaps(fixed, register):
+                    continue
+
+                # Copy it into a kernel register that the callee uses instead.
+                width, _ = divmod(register.bits, 8)
+                temporary = processor.register.allocate(mcode, width)
+                moves.append(Fcopy(register, temporary, width))
+                renaming[register] = temporary
+                scratch[register.id] = temporary
+
+                # If it's a branch and the callee assigns to this register,
+                # then the caller can be using it, so we need to copy it back.
+                if edge and list.overlaps(assigned, register):
+                    restores.append(Fcopy(temporary, register, width))
+                continue
+
+            # Map each byte of a register that we replaced to its kernel
+            # register, so that we know what the callee is using in its place.
+            renames = {}
+            for register, temporary in renaming.items():
+                if isinstance(register, interface.register_t):
+                    renames.update((register.id + index, temporary.id + index) for index in range(register.size))
+                continue
+
+            # Define a closure that gets the operand for a register that the
+            # call uses for an argument or its result. The operand is for the
+            # callee, so it needs to be renamed. We can only use a single
+            # register or a pair of them, so anything else gets refused.
+            def callee_register(storage, size):
+                '''Return an operand of the given `size` for the register that the callee uses in place of the specified `storage`.'''
+                if storage is None:
+                    return None
+                elif isinstance(storage, interface.register_t):
+                    mop = processor.operand.register(storage, size)
+                elif isinstance(storage, internal.types.list) and storage:
+                    half, _ = divmod(size, len(storage))
+                    mop = processor.operand.registerpair(storage, half)
+                else:
+                    raise exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {!r}, {:#x}{:s}) : Refusing to splice the call at {:#x} because it uses an argument or result location ({!r}) that is not a single register.".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), location, snippet.address(target), description, ea, storage))
+
+                # Rename the register, or both of them if this is a pair.
+                items = [mop.pair.lop, mop.pair.hop] if mop.t == ida_hexrays.mop_p else [mop]
+                for item in items:
+                    if item.t == ida_hexrays.mop_r:
+                        item.r = renames.get(item.r, item.r)
+                    continue
+                return mop
+
+            # Figure out the register to load an argument into. If an argument
+            # is on the stack and the callee does not read it, then we skip it.
+            loads, loaded, conflict = [], [], False
+            sitearguments = [] if edge else processor.instruction.arguments(statement)
+            for position, (argument, storage) in enumerate(zip(sitearguments, storages)):
+                size = argument.size if argument.size > 0 else nbytes
+                if not isinstance(storage, interface.location_t):
+                    destination = callee_register(storage, size)
+                elif position in slots:
+                    destination = None
+                else:
+                    continue
+
+                # A call evaluates all of its arguments before passing them. So
+                # it is a conflict if an argument uses a register that gets
+                # overwritten from loading any arguments in front of it.
+                conflict = conflict or not processor.chain.stable(mcode, loaded, argument)
+                if destination:
+                    loaded.append(processor.instruction.move(ea, argument, destination))
+                loads.append((position, destination))
+
+            # Define a closure that adjusts each of the locations in our
+            # scratch. If the frame needs to grow, then everything inside it is
+            # moved. So we use the previous offset of its arguments to figure
+            # out by how much.
+            def adjust_scratch(offset):
+                '''Move each location in the scratch by the distance between the frame arguments and their previous `offset`.'''
+                grown = mcode.inargoff - offset
+                for key, item in scratch.items() if grown else []:
+                    if isinstance(item, interface.location_t):
+                        scratch[key] = item + grown
+                    continue
+                return
+
+            # If there was a conflict, then we evaluate every argument into its
+            # own temporary first so that loading one does not affect another.
+            evaluated = loads if conflict else []
+            for position, _ in evaluated:
+                minsn = processor.instruction.call(statement)
+                argument = minsn.d.f.args[position]
+
+                # Find the path of the argument to get its coordinate. If it's
+                # in our scratch, then it was already lifted into a temporary.
+                Fmatch = lambda mop: int(mop.this) == int(argument.this)
+                [path] = (path for path, mop in processor.operand.paths(minsn, Fmatch))
+                coordinate = block, instruction, prefix + path
+                if coordinate in scratch:
+                    continue
+
+                # Otherwise, move it into a temporary. This can grow the frame.
+                offset = mcode.inargoff
+                temporary, _ = snippet.materialize_variable(mcode, mblock, statement, argument)
+                adjust_scratch(offset)
+                scratch[coordinate] = temporary
+
+            # Reserve the space in the frame. This can move the variables of
+            # the caller, so it is done before copying any operands.
+            offset, delta = mcode.inargoff, 0
+            if needed:
+                delta = snippet.frame_allocate(mcode, bounds, *align)
+            adjust_scratch(offset)
+
+            # Load each argument into its register. If the callee also reads it
+            # from the frame, then it needs to be stored into its slot as well.
+            # We do that from its register, after the arguments have been loaded.
+            stores = []
+            sitearguments = [] if edge else processor.instruction.arguments(statement)
+            for position, destination in loads:
+                argument, slot = sitearguments[position], None
+                if position in slots:
+                    left, size = slots[position].left + delta, slots[position].size
+                    slot = processor.operand.stackvar(mcode, int(left), int(size))
+
+                # If there isn't a register, then we store it into its slot.
+                if not destination:
+                    moves.append(processor.instruction.move(ea, argument, slot))
+                    continue
+
+                # Otherwise, load its register and copy that into any slot.
+                moves.append(processor.instruction.move(ea, argument, destination))
+                if slot:
+                    source = callee_register(storages[position], slot.size)
+                    stores.append(processor.instruction.move(ea, source, slot))
+                continue
+            moves.extend(stores)
+
+            # If the call assigns its result to something, then grab the
+            # operand that it gets assigned and the location it gets returned.
+            result, callinfo = None, []
+            if not edge and processor.instruction.is_assignment(statement):
+                result = processor.operand.copy(statement.d)
+                callinfo = processor.instruction.callinfo(statement) or []
+
+            # Once the callee is done, we need to restore the registers and
+            # copy its result to where the caller wants. The result has to be
+            # last, since it can be assigned to the registers that we restore.
+            epilogue = [minsn for minsn in restores]
+            if callinfo:
+                _, _, storage = callinfo[0]
+                source = callee_register(storage, result.size if result.size else nbytes)
+                if source:
+                    epilogue.append(processor.instruction.move(ea, source, result))
+
+            # Next we figure where to resume after the splice. We do this by
+            # finding the following instruction and collecting each successor.
+            following, iterable = statement.next, map(mcode.get_mblock, mblock.succset)
+            successors = [successor for successor in iterable]
+
+            # Every block that we add goes in front of the exit, so a block
+            # that falls into the exit would fall into the first one that we
+            # added instead. This makes a path that skips the code assigning
+            # our kernel registers, and so the decompiler can treat them as
+            # arguments of the function. On 32-bit, this fails when allocating
+            # the variables (INTERR 51049). It also fails on 64-bit, but with a
+            # different error (INTERR 52368). To avoid both of them, each case
+            # seals the exit so that the block keeps its path to it.
+
+            # A branch keeps its block, so it resumes at the block that its
+            # edge was originally targeting. If there are registers to restore,
+            # then we do it in a new block that continues to the original one.
+            if edge:
+                snippet.blocks.seal_exit(mcode)
+                continuation = edgeblock
+                if epilogue:
+                    last = mcode.get_mblock(mcode.qty - 2)
+                    continuation = snippet.block.trampoline(last, continuation, ea)
+                    snippet.block.insert(continuation, epilogue)
+
+            # If a call has instructions after it, then we cut its block behind
+            # the call so that they become a tail of their own. A temporary
+            # register of the decompiler can't be live across that cut
+            # (INTERR 50920), so we save each one into a kernel register and
+            # restore it in the tail.
+            elif following:
+                _, registers = snippet.block.spill_temporaries(mblock, statement)
+
+                # The instructions that save them were added after the call. We
+                # are replacing the call with a goto that has to close its
+                # block, so each of these needs to be moved in front of it.
+                for _ in registers:
+                    minsn = statement.next
+                    mblock.remove_from_block(minsn)
+                    snippet.block.insert(mblock, minsn, statement)
+                scratch.update(registers)
+
+                # Now we can detach the tail, which also seals the exit and
+                # gives the tail the address of the call. If a tail doesn't
+                # have an address, then the decompiler can merge it with
+                # another block and add a goto that doesn't have an address
+                # either (INTERR 50795).
+                continuation = snippet.block.detach(mblock, statement)
+                snippet.block.insert(continuation, epilogue, following)
+
+            # If the call closes its block, then resume at its successor.
+            elif successors:
+                snippet.blocks.seal_exit(mcode, mblock)
+                [continuation] = successors
+                if epilogue:
+                    last = mcode.get_mblock(mcode.qty - 2)
+                    continuation = snippet.block.trampoline(last, continuation, ea)
+                    snippet.block.insert(continuation, epilogue)
+
+            # Otherwise the call does not return, and we use the exit block
+            # since there isn't anything for us to resume executing at.
+            else:
+                snippet.blocks.seal_exit(mcode, mblock)
+                continuation = mcode.get_mblock(mcode.qty - 1)
+
+            # The callee can reach the same memory that the call was able to. A
+            # branch does not have this information, so we use whatever a
+            # pointer can reach.
+            if edge:
+                reachable = mcode.aliased_memory
+            else:
+                reachable = processor.instruction.call(statement).d.f.visible_memory
+
+            # Now we can clone each of the interior blocks belonging to the
+            # callee, and then move the clones onto the frame and the registers
+            # that we've allocated.
+            cloned = snippet.blocks.clone(mcode, target, ea, continuation)
+            for _, clone in cloned:
+                cls.rehome_stackvars(mcode, clone, delta)
+                cls.rehome_calls(mcode, clone, bounds, delta, reachable)
+            cls.rename_kregs(mcode, renaming, [clone for _, clone in cloned])
+
+            # Wire the call or branch into the entry. A branch copies its
+            # registers in a separate block, since it can change them.
+            entry = builtins.next(clone for id, clone in cloned if id == entry)
+            if edge and moves:
+                front = snippet.block.new(mcode)
+                front.start, front.end = ea, ea + 1
+                snippet.block.connect(front, entry)
+                snippet.block.insert(front, moves)
+                edge.b = front.serial
+
+            # If there isn't anything to copy, then we only retarget its edge.
+            elif edge:
+                edge.b = entry.serial
+
+            # A call is rewritten into a goto that goes to the entry block. The
+            # arguments get loaded in front of the call, rather than in the
+            # entry block, because the entry block can also be a loop.
+            else:
+                snippet.block.insert(mblock, moves, statement)
+                minsn = processor.instruction.goto(entry.serial)
+                processor.instruction.copy(minsn, statement, ea=ea)
+
+            # The decompiler remembers where the external instructions of a
+            # function are, so that it doesn't propagate their values. It
+            # doesn't know about the ones that we've cloned, so we need to
+            # collect their addresses.
+            externals = {ea for ea in []}
+            for _, clone in cloned:
+                for minsn in snippet.block(mcode, clone):
+                    if minsn.contains_opcode(ida_hexrays.m_ext):
+                        externals.add(minsn.ea)
+                    continue
+                continue
+
+            # Mark each of them so that their value is not propagated. If it
+            # ends up being propagated into an assignment or a store, then the
+            # decompiler fails (INTERR 50531). It also fails if the value is
+            # propagated into any other instruction, but with a different error
+            # (INTERR 50530).
+            for _, clone in cloned:
+                for minsn in snippet.block(mcode, clone):
+                    if minsn.ea in externals:
+                        minsn.iprops |= ida_hexrays.IPROP_DONT_PROP
+                    continue
+                continue
+
+            # Now we can retarget the instructions of each clone. Each one gets
+            # a fictitious address of its own that maps to the real address of
+            # the call, so that the optimizer does not try to coalesce the ones
+            # that would otherwise be at the exact same address. We also empty
+            # the range of each clone.
+            origin = snippet.origin(mcode, ea)
+            for _, clone in cloned:
+                snippet.block.retarget(clone, lambda minsn: mcode.alloc_fict_ea(origin))
+                clone.start = clone.end
+
+            # Reclassify the control-flow type of the block with the call or
+            # branch, and of each block that we cloned.
+            for current in itertools.chain([mblock], (clone for _, clone in cloned)):
+                current.type = snippet.block.classify(current)
+
+            # An external block is empty, and its range is the address that it
+            # jumps to. If we do not preserve its type and range, then the
+            # optimizer folds it into the next block and the jump ends up at
+            # the wrong code. Once the variables have been allocated, nothing
+            # folds it anymore and the decompiler fails on the empty block
+            # instead (INTERR 51813).
+            for id, clone in cloned:
+                original = target.get_mblock(id)
+                if original.type == ida_hexrays.BLT_XTRN:
+                    clone.type = original.type
+                    clone.start = original.start
+                    clone.end = original.end
+                continue
+
+            # Rebuild the microcode before returning our results.
+            mcode, callmap = snippet.rebuild(mcode), {}
+
+            # Go through the coordinates for every call and collect the callee
+            # for each one that belongs to a block that we splice.
+            spliced = {clone.serial for _, clone in cloned}
+            for coordinate in snippet.calls(mcode):
+                block, index = coordinate[:2]
+                if block in spliced:
+                    minsn = snippet.block(mcode, block, index)
+                    call = processor.operand(minsn, coordinate[2]).d if len(coordinate) == 3 else minsn
+                    callmap[coordinate] = processor.instruction.callee(call)
+                continue
+            return scratch, callmap
+
     @classmethod
     def apply_operands(cls, target, callable, *args, **kwds):
         '''Apply the specified `callable` to every operand of the instruction, block, or microcode `target`, in place.'''
