@@ -3381,6 +3381,12 @@ class snippet(object):
         return mba
 
     @classmethod
+    def maturity(cls, mba, *maturity):
+        '''Return the microcode specified by `mba` matured to the requested `maturity` level.'''
+        mcode, [target] = cls.copy(mba), maturity if maturity else [ida_hexrays.MMAT_LVARS]
+        return cls.immature.advance(mcode, target)
+
+    @classmethod
     def warnings(cls, mba):
         '''Yield each warning that resulted from generating the microcode specified by `mba`.'''
         mblockarray = cls(mba)
