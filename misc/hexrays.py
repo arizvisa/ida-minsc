@@ -2864,7 +2864,7 @@ class function(object):
     @classmethod
     def decompile(cls, mba):
         '''Return an ``ida_hexrays.cfunc_t`` containing the decompilation of the microcode specified by `mba`.'''
-        mcode = code(mba)
+        mcode = snippet(mba)
         Fdisown = lambda object: [object.thisown, setattr(object, 'thisown', False), object._deregister()][0]
         Fdisown = Fdisown if hasattr(mcode, '_deregister') else lambda object: [object.thisown, setattr(object, 'thisown', False)][0]
         Fdisown = Fdisown if hasattr(mcode, 'thisown') else lambda object: None
@@ -2876,10 +2876,19 @@ class function(object):
             raise exceptions.InvalidParameterError(u"{:s}.decompile({:#x}) : Unable to decompile the specified microcode ({:#x}) as its maturity ({:d}) is below the required level {!s}.".format('.'.join([__name__, cls.__name__]), ea, ea, mcode.maturity, "{:s} ({:d})".format('.'.join([ida_hexrays.__name__, 'MMAT_LVARS']), ida_hexrays.MMAT_LVARS)))
 
         # create a cfunc_t from the microcode and then build the ctree for it.
-        owned = getattr(mcode, 'thisown', False)
-        cfunc = ida_hexrays.create_cfunc(mcode)
-        Fdisown(mcode) if owned else Fdisown
-        cfunc.build_c_tree()
+        try:
+            owned = getattr(mcode, 'thisown', False)
+            cfunc = ida_hexrays.create_cfunc(mcode)
+            Fdisown(mcode) if owned else Fdisown
+            cfunc.build_c_tree()
+
+        # Rip out the first parameter from the raised exception so that we can
+        # get at the `ida_hexrays.failure_t` from the failed decompilation.
+        except (ida_hexrays.DecompilationFailure, RuntimeError) as error:
+            info = error.args[0] if error.args else ''
+            code = getattr(info, 'code', None)
+            reason = utils.string.of(info.desc()) if hasattr(info, 'desc') else "{!s}".format(error)
+            raise exceptions.DecompilerError(u"{:s}.decompile({:#x}) : Unable to decompile the microcode for the specified function due to a decompilation failure{:s} at {:#x} ({:s}).".format('.'.join([__name__, cls.__name__]), snippet.address(mcode), " code ({:d})".format(code) if code else '', mcode.error_ea, reason))
         return cfunc
 
     @classmethod
