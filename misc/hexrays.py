@@ -2970,6 +2970,46 @@ class function(object):
         raise exceptions.UnsupportedVersion(u"{:s}.clear({:#x}) : Unable to clear the cache for the specified function ({:#x}) due to the current decompiler ({!s}) not supporting this functionality.".format('.'.join([__name__, cls.__name__]), ea, ea, idaapi.__version__))
 
     @classmethod
+    def view(cls, func, *criteria):
+        '''Return an ``ida_hexrays.cfunc_t`` for the microcode from the function `func` selected by the given `criteria`.'''
+
+        # Flatten any collection into individual items.
+        iterable = []
+        for criterion in criteria:
+            if isinstance(criterion, interface.namedtypedtuple):
+                iterable.append(criterion)
+            elif isinstance(criterion, types.unordered):
+                iterable.extend(criterion)
+            else:
+                iterable.append(criterion)
+            continue
+
+        # Go through and normalize any microblocks that we were given.
+        Fblock = lambda item: isinstance(item, (types.integer, ida_hexrays_types.mblock_t))
+        blocks = [item for item in iterable if Fblock(item)]
+        criteria = [item for item in iterable if not Fblock(item)]
+
+        # Merge every criterion into a seed that maps a block serial to the
+        # locations that we are trying to keep there.
+        iterable = (isinstance(item, types.dictionary) for item in criteria)
+        seed, mcode = {}, None if all(iterable) else code.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+        for criterion in criteria:
+            data = criterion if isinstance(criterion, types.dictionary) else variables.criteria(mcode, criterion)
+            for serial, locations in data.items():
+                bucket = seed.setdefault(serial, ida_hexrays.mlist_t())
+                entries = [locations] if isinstance(locations, ida_hexrays_types.hexrays_mlist_types) else locations
+                for entry in entries:
+                    if not isinstance(entry, ida_hexrays_types.hexrays_mlist_types):
+                        entry = list.encode(entry)
+                    bucket.add(entry)
+                continue
+            continue
+
+        # Render the selected microcode and decompile it into a ctree.
+        mba = code.view(func, seed, blocks, ida_hexrays.MMAT_LVARS)
+        return cls.decompile(mba)
+
+    @classmethod
     def user_comments(cls, comments):
         '''Yield each user-defined label belonging to the specified `comments`.'''
         user_cmts = comments
