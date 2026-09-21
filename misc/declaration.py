@@ -205,34 +205,53 @@ class extract(object):
 
     @classmethod
     def prototype(cls, tree, string, range=None):
-        '''Use the given `tree` with `range` on the prototype in `string` to return a tuple containing the result type with convention, name, segment for parameters, and list of segments for qualifiers.'''
+        '''Use the given `tree` with `range` on the prototype in `string` to return the result type, convention, name, parameters segment, and a list of segments for the qualifiers.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         ignored, symbols = {'', ' '}, {' ', '*', '&'}
 
-        # start by extracting away the qualifiers that we need to return and
-        # in exchange we'll have the declaration that we need to interpret.
-        declaration, qualifiers = cls.declaration(string, range, tree[start or None])
-        (start, stop), segments = declaration
-        (point, _), _ = cls.exception(string, (start, stop), segments)
+        # start by extracting away the qualifiers, access, and storage from the
+        # declaration that we will need to interpret.
+        selection, qualifiers = cls.declaration(string, range, tree.get(start or None, []))
+        _, selection = cls.access(string, *selection)
+        _, selection = cls.storage(string, *selection)
+
+        # use the remaining selection to extract the exception information.
+        (start, stop), segments = selection
+        specification, selection = cls.exception(tree, string, *selection)
+
+        # now that we've extracted all of that information, we use the final
+        # selection as a pivot point to select all the segments in front of it.
+        point, _ = specification
         segments = [(left, right) for (left, right) in segments if right <= point]
 
         # normally the last segment of our declaration is our parameters.
         left, right = segments[-1] if segments else (len(string), len(string))
         if string[left : left + 1] + string[right - 1 : right] == '()':
             parameters_range = stop, _ = segments.pop() if segments else (len(string), len(string))
-
-            # XXX: we're using a hack to deal with "`adjustor(x)' ", due to not being in
-            # a demangled name. we can just pop the last segment (with the " ") to deal.
-            segments.pop() if string[stop - 2 : stop] == "' " else None
+            left, right = segments[-2] if len(segments) >= 2 else (start, start)
+            backticked = True if segments else False
+            backticked = backticked and string[slice(*segments[-1])] == ' '
+            backticked = backticked and string[left : left + 1] + string[right - 1 : right] == "`'"
+            segments.pop() if backticked else segments
 
         # otherwise, the function was declared inside a result and its
         # parameters are nested. so we locate the parameters with a best-effort.
         else:
             parameters_range, (start, stop), segments = cls.__locate_parameters(tree, string, (start, stop), segments)
 
-        # since we should be being used to parse output from the disassembler,
-        # we can assume that everything up to the first whitespace is the name.
-        beginning, name = cls.ending(string, (start, stop), segments, delimiters=' ')
+        # if it's an operator, specifically a conversion operator, it can
+        # contain whitespace which means we can't make any assumptions. so, we
+        # instead take the name from the start of the qualified scope.
+        operator_left, operator_right = cls.operator(tree, string, (start, stop))
+        if operator_left < operator_right:
+            point = max((right for left, right in segments if right <= operator_left and string[left : right] in {'', ' '}), default=start)
+            name = (point, stop), [(left, right) for left, right in segments if point <= left and right <= stop]
+            beginning = (start, point), [(left, right) for left, right in segments if right <= point]
+
+        # otherwise, we can safely assume that everything up to the first
+        # whitespace is the actual name.
+        else:
+            beginning, name = cls.ending(string, (start, stop), segments, delimiters=' ')
         (start, stop), segments = beginning
 
         # loop in order to consume any of the trailing whitespace that's in the
@@ -376,6 +395,33 @@ class extract(object):
         # otherwise we just return exactly what we were given.
         selection = (start, stop), segments
         return '', selection
+
+    @classmethod
+    def access(cls, string, range, segments, access={'public', 'protected', 'private'}):
+        '''Use the given `string` with `range` and `segments` to extract the access specifier.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # an access specifier is the very first whitespace-delimited token and always ends
+        # with a colon. scan for the first space and check the token in front of it.
+        iterable = (index for index, (left, right) in enumerate(segments) if string[left : right] == ' ')
+        index = next(iterable, len(segments))
+        point, _ = segments[index] if index < len(segments) else (stop, stop)
+        if string[start : point] in {item + ':' for item in access}:
+            _, resume = segments[index] if index < len(segments) else (stop, stop)
+            return (start, point), ((resume, stop), segments[index + 1:])
+
+        # otherwise there's no access specifier, so its interval is empty.
+        return (start, start), ((start, stop), segments)
+
+    @classmethod
+    def storage(cls, string, range, segments, keywords={'static', 'virtual'}):
+        '''Use the given `string` with `range` and `segments` to extract the storage or function specifier.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # use `extract.keyword` to get exactly one leading storage specifier.
+        keyword, ((resume, stop), segments) = cls.keyword(string, (start, stop), segments, delimiters={' '}, keywords=keywords)
+        interval = (start, start + len(keyword)) if keyword else (start, start)
+        return interval, ((resume, stop), segments)
 
     @classmethod
     def beginning(cls, string, range, segments, delimiters={' ', '*', '&'}):
