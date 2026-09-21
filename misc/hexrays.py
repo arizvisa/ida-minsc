@@ -8706,6 +8706,34 @@ class code(snippet):
             return cls.of(interface.function.by(function), res, *maturity if maturity else [ida_hexrays.MMAT_LVARS])
         return super(code, cls).maturity(cls(function), *maturity)
 
+    @classmethod
+    def regenerate(cls, function, *maturity):
+        '''Apply the side effects for generating the microcode belonging to the specified `function` up to the given maturity and return its error code with failure.
+
+        Claude ended up proving that the microcode generation has some state
+        when doing a pass for the control-flow-guard since it preserves the
+        address of each one so that it can be skipped later. If we generate the
+        microcode for it, it ends up clearing that state. So, we generate that
+        the microcode preoptimized and then discard it immediately afterwards.
+        '''
+        fn = interface.function.by(function)
+
+        # Verify that we didn't receive an odd number of maturities.
+        if len(maturity) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.regenerate({!r}{:s}) : Unable to regenerate the microcode of the given function with more than one maturity ({:d}).".format('.'.join([__name__, cls.__name__]), function, ''.join(", {!r}".format(item) for item in maturity), len(maturity)))
+
+        # The control-flow guard pass turns each call to a guard dispatch into
+        # an indirect call, and keeps the address of each one to skip it later.
+        # Generating microcode clears them, so generating `func` far enough for
+        # the pass to run (preoptimized) and discarding it restores them. We
+        # delete the result afterwards, because only wanted it for its effect.
+        [mmat] = maturity if maturity else [ida_hexrays.MMAT_PREOPTIMIZED]
+        attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
+        flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
+        res, mcode, failure = cls.get(fn, flags, mmat)
+        del(mcode)
+        return res, failure
+
 class ctree(object):
     """
     This namespace provides basic utility functions for the elements that
