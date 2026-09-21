@@ -476,7 +476,7 @@ class extract(object):
 
     @classmethod
     def function_pointer(cls, string, range, segments):
-        '''Use the given `range` on the trimmed `string` with `segments` to return a tuple containing the result type, and the segments of both the calling convention and parameters.'''
+        '''Use the given `range` on the trimmed `string` with `segments` to return a tuple containing the result, and the segments for the convention and parameters.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         ignored, symbols = {'', ' '}, {' ', '*', '&'}
 
@@ -486,8 +486,10 @@ class extract(object):
 
         # then we should be good to go and find the parameters.
         iterable = (1 + index for index, (left, right) in enumerate(segments[::-1]) if string[left] + string[left : right][-1] == '()')
-        parameters_index = next(iterable)
-        if not(all(string[left : right] in ignored for left, right in segments[-parameters_index:][1:])):
+        parameters_index = next(iterable, 0)
+        if not parameters_index:
+            raise internal.exceptions.InvalidFormatError(u"{:s}.function_pointer({!r}, {!s}, {!r}) : Unable to locate a parameter list due to the string not containing a parameter pair \"{:s}\".".format('.'.join([__name__, cls.__name__]), string, "{:d}..{:d}".format(*range) if range else range, segments, '()'))
+        elif not(all(string[left : right] in ignored for left, right in segments[-parameters_index:][1:])):
             raise internal.exceptions.InvalidFormatError(u"{:s}.function_pointer({!r}, {!s}, {!r}) : An error occurred while scanning the parameters due to the string containing non-whitespace characters at its end.".format('.'.join([__name__, cls.__name__]), string, "{:d}..{:d}".format(*range) if range else range, segments))
 
         # then we continue to find the convention, pointer, and name. if we couldn't
