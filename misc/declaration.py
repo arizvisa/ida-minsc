@@ -168,8 +168,8 @@ class extract(object):
 
     __exception_characters = frozenset('abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_')
     @classmethod
-    def exception(cls, string, range, segments):
-        '''Use the given `range` and `segments` with `string` to return a pair of segments containing the exception information and its group.'''
+    def exception(cls, tree, string, range, segments):
+        '''Use the given `tree` with `range` and `segments` on `string` to return the exception specification and a selection for the thrown types.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
         # first scan the segments looking for the exception specification.
@@ -177,13 +177,14 @@ class extract(object):
         for left, right in segments[::-1]:
             if not (start <= left and right <= stop):
                 continue
-            if string[left : left + 1] + string[right - 1 : right] != '()':
+            elif string[left : left + 1] + string[right - 1 : right] != '()':
                 continue
 
-            # skip all whitespace and any naming characters used the exception.
-            point = end = start + len(string[start : left].rstrip(' '))
-            while point > start and string[point - 1] in cls.__exception_characters:
-                point -= 1
+            # trim trailing whitespace to find the word's end, then trim the naming
+            # characters to find its start -- no reverse character-scan required.
+            prefix = string[start : left].rstrip(' ')
+            end = start + len(prefix)
+            point = start + len(prefix.rstrip(str().join(cls.__exception_characters)))
 
             # select the segment if we found an exception-related word.
             specification = (point, (left, right)) if string[point : end] in {'throw', 'noexcept'} else specification
@@ -191,17 +192,18 @@ class extract(object):
 
         # if we didn't find an exception specification in a segment, then just
         # check the selected string to see if the specification is at the end.
-        # if we didn't find one containing a segment,
         trimmed = string[start : stop].rstrip()
         if not specification and trimmed.endswith('noexcept'):
             point = start + len(trimmed) - len('noexcept')
             specification = (point, (stop, stop)) if point == start or string[point - 1] not in cls.__exception_characters else specification
 
-        # include any whitespace before the exception word, and return that
-        # keyword as a segment stretched to the end of the range and type.
+        # include any whitespace before the exception word, and use the group to
+        # build a selection over the thrown types so they remain parsable. the
+        # group's interior segments are keyed in the tree by its opening position.
         point, group = specification if specification else (stop, (stop, stop))
         point = start + len(string[start : point].rstrip(' ')) if specification else stop
-        return (point, stop), group
+        left, right = group
+        return (point, stop), ((left, right), tree.get(left, []))
 
     @classmethod
     def prototype(cls, tree, string, range=None):
@@ -527,7 +529,7 @@ class extract(object):
         ignored, symbols = {'', ' '}, {' ', '*', '&'}
 
         # first we strip out any exception information that is being referenced.
-        (point, _), _ = cls.exception(string, (start, stop), segments)
+        (point, _), _ = cls.exception({}, string, (start, stop), segments)
         segments, stop = [(left, right) for left, right in segments if right <= point], point
 
         # then we should be good to go and find the parameters.
