@@ -4461,6 +4461,44 @@ class snippet(object):
             return mba
 
         @classmethod
+        def graftable_call(cls, call):
+            '''Return whether the specified `call` microinstruction can be grafted below the lvar-allocation maturity where its result occupies a single register and each argument occupies a single register or an incoming stack slot.'''
+            processor = processors.hexrays
+
+            # extract the call information from the specified call instruction
+            # so that we can get ahold of the result that it returns.
+            resolved = processor.instruction.callinfo(call) or []
+            if not resolved:
+                return True
+
+            # define some closures that can be used to check the storage type.
+            def register_based_storage(name, type, storage):
+                '''Return whether the specified `storage` is a register or a pair of registers.'''
+                if isinstance(storage, interface.register_t):
+                    return True
+                elif not isinstance(storage, internal.types.list):
+                    return False
+                elif not storage:
+                    return False
+                return all(isinstance(item, interface.register_t) for item in storage)
+
+            def argument_storage(name, type, storage):
+                '''Return whether the specified `storage` is register-based or frame-based.'''
+                if storage is None:
+                    return True
+                elif register_based_storage(name, type, storage):
+                    return True
+                elif isinstance(storage, interface.location_t):
+                    return True
+                return False
+
+            # check if the results and the arguments are supported.
+            packed = name, type, result = resolved.pop(0)
+            result_ok = result is None or register_based_storage(*packed)
+            arguments_ok = all(itertools.starmap(argument_storage, resolved))
+            return result_ok and arguments_ok
+
+        @classmethod
         def splice(cls, mba, block, call, target, *align):
             """Graft the immature microcode in `target` onto the microcode specified by `mba` at the microinstruction `call` in the microblock `block`.
 
@@ -5161,6 +5199,11 @@ class snippet(object):
             # save the register in our results.
             result[mreg] = register
 
+        # if we're processing immature microcode, then we've done everything we
+        # can and so we can return our results because there's no variables yet.
+        if cls.immature(mcode):
+            return result
+
         # we also need to collect the registers from the local variables. so, we
         # go and grab each variable and flatten all register-related locations.
         lvars = map(functools.partial(operator.getitem, mcode.vars), range(mcode.vars.size()))
@@ -5210,9 +5253,11 @@ class snippet(object):
         for mblock in map(mcode.get_mblock, range(mcode.qty)):
             cls.apply_operands(mblock, collect)
 
-        # next we need to go through all of the variables and grab their widths.
+        # if we are processing mature microcode, then we will also need to go
+        # through all of the variables and grab the widths from them too.
         lvars = map(functools.partial(operator.getitem, mcode.vars), range(mcode.vars.size()))
-        for lvar in filter(operator.methodcaller('is_stk_var'), lvars):
+        iterable = [] if cls.immature(mba) else filter(operator.methodcaller('is_stk_var'), lvars)
+        for lvar in iterable:
             offset = region.off + lvar.get_stkoff()
             width = stackvars.get(offset, 0)
             default = lvar.width if lvar.width > 0 else nbytes
@@ -5558,6 +5603,12 @@ class snippet(object):
         block = cls.block.insert(block, assignment, instruction)
         expression.assign(processor.operand.variable(mcode, res, 0, width))
         return res, assignment
+
+    __graftable_maturities__ = frozenset({ida_hexrays.MMAT_LVARS, idaapi.MMAT_GLBOPT2})
+    @classmethod
+    def graftable(cls, mba, target):
+        '''Return whether the `target` microcode can be spliced into `mba` at their current maturity levels.'''
+        return mba.maturity == target.maturity and mba.maturity in cls.__graftable_maturities__
 
     @classmethod
     def discard(cls, mba, variable):
@@ -6841,6 +6892,21 @@ class code(snippet):
                 logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, target.qty))
                 continue
 
+            # Check if we are trying to graft a mature function onto an immature
+            # one. The decompiler doesn't like that stuff, so we just skip it.
+            elif cls.immature(mba) and not cls.immature.graftable_call(call):
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee ({:#x}) uses an unsupported location for an argument or result that cannot be grafted below the required maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, ida_hexrays.MMAT_LVARS))
+                continue
+
+            # If the target function cannot be grafted, then try to advance the
+            # maturity up to our root function. If we can't, then we abort.
+            elif not cls.graftable(mba, target):
+                advanceable = explicit and {mba.maturity, target.maturity} <= cls.__graftable_maturities__ and target.maturity < mba.maturity
+                if not advanceable:
+                    logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}/{:d}) cannot be grafted into the caller at its maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, target.maturity, mba.maturity))
+                    continue
+                target = cls.immature.advance(target, mba.maturity)
+
             # Now we can splice and save any scratch registers as anchors.
             scratch, callmap = cls.splice(mba, mblock, call, target)
             anchors.extend(scratch)
@@ -6857,7 +6923,12 @@ class code(snippet):
 
         # Next we anchor each scratch and hoisted variable to their defblk.
         for local in anchors:
-            cls.anchor(mba, local)
+            if not cls.immature(mba):
+                cls.anchor(mba, local)
+            continue
+
+        # Advance the microcode maturity so it is a little more responsible.
+        cls.immature.advance(mba) if cls.immature(mba) else mba
 
         # Define a closure to gather the block references for addressable
         # variables found in the microoperands from each grafted block.
