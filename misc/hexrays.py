@@ -5021,6 +5021,44 @@ class snippet(object):
             return mcode
 
         @classmethod
+        def graftable_call(cls, call):
+            '''Return whether the specified `call` microinstruction can be grafted below the lvar-allocation maturity where its result occupies a single register and each argument occupies a single register or an incoming stack slot.'''
+            processor = processors.hexrays
+
+            # extract the call information from the specified call instruction
+            # so that we can get ahold of the result that it returns.
+            resolved = processor.instruction.callinfo(call) or []
+            if not resolved:
+                return True
+
+            # define some closures that can be used to check the storage type.
+            def register_based_storage(name, type, storage):
+                '''Return whether the specified `storage` is a register or a pair of registers.'''
+                if isinstance(storage, interface.register_t):
+                    return True
+                elif not isinstance(storage, internal.types.list):
+                    return False
+                elif not storage:
+                    return False
+                return all(isinstance(item, interface.register_t) for item in storage)
+
+            def argument_storage(name, type, storage):
+                '''Return whether the specified `storage` is register-based or frame-based.'''
+                if storage is None:
+                    return True
+                elif register_based_storage(name, type, storage):
+                    return True
+                elif isinstance(storage, interface.location_t):
+                    return True
+                return False
+
+            # check if the results and the arguments are supported.
+            packed = name, type, result = resolved.pop(0)
+            result_ok = result is None or register_based_storage(*packed)
+            arguments_ok = all(itertools.starmap(argument_storage, resolved))
+            return result_ok and arguments_ok
+
+        @classmethod
         def splice(cls, mba, block, call, target, *align):
             """Graft the immature microcode in `target` onto the microcode specified by `mba` at the microinstruction `call` in the microblock `block`.
 
@@ -5883,6 +5921,11 @@ class snippet(object):
             # save the register in our results.
             result[mreg] = register
 
+        # if we're processing immature microcode, then we've done everything we
+        # can and so we can return our results because there's no variables yet.
+        if cls.immature(mcode):
+            return result
+
         # we also need to collect the registers from the local variables. so, we
         # go and grab each variable and flatten all register-related locations.
         lvars = map(functools.partial(operator.getitem, mcode.vars), range(mcode.vars.size()))
@@ -5932,9 +5975,11 @@ class snippet(object):
         for mblock in map(mcode.get_mblock, range(mcode.qty)):
             cls.apply_operands(mblock, collect)
 
-        # next we need to go through all of the variables and grab their widths.
+        # if we are processing mature microcode, then we will also need to go
+        # through all of the variables and grab the widths from them too.
         lvars = map(functools.partial(operator.getitem, mcode.vars), range(mcode.vars.size()))
-        for lvar in filter(operator.methodcaller('is_stk_var'), lvars):
+        iterable = [] if cls.immature(mba) else filter(operator.methodcaller('is_stk_var'), lvars)
+        for lvar in iterable:
             offset = region.off + lvar.get_stkoff()
             width = stackvars.get(offset, 0)
             default = lvar.width if lvar.width > 0 else nbytes
@@ -6442,7 +6487,7 @@ class snippet(object):
 
     @classmethod
     def materialize_variable(cls, mba, block, instruction, expression, **attributes):
-        '''Update the `block` from the microcode in `mba` to spill the result of the given `expression` into a temporary variable before the specified `instruction`.'''
+        '''Update the `block` from the microcode in `mba` to spill the result of the given `expression` into a temporary variable or location before the specified `instruction`.'''
         mcode, processor = cls(mba), processors.hexrays
         nbytes, _ = divmod(interface.database.bits(), 8)
         fn = interface.function.by(cls.address(mcode))
@@ -6484,20 +6529,40 @@ class snippet(object):
             location = processor.register.allocate(mcode, width)
         attributes.setdefault('ea', ea)
 
-        # now we can use everything we collected to materialize a new variable.
-        res = cls.new_variable(mcode, location, ti, **attributes)
+        # if the microcode is immature then the decompiler has not allocated
+        # its variables. so when we spill large values, they need to go into a
+        # stackvar to avoid the optmimizer complaining about it. (INTERR 50291).
+        if cls.immature(mcode) and width > 16:
+            res = interface.location_t(reserved, width)
+            target = processor.operand.stackvar(mcode, reserved, width)
+
+        # ...or we spill the result into a reserved register since you can't
+        # resize stackvars while allocating due to maturation (INTERR 52368).
+        elif cls.immature(mcode):
+            res = location
+            target = processor.operand.register(location.id, width)
+
+        # if the microcode is mature, then we just shovel it into a variable.
+        else:
+            res = cls.new_variable(mcode, location, ti, **attributes)
+            target = processor.operand.variable(mcode, res, 0, width)
 
         # now we can create an instruction that assigns the result of our
-        # expression into the temporary register and inserts it into the block.
+        # expression into the temporary location and inserts it into the block.
         source = processor.operand.copy(expression)
-        target = processor.operand.variable(mcode, res, 0, width)
         assignment = processor.instruction.new(ea, ida_hexrays.m_mov, left=source, destination=target)
 
         # then we insert the assignment in front of the instruction, and assign
-        # the materialized variable returning the variable and new instruction.
+        # the materialized location returning it and the new instruction.
         block = cls.block.insert(block, assignment, instruction)
-        expression.assign(processor.operand.variable(mcode, res, 0, width))
+        expression.assign(target)
         return res, assignment
+
+    __graftable_maturities__ = frozenset({ida_hexrays.MMAT_LVARS, idaapi.MMAT_GLBOPT2})
+    @classmethod
+    def graftable(cls, mba, target):
+        '''Return whether the `target` microcode can be spliced into `mba` at their current maturity levels.'''
+        return mba.maturity == target.maturity and mba.maturity in cls.__graftable_maturities__
 
     @classmethod
     def discard(cls, mba, variable):
@@ -7587,8 +7652,22 @@ class code(snippet):
         iterable = map(interface.function.by, remaining)
         candidates = {ea for ea, _ in map(interface.range.unpack, iterable)}
 
-        # Get a copy of the microcode for the specified function.
-        mba, processor = cls.copy(func), processors.hexrays
+        # A request with values that only take effect below LVARS needs the
+        # microcode at a lower maturity, which we can only generate ourselves.
+        processor, [request] = processors.hexrays, calls if calls else [None]
+        values = [value for _, value in request.items()] if isinstance(request, types.dictionary) else []
+        lowered = not any(isinstance(value, types.bool) for value in values) and any(value is types.frozenset or isinstance(value, types.ellipsis) for value in values)
+
+        # A function can be generated at any maturity, so a lowered request
+        # gets its microcode at GLBOPT2 instead of a copy of it at LVARS.
+        if lowered and isinstance(func, (types.integer, idaapi.func_t)):
+            mba = cls.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+            logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Generating the microcode at maturity {:d} because the requested values ({!s}) only take effect below a specific maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), request, ida_hexrays.MMAT_GLBOPT2, ' or '.join(map(utils.pycompat.fullname, [types.frozenset, types.ellipsis])), ida_hexrays.MMAT_LVARS))
+
+        # Otherwise we use a copy of the microcode at its own maturity.
+        else:
+            mba = cls.copy(func)
+
         fn = interface.function.by(cls.address(mba))
         address, _ = interface.range.unpack(fn)
 
@@ -7649,7 +7728,7 @@ class code(snippet):
         register_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64}
         compiler_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64, 16: idaapi.BT_INT128}
         ctypes_types = (ctypes._SimpleCData, ctypes._Pointer, ctypes._CFuncPtr, ctypes.Array, ctypes.Structure, ctypes.Union)
-        processor, (nbytes, _) = processors.hexrays, divmod(interface.database.bits(), 8)
+        processor, (nbytes, _), frame = processors.hexrays, divmod(interface.database.bits(), 8), mba.get_lvars_region()
 
         # Now we will create a closure for mapping the call-target to the
         # function being grafted. If the target is true, then the original
@@ -7829,10 +7908,15 @@ class code(snippet):
             callsites = {ea : pair for ea, pair in calling}
             queue = [(ea, pair, True, {cls.address(mba)}, None) for ea, pair in callsites.items()]
 
+        # Store whether the user specified an explicit callsite so that we can
+        # determine whether we should abort a graft if we detect one that
+        # crashes the decompiler, or if the user wants us to patch it anyways.
+        explicit = isinstance(targets, types.dictionary) or callable(targets)
+
         # FIXME: added collapsed
         # Now we process the queue. We preserve the registers from each splice
         # for anchoring or determining whether the branch was collapsed.
-        anchors, spilled, branched, collapsed = [], [], False, {ea for ea in []}
+        anchors, spilled, branched, collapsed, framesize = [], [], False, {ea for ea in []}, frame.size
         while queue:
             ea, (caller, target), is_toplevel, path, located = queue.pop()
 
@@ -7888,7 +7972,7 @@ class code(snippet):
                 continue
 
             # Gather all of the facts we require for gating our targeted values.
-            immature = mba.maturity < ida_hexrays.MMAT_LVARS
+            immature = cls.immature(mba)
             branching = not ida_hexrays.is_mcode_call(call.opcode)
             holder = None if branching else processor.instruction.call(top)
             whole = holder and int(holder.this) == int(call.this)
@@ -7909,7 +7993,7 @@ class code(snippet):
             # Now we extract information about the value of the return type.
             result_type = interface.tinfo.copy(mcallinfo.return_type) if converted else None
             result_size = interface.tinfo.size(result_type) if converted else top.d.size
-            result_lvar = mba.vars[top.d.l.idx] if replaceable and top.d.t == ida_hexrays.mop_l else None
+            result_lvar = mba.vars[top.d.l.idx] if not immature and replaceable and top.d.t == ida_hexrays.mop_l else None
 
             # Only the branch values and explicit bodies can be applied to a
             # branch, so anything else at a branch is skipped with a warning.
@@ -7922,7 +8006,9 @@ class code(snippet):
                 logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it requires a conditional branch and the site is a call.".format(caller_format, Fdescribe_target(target), ea))
                 continue
 
-            # Check if the target hints that we're dealing with a branch.
+            # Check if the target hints that we're dealing with a branch. We
+            # need to handle immature microcode because collapsing a branch
+            # within microcode can make the decompiler complain (INTERR 52368).
             elif isinstance(target, types.bool) or isinstance(target, types.none) and branching:
                 branch = call
 
@@ -7987,29 +8073,24 @@ class code(snippet):
 
             # If we received none for the call, then we're supposed to elide it.
             elif isinstance(target, types.none):
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+
+                # If it is a nested call, then we can just complain about it.
+                if not whole:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
 
                 # If the whole instruction is a call, then we can just remove it
                 # and then rebuild the control-flow-graph for the microcode.
-                elif whole:
+                else:
                     processor.instruction.remove(mba, top)
                     cls.rebuild(mba)
-
-                # If it is a nested call, then we can just complain about it.
-                else:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
                 continue
 
             # If the user specified `object`, which makes its result opaque,
             # then we need to ensure that it makes sense to dirty the result.
             elif target is types.object:
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at maturity {:d} and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
 
                 # Verify that the result from the instruction is assigned.
-                elif not replaceable:
+                if not replaceable:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
                     continue
 
@@ -8027,7 +8108,17 @@ class code(snippet):
                 # Make a fresh value that is never written to, and name the
                 # variable so that it shows up properly in the pseudocode.
                 fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
-                mba.vars[fresh.l.idx].set_user_name()
+
+                # If the microcode is immature, then the register is defined
+                # before the call instruction that we are grafting onto.
+                if immature:
+                    mop = processor.operand.copy(fresh)
+                    undefined = processor.instruction.undefine(top.ea, mop)
+                    cls.block.insert(mblock, undefined, top)
+
+                # Otherwise, we name the variable so the pseudocode shows it.
+                else:
+                    mba.vars[fresh.l.idx].set_user_name()
 
                 # Copy the call from the instruction and create an instruction
                 # that assigns it before rebuilding the control flow graph.
@@ -8055,17 +8146,84 @@ class code(snippet):
                     continue
                 supplied, target = False, candidate
 
-            # If the target is `slice`, then we would be inlining a view of the
-            # callee at the site. Unfortunately, this is not supported yet.
+            # If the target is `slice`, then we will need to inline a view of
+            # the callee at the site. The slice parameters are the criteria.
             elif target is types.slice or isinstance(target, types.slice):
-                logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because inlining a view of the callee is not supported.".format(caller_format, Fdescribe_target(target), ea))
-                continue
+
+                # Without a function at the callee there is no body to view.
+                if callee in {None, idaapi.BADADDR} or not interface.function.has(callee):
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because its callee could not be resolved to a function.".format(caller_format, Fdescribe_target(target), ea))
+                    continue
+
+                # The bare type views the result of the callee.
+                elif target is types.slice:
+                    criteria, blocks = (), ()
+
+                # Both bounds are the criteria and the blocks, in that order.
+                elif target.start is not None and target.stop is not None:
+                    criteria, blocks = target.start, target.stop
+
+                # A start alone is the criteria for the view.
+                elif target.start is not None:
+                    criteria, blocks = target.start, ()
+
+                # A stop alone is also the criteria for the view.
+                elif target.stop is not None:
+                    criteria, blocks = target.stop, ()
+
+                # A slice without bounds views the result like the bare type.
+                else:
+                    criteria, blocks = (), ()
+
+                # Now we can get the function and slice the specified criteria.
+                fn = interface.function.by(callee)
+                res, code, failure = cls.get(fn, flags, ida_hexrays.MMAT_GLBOPT2)
+                if failure:
+                    description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the microcode for its callee ({:#x}) could not be generated due to {:s}.".format(caller_format, Fdescribe_target(target), ea, callee, description))
+                    continue
+
+                # Next we need to check the criteria we were given to see if it
+                # results in there being no body remaining to be grafted.
+                iterable = [blocks] if isinstance(blocks, (types.integer, ida_hexrays.mblock_t)) else blocks
+                keep = cls.slice.requires(code, variables.criteria.result(code))
+                keep = cls.slice.union(keep, cls.slice(code, criteria)) if criteria else keep
+                keep = cls.slice.union(keep, [block.serial if isinstance(block, ida_hexrays.mblock_t) else block for block in iterable])
+
+                # Check all the blocks we're keeping and remove the entry and
+                # exit from them. If nothing was left, then abandon the graft.
+                entryexit = {0, code.qty - 1}
+                available = [block for block in keep if block not in entryexit]
+                if not available:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because its criteria select none of the blocks from its callee ({:#x}).".format(caller_format, Fdescribe_target(target), ea, callee))
+                    continue
+
+                # Now we will try to view the blocks at the callee maturity,
+                # while advancing it to our own unless the decompiler bitches.
+                view = cls.view(code, (), keep)
+                res, code = cls.immature.attempt(view, mba.maturity)
+                if res != ida_hexrays.MERR_OK:
+                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the view of its callee ({:#x}) could not be advanced to the required maturity ({:d}) due to an error ({:#x}).".format(caller_format, Fdescribe_target(target), ea, callee, mba.maturity, res))
+                    continue
+                supplied, target = True, code
 
             # If the target is `staticmethod`, then we're basically telling the
             # decompiler that the function is pure and side-effect free.
             elif target is types.staticmethod:
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                if immature and not processor.operand.is_callinfo(call.d):
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no call information.".format(caller_format, Fdescribe_target(target), call.ea))
+                    continue
+
+                # The decompiler deletes or folds a pure call by itself if the
+                # code is immature, so we update the information of the call.
+                elif immature:
+                    iterable = (item for block, _, item in cls.subcalls(mba) if block.serial == mblock.serial)
+                    identical = [item for item in iterable if processor.operand.is_callinfo(item.d) and processor.instruction.equal(call, item)]
+                    for mop in (item.d for item in identical):
+                        spoiled = processor.operand.call.spoiled(mop, list.copy(mop.f.return_regs))
+                        passed = processor.operand.call.passthrough(mop, ida_hexrays.mlist_t())
+                        visible = processor.operand.call.visible(mop, ida_hexrays.ivlset_t())
+                        res = processor.operand.call.flags(mop, processor.operand.call.flags(mop) | ida_hexrays.FCI_PURE | ida_hexrays.FCI_NOSIDE | ida_hexrays.FCI_FINAL | ida_hexrays.FCI_SPLOK)
                     continue
 
                 # If we're dealing with a nested call, then we skip because we
@@ -8109,10 +8267,20 @@ class code(snippet):
                 continue
 
             # If `frozenset` was specified as a target, then the user is asking
-            # us to drop any of the side effects which is not yet implemented.
+            # us to drop any of the side effects for the grafted function.
             elif target is types.frozenset:
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because changing the information of a call is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
+                if immature and processor.operand.is_callinfo(call.d):
+                    mop = call.d
+                    spoiled = processor.operand.call.spoiled(mop, list.copy(mop.f.return_regs))
+                    passed = processor.operand.call.passthrough(mop, ida_hexrays.mlist_t())
+                    visible = processor.operand.call.visible(mop, ida_hexrays.ivlset_t())
+                    res = processor.operand.call.flags(mop, processor.operand.call.flags(mop) | ida_hexrays.FCI_SPLOK)
+
+                # Without call information there are no side effects to drop.
+                elif immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no call information.".format(caller_format, Fdescribe_target(target), call.ea))
+
+                # We can only manipulate side effects with immature microcode.
                 else:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it only takes effect below a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
                 continue
@@ -8120,12 +8288,18 @@ class code(snippet):
             # If the target is an ellipsis, then the user is basically telling
             # us that the call spoils/clobbers all of its available outputs.
             elif isinstance(target, types.ellipsis):
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because changing the information of a call is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
+                if immature and processor.operand.is_callinfo(call.d):
+                    mop = call.d
+                    processor.operand.call.spoiled(mop, list.union(processor.operand.call.spoiled(mop), processor.register.processor('sp')))
+                    processor.operand.call.flags(mop, (processor.operand.call.flags(mop) & ~(ida_hexrays.FCI_PURE | ida_hexrays.FCI_NOSIDE)) | ida_hexrays.FCI_SPLOK)
+
+                # Without call information there are no registers to clobber.
+                elif immature:
+                    logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no call information.".format(caller_format, Fdescribe_target(target), call.ea))
 
                 # Mature microcode already has registers assigned to variables.
-                logging.warning(u"{:s} : Skipping the register half of the {!s} for the call at {:#x} because the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, mba.maturity))
+                else:
+                    logging.warning(u"{:s} : Skipping the register half of the {!s} for the call at {:#x} because the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, mba.maturity))
 
                 # The stores for the call result will always follow it, so we
                 # ignore any nested ones since we can't really handle them.
@@ -8133,40 +8307,85 @@ class code(snippet):
                     logging.warning(u"{:s} : Skipping the memory half of the {!s} for the call at {:#x} because it is nested inside another instruction.".format(caller_format, Fdescribe_target(target), call.ea))
                     continue
 
-                # The stack candidates are variables whose address is taken.
-                iterable = (local for local, (_, taken, _) in cls.locals(mba).items() if taken)
-                escaped = [(local, mba.vars[local]) for local in sorted(iterable)]
+                # If the microcode is immature, then it is the stack offsets
+                # that are being addressed and need to be collected.
+                elif immature:
+                    Ftaken = lambda mop: mop.t == ida_hexrays.mop_a and mop.a and mop.a.t == ida_hexrays.mop_S
 
-                # Iterate through the variables and identify the ones that are
-                # scalars, since are able to actually store those ones. Anything
-                # else are aggregates that we will need to store in components.
-                iterable = ((local, variable) for local, variable in escaped if variable.is_stk_var())
-                typed = [(local, variable, variable.type()) for local, variable in iterable if variable.width > 0]
-                scalars = [(local, variable, ti) for local, variable, ti in typed if variable.width in register_types and not ti.is_udt() and not ti.is_array()]
-                aggregates = [(local, variable) for local, variable, ti in typed if variable.width not in register_types or ti.is_udt() or ti.is_array()]
+                    # Iterate through the micro instructions for each microblock and
+                    # collect the offset of each stack variable that is taken.
+                    taken = {offset for offset in []}
+                    for _, _, minsn in cls.blocks.iterate(mba):
+                        mopped = processor.instruction.operands(minsn, Ftaken)
+                        addressed = map(operator.attrgetter('a'), mopped)
+                        stacked = map(operator.attrgetter('s'), addressed)
+                        taken.update(mop.off for mop in stacked)
 
-                # Start by identifying the variables that are stack candidates.
-                stack = []
-                for location, variable, ti in scalars:
-                    size = interface.tinfo.size(ti)
-                    if size == variable.width:
-                        ti = interface.tinfo.copy(ti)
-                    else:
-                        ti = idaapi.tinfo_t(register_types[variable.width])
-                    mop = processor.operand.variable(mba, location, 0, variable.width)
-                    stack.append((mop, ti))
+                    # Get the minimum stack offset that would be addressed.
+                    offsets = [offset for offset in taken if 0 <= offset < framesize]
+                    minimum = min(offsets or [framesize])
 
-                # Next we split each aggregate into the largest pieces that are
-                # still aligned to their offset so each fits a register.
-                for location, variable in aggregates:
-                    offset, register_sizes = 0, sorted(register_types)[::-1]
-                    while offset < variable.width:
-                        iterable = ((size, divmod(offset, size)) for size in register_sizes if offset + size <= variable.width)
-                        size = next(size for size, (_, padding) in iterable if padding == 0)
-                        mop = processor.operand.variable(mba, location, offset, size)
-                        stack.append((mop, idaapi.tinfo_t(register_types[size])))
-                        offset += size
-                    continue
+                    # Iterate through all the stack-variables and collect all of
+                    # the ones that are referencing a taken stack offset.
+                    mops, stackvars = [], cls.immature.stackvars(mba)
+                    for offset, width in sorted(stackvars.items()):
+                        if width not in register_types:
+                            pass
+
+                        elif offset in taken or minimum <= offset < framesize:
+                            mop = processor.operand.stackvar(mba, offset, width)
+                            ti = idaapi.tinfo_t(register_types[width])
+                            mops.append((mop, None))
+                        continue
+
+                    # Assign our microoperands into our list of stack variables.
+                    stack = mops
+
+                # If the microcode is mature, then the stack candidates are the
+                # local-variables whose stack address has been taken.
+                else:
+                    iterable = (local for local, (_, taken, _) in cls.locals(mba).items() if taken)
+                    addressed = {local for local in iterable if mba.vars[local].is_stk_var()}
+
+                    # Get the minimum stack offset that would be addressed.
+                    stackoffsets = (mba.vars[local].get_stkoff() for local in addressed)
+                    offsets = [offset for offset in stackoffsets if 0 <= offset < framesize]
+                    minimum = min(offsets or [framesize])
+
+                    # Iterate through the locals and identify all of the ones
+                    # that are scalars, since we can actually store them.
+                    iterable = ((local, mba.vars[local]) for local in range(mba.vars.size()) if mba.vars[local].is_stk_var())
+                    iterable = ((local, variable) for local, variable in iterable if local in addressed or minimum <= variable.get_stkoff() < framesize)
+                    typed = [(local, variable, variable.type()) for local, variable in iterable if variable.width > 0]
+                    scalars = [(local, variable, ti) for local, variable, ti in typed if variable.width in register_types and not ti.is_udt() and not ti.is_array()]
+                    aggregates = [(local, variable) for local, variable, ti in typed if variable.width not in register_types or ti.is_udt() or ti.is_array()]
+
+                    # Iterate through the collected scalars and create a
+                    # microoperand that references each scalar as a variable.
+                    mops = []
+                    for scalar, variable, ti in scalars:
+                        size = interface.tinfo.size(ti)
+                        if size == variable.width:
+                            ti = interface.tinfo.copy(ti)
+                        else:
+                            ti = idaapi.tinfo_t(register_types[variable.width])
+                        mop = processor.operand.variable(mba, scalar, 0, variable.width)
+                        mops.append((mop, ti))
+
+                    # Next we split each aggregate into the largest pieces that are
+                    # still aligned to their offset so each fits a register.
+                    for location, variable in aggregates:
+                        offset, register_sizes = 0, sorted(register_types)[::-1]
+                        while offset < variable.width:
+                            iterable = ((size, divmod(offset, size)) for size in register_sizes if offset + size <= variable.width)
+                            size = next(size for size, (_, padding) in iterable if padding == 0)
+                            mop = processor.operand.variable(mba, location, offset, size)
+                            mops.append((mop, idaapi.tinfo_t(register_types[size])))
+                            offset += size
+                        continue
+
+                    # Now we assign our microoperands into our stack variables.
+                    stack = mops
 
                 # Then we iterate through the globals with the intention of
                 # finding all of the static ones that are sized for us.
@@ -8193,8 +8412,18 @@ class code(snippet):
                 anchor = top
                 for number, (destination, ti) in enumerate(clobber):
                     fresh = processor.operand.opaque(mba, mblock, destination.size, ti, name="__clobber_{:x}_{:d}".format(top.ea, number), ea=top.ea)
-                    lvar = mba.vars[fresh.l.idx]
-                    lvar.set_user_name()
+
+                    # If the microcode is immature, then the register is defined
+                    # before the store instructions.
+                    if immature:
+                        mop = processor.operand.copy(fresh)
+                        undefined = processor.instruction.undefine(top.ea, mop)
+                        mblock, anchor = cls.block.append(mblock, undefined, anchor), undefined
+
+                    # Otherwise, name the variable so the pseudocode shows it.
+                    else:
+                        lvar = mba.vars[fresh.l.idx]
+                        lvar.set_user_name()
 
                     # Store the fresh value into the location after the anchor.
                     # Create a store instruction for storing the fresh value
@@ -8203,20 +8432,22 @@ class code(snippet):
                     store = processor.instruction.new(top.ea, ida_hexrays.m_mov, left=left, destination=destination)
                     mblock, anchor = cls.block.append(mblock, store, anchor), store
 
+                # If we clobbered anything while the microcode is immature, then
+                # we just need to mark the lists and the chains as dirty.
+                if clobber and immature:
+                    mblock.mark_lists_dirty(), mba.mark_chains_dirty()
+
                 # If we clobbered anything, then we need to rebuild the graph.
-                if clobber:
+                elif clobber:
                     cls.rebuild(mba)
                 continue
 
             # If the user specified `id` as the target, then we're going to
             # assume that the callee is an identity-function for its parameter.
             elif target is builtins.id:
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
 
                 # We only care about these function if it assigns its results.
-                elif not replaceable:
+                if not replaceable:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
                     continue
 
@@ -8247,13 +8478,10 @@ class code(snippet):
             # A type keeps the call and makes its result opaque with that type,
             # unless the microcode is immature which is unsupported.
             elif any([isinstance(target, types.type) and issubclass(target, ctypes_types), isinstance(target, (idaapi.tinfo_t, types.ordered))]):
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, target, ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
 
                 # If we were given a target type for the callee result, then we
                 # make a copy of it so it is not shared with any variables.
-                elif isinstance(target, idaapi.tinfo_t):
+                if isinstance(target, idaapi.tinfo_t):
                     ti = interface.tinfo.copy(target)
 
                 # If we were given a tuple, then unpack its size so that we can
@@ -8299,7 +8527,17 @@ class code(snippet):
 
                 # This way we can make an opaque value that is never written to.
                 fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
-                mba.vars[fresh.l.idx].set_user_name()
+
+                # In immature microcode, the register's defined before the call.
+                if immature:
+                    mop = processor.operand.copy(fresh)
+                    minsn = processor.instruction.undefine(top.ea, mop)
+                    cls.block.insert(mblock, minsn, top)
+
+                # Otherwise, name the variable so the pseudocode shows it.
+                else:
+                    lvar = mba.vars[fresh.l.idx]
+                    lvar.set_user_name()
 
                 # Now we copy the top instruction that moves an opaque value
                 # into the destination, append the block, and rebuild the graph.
@@ -8313,13 +8551,8 @@ class code(snippet):
             # the result of the call with the value from the ctype instance.
             elif isinstance(target, ctypes._SimpleCData):
 
-                # If the microcode is immature, then we abort the constant.
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
-
                 # Only an assignment has a result to replace with a constant.
-                elif not replaceable:
+                if not replaceable:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, Fdescribe_target(target), call.ea))
                     continue
 
@@ -8350,21 +8583,17 @@ class code(snippet):
                 cls.rebuild(mba)
                 continue
 
-            # If the user gave us a string for the target, then that string will
-            # contain the helper that we will update the callee to.
+            # A string labels the call as a call to the helper of that name. We
+            # avoid rebuilding because if we rebuild a bare call that returns a
+            # value, then it would fail miserably (INTERR 51974).
             elif isinstance(target, types.string):
 
-                # If the code is immature, then we can just abort things here.
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
-
-                # Relabel the call and avoid rebuilding. If we rebuild a bare
-                # call that returns a value, then it would fail (INTERR 51974).
-                elif target:
+                # If the user gave us a string for the target, then that string
+                # will contain the helper that we will update the callee to.
+                if target:
                     processor.instruction.helper(call, target)
 
-                # An empty name is refused to avoid complaints (INTERR 50782).
+                # Refuse empty names to avoid a decompiler error (INTERR 50782).
                 else:
                     logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because the name of a helper cannot be empty.".format(caller_format, Fdescribe_target(target), ea))
                 continue
@@ -8373,13 +8602,8 @@ class code(snippet):
             # write opaque values to all of the indices we were given.
             elif isinstance(target, (types.set, types.frozenset)):
 
-                # If the microcode is immature, then abandon its modification.
-                if immature:
-                    logging.warning(u"{:s} : Abandoning the {!s} at {:#x} because it is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), ea, ida_hexrays.MMAT_LVARS, mba.maturity))
-                    continue
-
                 # If there were no indices specified as the target, then abort.
-                elif not target:
+                if not target:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because no slots were specified for any of the arguments ({:d}).".format(caller_format, Fdescribe_target(target), call.ea, arity))
                     continue
 
@@ -8391,7 +8615,7 @@ class code(snippet):
 
                 # If slot 0 was specified but the result isn't assigned, then
                 # we can just let it go without and skip the result slot.
-                if 0 in target and not replaceable:
+                elif 0 in target and not replaceable:
                     logging.warning(u"{:s} : Skipping the specified slot ({:d}) of the {!s} for the call at {:#x} because it has no result to replace.".format(caller_format, 0, Fdescribe_target(target), call.ea))
 
                 # We can only store a result in a register of a specific size.
@@ -8415,7 +8639,16 @@ class code(snippet):
 
                     # Make a fresh value that is opaque and never written to.
                     fresh = processor.operand.opaque(mba, mblock, result_size, ti, name="__opaque_{:x}".format(top.ea), ea=top.ea)
-                    mba.vars[fresh.l.idx].set_user_name()
+
+                    # If the code is immature, the register is defined before.
+                    if immature:
+                        minsn = processor.instruction.undefine(top.ea, processor.operand.copy(fresh))
+                        cls.block.insert(mblock, minsn, top)
+
+                    # Otherwise, name the variable so the pseudocode shows it.
+                    else:
+                        lvar = mba.vars[fresh.l.idx]
+                        lvar.set_user_name()
 
                     # Use the call to assign an opaque value to a move so that
                     # we can append it to the block and rebuild the graph.
@@ -8428,7 +8661,7 @@ class code(snippet):
                     call = top
 
                 # Write a fresh value through each argument of the slots.
-                slots, anchor, stored = sorted(item for item in target if item), top, False
+                slots, anchor, saved, stored = sorted(item for item in target if item), top, None, False
                 for slot in slots:
                     argument = call.d.f.args[slot - 1]
                     ti, pointer = argument.type, argument.type.is_ptr()
@@ -8443,7 +8676,33 @@ class code(snippet):
 
                     # Make a fresh value of the pointed type for the store.
                     fresh = processor.operand.opaque(mba, mblock, size, pointee, name="__opaque_parameter_{:x}_{:d}".format(call.ea, slot), ea=call.ea)
-                    mba.vars[fresh.l.idx].set_user_name()
+
+                    # If the microcode is immature, then the register is defined
+                    # before the call. If it doesn't have an address, but it
+                    # reads from a spoiled register, then we undefine it.
+                    if immature and argument.t != ida_hexrays.mop_a and list.overlaps(processor.operand.reads(mba, argument), call.d.f.spoiled):
+                        mop = processor.operand.copy(fresh)
+                        undefined = processor.instruction.undefine(call.ea, mop)
+                        mblock = cls.block.insert(mblock, undefined, top)
+
+                        # Allocate a scratch register, and assign it to the mop.
+                        allocated = processor.register.allocate(mba, argument.size)
+                        saved = processor.operand.register(allocated, argument.size)
+                        left, mop = map(processor.operand.copy, [argument, saved])
+                        minsn = processor.instruction.new(call.ea, ida_hexrays.m_mov, left=left, destination=mop)
+                        mblock = cls.block.insert(mblock, minsn, top)
+
+                    # If the microcode is immature, then the register is defined
+                    # before the call and we just need to undefine it.
+                    elif immature:
+                        mop = processor.operand.copy(fresh)
+                        undefined = processor.instruction.undefine(call.ea, mop)
+                        cls.block.insert(mblock, undefined, top)
+
+                    # Otherwise, name the variable so the pseudocode shows it.
+                    else:
+                        lvar = mba.vars[fresh.l.idx]
+                        lvar.set_user_name()
 
                     # An address argument is stored to the location it takes.
                     if argument.t == ida_hexrays.mop_a:
@@ -8453,11 +8712,11 @@ class code(snippet):
 
                     # If it's another pointer, then create the store for it.
                     else:
-                        minsn = processor.instruction.store(call.ea, *map(processor.operand.copy, [fresh, argument]))
+                        minsn = processor.instruction.store(call.ea, *map(processor.operand.copy, [fresh, saved if saved else argument]))
 
                     # Append the new store to the end of the microblock.
                     mblock = cls.block.append(mblock, minsn, anchor)
-                    anchor, stored = minsn, True
+                    anchor, saved, stored = minsn, None, True
                     continue
 
                 # If we created any store instructions then rebuild the graph.
@@ -8555,6 +8814,28 @@ class code(snippet):
                 logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format(caller_format, ea, callee, target.qty))
                 continue
 
+            # Check if we are trying to graft a mature function onto an immature
+            # one. The decompiler doesn't like that stuff, so we just skip it.
+            elif cls.immature(mba) and not cls.immature.graftable_call(call):
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee ({:#x}) uses an unsupported location for an argument or result that cannot be grafted below the required maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, ida_hexrays.MMAT_LVARS))
+                continue
+
+            # If the target function cannot be grafted, then try to advance the
+            # maturity up to our root function. If we can't, then we abort.
+            elif not cls.graftable(mba, target):
+                advanceable = explicit and {mba.maturity, target.maturity} <= cls.__graftable_maturities__ and target.maturity < mba.maturity
+                if not advanceable:
+                    logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}/{:d}) cannot be grafted into the caller at its maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, target.maturity, mba.maturity))
+                    continue
+
+                # If the decompiler refuses to advance the callee, then there is
+                # no body at the maturity of the caller that is graftable.
+                res, code = cls.immature.attempt(target, mba.maturity)
+                if res != ida_hexrays.MERR_OK:
+                    logging.warning(u"{:s} : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}/{:d}) could not be advanced to the caller maturity ({:d}) due to an error ({:#x}).".format(caller_format, ea, callee, target.maturity, mba.maturity, res))
+                    continue
+                target = code
+
             # Now we can just splice the target function onto the coordinate of
             # the instruction and save any scratch registers as anchors.
             scratch, callmap = cls.splice(mba, mblock, call, target)
@@ -8572,12 +8853,21 @@ class code(snippet):
 
         # Removing the blocks left behind by a collapsed branch renumbers the
         # blocks, so it has to wait until every site has been processed.
-        if branched:
+        if branched and not cls.immature(mba):
             cls.prune(mba, spilled)
+
+        # If the code is immature, then spills are not anchored variables.
+        elif branched:
+            cls.prune(mba)
 
         # Next we anchor each scratch and hoisted variable to their defblk.
         for local in anchors:
-            cls.anchor(mba, local)
+            if not cls.immature(mba):
+                cls.anchor(mba, local)
+            continue
+
+        # Advance the microcode maturity so it is a little more responsible.
+        cls.immature.advance(mba) if cls.immature(mba) else mba
 
         # Define a closure to gather the block references for addressable
         # variables found in the microoperands from each grafted block.
