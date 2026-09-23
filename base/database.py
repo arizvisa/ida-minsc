@@ -497,6 +497,7 @@ class functions(object):
         `entrypoint` or `entrypoints` - Filter the functions for any that are entrypoints
         `result` - Filter the functions for any that return the specified type
         `listed` - Filter the functions for any with a listed name
+        `ge` - Filter the functions for any with a chunk past the specified address
         `predicate` - Filter the functions by passing their ``idaapi.func_t`` to a callable
 
     Some examples of how to use these keywords are as follows::
@@ -562,7 +563,8 @@ class functions(object):
     #__matcher__.boolean('less', operator.ge, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(0)), min)), __matcher__.boolean('lt', operator.gt, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(0)), min))
 
     # entry point matching
-    __matcher__.boolean('greater', operator.le, utils.fidentity), __matcher__.boolean('gt', operator.lt, utils.fidentity)
+    __matcher__.boolean('ge', operator.le, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(1)), builtins.max)
+    __matcher__.boolean('gt', operator.lt, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(1)), builtins.max)
     __matcher__.boolean('less', operator.ge, utils.fidentity), __matcher__.boolean('lt', operator.gt, utils.fidentity)
 
     # FIXME: we have no quick way of getting the ordinal for a given address. if
