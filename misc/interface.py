@@ -10565,6 +10565,45 @@ class tinfo(object):
         return tid
 
     @classmethod
+    def has_identifier(cls, type):
+        '''Return whether the specified `type` has a valid identifier without any side-effects (hopefully).'''
+        ordinal = type.get_ordinal() if isinstance(type, idaapi.tinfo_t) else 0
+        res = type.get_type_name() if isinstance(type, idaapi.tinfo_t) and not ordinal else ''
+        name = internal.utils.string.of(res or '')
+
+        # First check if it's a `tinfo_t` type, and check if it is anonymous. If
+        # so, then asking for its id will side-effect a type we don't want.
+        if isinstance(type, idaapi.tinfo_t) and not internal.structure.frame(type) and not cls.has_ordinal(ordinal) and not cls.has_name(name):
+            return False
+
+        # Otherwise we can concretize it and check if it has a valid identifier.
+        elif isinstance(type, idaapi.tinfo_t):
+            tinfo = cls.concretize(type)
+            ok = True if tinfo else False
+            return ok and hasattr(tinfo, 'get_tid') and tinfo.get_tid() != idaapi.BADADDR
+
+        # Then check if it's a structure type. If it is, then we need to figure
+        # out which variation it is. If it is type-backed, then we can just
+        # extract the type and recurse. Otherwise we get its id and check that.
+        elif isinstance(type, internal.structure.structuretypes):
+            sptr = getattr(type, 'ptr', type)
+            if isinstance(sptr, idaapi.tinfo_t):
+                return cls.has_identifier(sptr)
+            return sptr.id != idaapi.BADADDR
+
+        # If it's a member, then check to see if its parent is a newer structure
+        # type or an older one.
+        elif isinstance(type, internal.structure.membertypes):
+            mptr = getattr(type, 'ptr', type)
+            if isinstance(mptr, internal.structure.membertypes):
+                return mptr.id != idaapi.BADADDR
+            mowner = type.parent
+            return cls.has_identifier(mowner)
+
+        # If it's nothing we know about, then it doesn't have an identifier.
+        return False
+
+    @classmethod
     def member_identifier(cls, type, index_or_name):
         '''Return the identifier for the specified `index_or_name` from the given `type`.'''
         type_description = "{:d}".format(type) if isinstance(type, internal.types.integer) else "{!r}".format("{!s}".format(type))
