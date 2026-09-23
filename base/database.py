@@ -473,7 +473,7 @@ class functions(object):
         `regex` - Filter the function names with a regular-expression or expressions
         `iregex` - Filter the function names with a case-insensitive regular-expression or expressions
         `index` - Filter the functions by an index or a list of indices
-        `mangled` - Filter the mangled function names according to a glob
+        `mangled` - Filter the mangled function names with a glob or globs
         `decorated` - Match the functions using C++ name decorations
         `arguments` or `args` - Filter the functions by the argument count or a list of counts
         `typed` - Filter the functions for any that have type information applied to them
@@ -514,7 +514,7 @@ class functions(object):
     __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(utils.fcondition(interface.function.has)(interface.function.owners, utils.fpack(utils.fidentity)), utils.fpartial(builtins.map, builtins.int), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fpartial(builtins.map, interface.function.owners), utils.funpack(itertools.chain), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))))
     __matcher__.alias('ea', 'address')
     __matcher__.combinator('index', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), idaapi.get_func_num)
-    __matcher__.combinator('mangled', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fpartial(utils.fcompose, operator.itemgetter(-1))), utils.fcompose(utils.fcompose(operator.truth, utils.fpartial(utils.fpartial, operator.eq)), utils.fpartial(utils.fcompose, utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)))), utils.fthrough(utils.fidentity, utils.fcompose(idaapi.get_true_name if idaapi.__version__ < 6.8 else idaapi.get_ea_name, utils.string.of)))
+    __matcher__.combinator('mangled', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fpartial(utils.fcompose, operator.itemgetter(-1))), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fpartial(utils.fcompose, operator.itemgetter(-1)))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcompose(utils.fcompose(operator.truth, utils.fpartial(utils.fpartial, operator.eq)), utils.fpartial(utils.fcompose, utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)))), utils.fthrough(utils.fidentity, interface.name.get))
     __matcher__.alias('decorated', 'mangled')
     __matcher__.combinator('arguments', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), function.type, operator.methodcaller('get_nargs'))
     __matcher__.alias('args', 'arguments')
