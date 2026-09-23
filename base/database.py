@@ -497,8 +497,8 @@ class functions(object):
         `entrypoint` or `entrypoints` - Filter the functions for any that are entrypoints
         `result` - Filter the functions for any that return the specified type
         `listed` - Filter the functions for any with a listed name
-        `ge` - Filter the functions for any with a chunk past the specified address
-        `le` - Filter the functions for any with a chunk before the specified address
+        `greater` or `ge` - Filter the functions for any with a chunk after the specified address
+        `less` or `le` - Filter the functions for any with a chunk before the specified address
         `predicate` - Filter the functions by passing their ``idaapi.func_t`` to a callable
 
     Some examples of how to use these keywords are as follows::
@@ -557,17 +557,12 @@ class functions(object):
     if all(hasattr(idaapi, Fname) for Fname in ['tryblks_t', 'get_tryblks']):
         __matcher__.mapping('exceptions', operator.truth, interface.function.by_address, lambda fn: idaapi.get_tryblks(idaapi.tryblks_t(), fn), utils.fpartial(operator.ne, 0))
 
-    # FIXME: is there some reason why i thought the following matchers were
-    #        actually useful?
-    # chunk matching
-    #__matcher__.boolean('greater', operator.le, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(-1)), max)), __matcher__.boolean('gt', operator.lt, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(-1)), max))
-    #__matcher__.boolean('less', operator.ge, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(0)), min)), __matcher__.boolean('lt', operator.gt, utils.fcompose(function.chunks, functools.partial(map, builtins.list, operator.itemgetter(0)), min))
-
     # entry point matching
     __matcher__.boolean('ge', operator.le, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(0)), builtins.min)
     __matcher__.boolean('gt', operator.lt, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(0)), builtins.min)
     __matcher__.boolean('le', operator.ge, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(1)), builtins.max)
     __matcher__.boolean('lt', operator.gt, interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), utils.fpartial(utils.imap, operator.itemgetter(1)), builtins.max)
+    __matcher__.alias('greater', 'ge'), __matcher__.alias('less', 'le')
 
     # FIXME: we have no quick way of getting the ordinal for a given address. if
     #        we inverted the "altval" for the entrypoints netnode, we could do
