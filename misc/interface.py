@@ -15242,7 +15242,6 @@ class bounds_t(integerish):
         left, right = self
         return self.__class__(left // denomination, right // denomination)
 
-# FIXME: should probably be a register_t, but with the different attributes
 class partialregister_t(namedtypedtuple, symbol_t):
     _fields = 'register', 'position', 'bits'
     _types = register_t, internal.types.integer, internal.types.integer
@@ -15252,6 +15251,18 @@ class partialregister_t(namedtypedtuple, symbol_t):
         cls = self.__class__
         register, position, bits = self
         return hash((cls, register, position, bits))
+
+    @property
+    def id(self):
+        '''Return the index of the register that the current part is a component of.'''
+        register, _, _ = self
+        return register.id
+
+    @property
+    def name(self):
+        '''Return the name of the register that the current part is a component of.'''
+        register, _, _ = self
+        return register.name
 
     @property
     def symbols(self):
