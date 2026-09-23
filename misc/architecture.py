@@ -698,6 +698,34 @@ class architecture_t(object):
             return self.promote(selected, res)
         return selected
 
+    def select_partial(self, register, *bits):
+        '''Return a `register_t` or `partialregister_t` for the specified `register` at the given `bits`.'''
+        partial = register
+
+        # If we were given `interface.partialregister_t`, then we need to
+        # reslice the register in order to change the size of the partial.
+        if isinstance(partial, interface.partialregister_t):
+            [requested] = bits if bits else [partial.bits]
+            size, _ = divmod(requested, 8)
+            offset, _ = divmod(partial.position, 8)
+            return self.by_partial(partial.register.id, offset, size)
+
+        # Go ahead and try to select the regular register we were given.
+        try:
+            result = self.select(register, *bits)
+
+        # If we couldn't select the register, then we need to find a partial.
+        except internal.exceptions.RegisterNotFoundError as E:
+            [requested] = bits if bits else [None]
+            if requested is None:
+                raise E
+
+            # Convert the requested number of bits to bytes.
+            size, _ = divmod(requested, 8)
+            return self.by_partial(register, 0, size)
+        return result
+    selectpartial = utils.alias(select_partial)
+
     def full(self, register):
         '''Return the register that is responsible for containing the specified `register`.'''
         if isinstance(register, types.integer):
