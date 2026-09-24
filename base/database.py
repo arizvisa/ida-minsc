@@ -2486,6 +2486,8 @@ class imports(object):
         `like` - Filter the names of all the imports according to a glob
         `bounds` - Filter the imports within the specified boundaries
         `location` - Filter the imports within the specified location
+        `greater` or `ge` - Filter the imports for any after the specified address (inclusive)
+        `gt` - Filter the imports for any after the specified address (exclusive)
         `regex` - Filter the names of the imports with a regular-expression or expressions
         `iregex` - Filter the names of the imports with a case-insensitive regular-expression or expressions
         `unmangled` - Filter the unmangled names of the imports using a regular-expression or expressions
@@ -2511,6 +2513,8 @@ class imports(object):
     __matcher__ = utils.matcher()
     __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(builtins.int, idaapi.get_item_head, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, builtins.int), utils.fpartial(builtins.map, idaapi.get_item_head), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(0))
     __matcher__.alias('ea', 'address')
+    __matcher__.boolean('ge', operator.le, operator.itemgetter(0)), __matcher__.alias('greater', 'ge')
+    __matcher__.boolean('gt', operator.lt, operator.itemgetter(0))
     __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), interface.imports.name, operator.methodcaller('lower'))
     __matcher__.combinator('fullname', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(1), interface.imports.fullname)
     __matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(1), interface.imports.name)
