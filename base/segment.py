@@ -15,7 +15,7 @@ follows:
 
     `name` - Filter the segments by a name or a list of names
     `like` - Filter the segment names according to a glob
-    `regex` - Filter the function names according to a regular-expression
+    `regex` - Filter the segment names with a regular-expression or expressions
     `iregex` - Filter the segment names with a case-insensitive regular-expression or expressions
     `index` - Filter the segments by an index or a list of indices
     `identifier` - Filter the segments by an integer identifier or a list of identifiers
@@ -47,7 +47,7 @@ logging = logging.getLogger(__name__)
 #        implemented any of them because filtering segments is not that useful.
 __matcher__ = utils.matcher()
 __matcher__.combinator('iregex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of)
-__matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of)
+__matcher__.combinator('regex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(re.compile, operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(re.compile, operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of)
 __matcher__.attribute('index', 'index')     # XXX: dirty attribute added to segment_t
 __matcher__.attribute('identifier', 'name'), __matcher__.attribute('id', 'name')
 __matcher__.attribute('selector', 'sel')
