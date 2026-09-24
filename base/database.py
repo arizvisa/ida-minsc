@@ -501,6 +501,7 @@ class functions(object):
         `less` or `le` - Filter the functions for any with a chunk before the specified address
         `bounds` - Filter the functions for any inside the specified bounds
         `overlaps` - Filter the functions for any that overlap the specified bounds
+        `location` - Filter the functions for any that contain the specified location
         `predicate` - Filter the functions by passing their ``idaapi.func_t`` to a callable
 
     Some examples of how to use these keywords are as follows::
@@ -544,6 +545,7 @@ class functions(object):
 
     __matcher__.combinator('bounds', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.funpack(interface.bounds_t)), utils.fcompose(operator.attrgetter('contains'), utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), internal.types.list)
     __matcher__.combinator('overlaps', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.funpack(interface.bounds_t)), utils.fcompose(operator.attrgetter('overlaps'), utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), internal.types.list)
+    __matcher__.combinator('location', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fidentity, utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.fcompose(utils.fthrough(operator.itemgetter(1), operator.itemgetter(0)), utils.funpack(operator.sub))), utils.funpack(interface.location_t)), utils.funpack(interface.location_t)), utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.fcompose(operator.attrgetter('overlaps'), utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), internal.types.list)
 
     __matcher__.predicate('predicate', interface.function.by_address), __matcher__.alias('pred', 'predicate')
     __matcher__.combinator('convention', utils.fcondition(utils.finstance(internal.types.integer, internal.types.string, internal.types.none, internal.types.ellipsis))(internal.declaration.convention.matches, utils.funpack(internal.declaration.convention.matches)), interface.function.by_address, utils.fmap(utils.fidentity, function.type), utils.funpack(interface.tinfo.function_details), operator.itemgetter(1), utils.fgetattr('cc'), utils.fpartial(operator.and_, idaapi.CM_CC_MASK))
