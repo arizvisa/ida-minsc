@@ -18,6 +18,7 @@ follows:
     `regex` - Filter the segment names with a regular-expression or expressions
     `iregex` - Filter the segment names with a case-insensitive regular-expression or expressions
     `index` - Filter the segments by an index or a list of indices
+    `comment` - Filter the comments for each segment according to a glob or globs
     `identifier` - Filter the segments by an integer identifier or a list of identifiers
     `selector` - Filter the segments by a selector or a list of selectors
     `greater` or `ge` - Filter the segments for any after the specified address (inclusive)
@@ -74,6 +75,9 @@ __matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.i
 __matcher__.combinator('bounds', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.fidentity, utils.funpack(interface.bounds_t)), operator.attrgetter('contains')), interface.range.unpack)
 __matcher__.combinator('overlaps', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.fidentity, utils.funpack(interface.bounds_t)), operator.attrgetter('overlaps')), interface.range.unpack)
 __matcher__.combinator('location', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fidentity, utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.fcompose(utils.fthrough(operator.itemgetter(1), operator.itemgetter(0)), utils.funpack(operator.sub))), utils.funpack(interface.location_t)), utils.funpack(interface.location_t)), operator.attrgetter('contains')), interface.range.unpack)
+
+__matcher__.combinator('comment', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any)))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcondition(operator.truth)(utils.fconstant(builtins.any), utils.fconstant(utils.fcompose(builtins.any, operator.not_)))), utils.fthrough(utils.fcompose(utils.frpartial(idaapi.get_segment_cmt, False), utils.string.of, utils.fdefault('')), utils.fcompose(utils.frpartial(idaapi.get_segment_cmt, True), utils.string.of, utils.fdefault(''))))
+__matcher__.alias('comments', 'comment')
 
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
