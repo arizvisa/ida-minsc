@@ -6213,7 +6213,7 @@ class types(object):
         `less` or `le` - Filter the local types for the ones that are less or equal to a certain size.
         `lt` - Filter the local types for the ones that are less than a certain size.
         `integer` - Filter the local types for any that are integers.
-        `pointer` - Filter the local types for any that are pointers.
+        `pointer` - Filter the local types for pointers that point to the given type
         `function` - Filter the local types for any that are functions.
         `float` - Filter the local types for any that are floating-point.
         `array` - Filter the local types for any that describe an array.
@@ -6251,7 +6251,7 @@ class types(object):
     __matcher__.mapping('undefined', operator.not_, operator.itemgetter(2), operator.methodcaller('present')), __matcher__.mapping('present', operator.truth, operator.itemgetter(2), operator.methodcaller('present'))
     __matcher__.mapping('anonymous', operator.truth, operator.itemgetter(0), utils.fthrough(utils.fcompose(interface.tinfo.reference, operator.methodcaller('is_anonymous_udt')), utils.fcompose(utils.fpartial(idaapi.get_numbered_type_name, None), utils.string.of, re.compile(r'::\$[0-9A-F]{32}').search, operator.truth)), builtins.any)
     __matcher__.mapping('integer', operator.truth, operator.itemgetter(2), operator.methodcaller('is_integral'))
-    __matcher__.mapping('pointer', operator.truth, operator.itemgetter(2), operator.methodcaller('is_ptr'))
+    __matcher__.combinator('pointer', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.string), utils.finstance(idaapi.tinfo_t))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fcompose(operator.methodcaller('is_ptr'), operator.truth))), utils.fcompose(utils.fpartial(interface.tinfo.parse, None), utils.fpartial(utils.fpartial, interface.tinfo.same), utils.fpartial(utils.fcompose, operator.methodcaller('get_pointed_object')), utils.frpartial(utils.fcondition(operator.methodcaller('is_ptr')), False)), utils.fcompose(utils.fpartial(utils.fpartial, interface.tinfo.same), utils.fpartial(utils.fcompose, operator.methodcaller('get_pointed_object')), utils.frpartial(utils.fcondition(operator.methodcaller('is_ptr')), False)), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fcondition(utils.finstance(internal.types.string))(utils.fpartial(interface.tinfo.parse, None), utils.fidentity), utils.fpartial(utils.fpartial, interface.tinfo.same), utils.fpartial(utils.fcompose, operator.methodcaller('get_pointed_object')), utils.frpartial(utils.fcondition(operator.methodcaller('is_ptr')), False))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(2))
     __matcher__.mapping('function', operator.truth, operator.itemgetter(2), operator.methodcaller('is_func'))
     __matcher__.mapping('float', operator.truth, operator.itemgetter(2), operator.methodcaller('is_floating'))
     __matcher__.mapping('array', operator.truth, operator.itemgetter(2), operator.methodcaller('is_array'))
