@@ -9316,7 +9316,7 @@ class members_t(object):
         `name` - Filter the structure members by a name or a list of names
         `offset` - Match the structure member by its offset
         `like` - Filter the structure members according to a glob
-        `regex` - Filter the structure members according to a regular-expression
+        `regex` - Filter the structure members with a regular-expression or expressions
         `iregex` - Filter the structure members according to a case-insensitive regular-expression
         `index` - Filter the structure members by an index or a list of indices
         `fullname` - Filter the structure members by matching its full name according to a glob
@@ -10327,7 +10327,7 @@ class members_t(object):
 
     ## Matching
     __members_matcher = utils.matcher()
-    __members_matcher.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), 'name')
+    __members_matcher.combinator('iregex', utils.fcondition(utils.finstance(types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), 'name')
     __members_matcher.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), 'name')
     __members_matcher.combinator('index', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), 'index')
     __members_matcher.combinator('identifier', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), 'id')
