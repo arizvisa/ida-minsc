@@ -40,7 +40,7 @@ used to identify certain characteristics about the returned items.
 The different types that one can filter structures with are the following:
 
     `name` - Filter the structures by a name or a list of names
-    `like` - Filter the structure names according to a glob
+    `like` - Filter the structure names according to a glob or globs
     `regex` - Filter the structure names with a regular-expression or expressions
     `iregex` - Filter the structure names with a case-insensitive regular-expression or expressions
     `index` - Filter the structures by an index or a list of indices
@@ -90,7 +90,7 @@ __matcher__.combinator('iregex', utils.fcondition(utils.finstance(types.string))
 __matcher__.combinator('regex', utils.fcondition(utils.finstance(types.string))(utils.fcompose(re.compile, operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(re.compile, operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(-1), internal.structure.naming.get)
 __matcher__.attribute('index', operator.itemgetter(0))
 __matcher__.attribute('identifier', operator.itemgetter(-1), 'id'), __matcher__.alias('id', 'identifier')
-__matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(-1), internal.structure.naming.get)
+__matcher__.combinator('like', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(-1), internal.structure.naming.get)
 __matcher__.combinator('name', utils.fcondition(utils.finstance(types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(-1), internal.structure.naming.get, operator.methodcaller('lower'))
 __matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(-1), 'ptr', utils.fcondition(utils.finstance(idaapi.tinfo_t))(interface.tinfo.size, getattr(idaapi, 'get_struc_size', utils.fconstant(idaapi.BADSIZE))))
 __matcher__.boolean('ge', operator.le, operator.itemgetter(-1), utils.fcondition(utils.finstance(idaapi.tinfo_t))(interface.tinfo.size, getattr(idaapi, 'get_struc_size', utils.fconstant(idaapi.BADSIZE))))
