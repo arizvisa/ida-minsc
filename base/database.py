@@ -6208,10 +6208,10 @@ class types(object):
         `typeref` or `typedef` - Filter the local types for any that are an alias declared with typedef.
         `defined` or `present` - Filter the local types for any that are defined.
         `size` - Filter the local types according to a size or a list of sizes
-        `greater` or `ge` - Filter the local types for the ones that are larger or equal to a certain size.
-        `gt` - Filter the local types for the ones that are larger than a certain size.
-        `less` or `le` - Filter the local types for the ones that are less or equal to a certain size.
-        `lt` - Filter the local types for the ones that are less than a certain size.
+        `greater` or `ge` - Filter the local types for any that are larger or equal to a certain size
+        `gt` - Filter the local types for any that are larger than a certain size
+        `less` or `le` - Filter the local types for any that are less or equal to a certain size
+        `lt` - Filter the local types for any that are less than a certain size
         `integer` - Filter the local types for any that are integers.
         `pointer` - Filter the local types for pointers that point to the given type
         `function` - Filter the local types for any that are functions.
@@ -6285,10 +6285,11 @@ class types(object):
     __matcher__.combinator('members', utils.fcompose(utils.fcompose, utils.fcondition(utils.finstance(internal.types.bool, internal.types.integer), utils.finstance(internal.types.string))(utils.fcondition(operator.truth)(utils.fcompose(utils.fdiscard(internal.tags.select.owners), utils.fpartial(utils.imap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fdiscard(internal.tags.select.owners), utils.fpartial(utils.imap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, utils.fcompose(operator.contains, operator.not_)))), utils.fcompose(internal.tags.select.owners, utils.fpartial(utils.itermap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fthrough(utils.fconstant('include'), internal.types.set), utils.fpack(internal.types.list), internal.types.dictionary, utils.fkeyword(internal.tags.select.owners), utils.fpartial(utils.itermap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)))), operator.itemgetter(0), interface.tinfo.for_ordinal, interface.tinfo.identifier)
 
     __matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(2), interface.tinfo.size)
-    __matcher__.boolean('greater', operator.le, operator.itemgetter(2), operator.methodcaller('get_size')), __matcher__.boolean('ge', operator.le, operator.itemgetter(2), operator.methodcaller('get_size'))
-    __matcher__.boolean('gt', operator.lt, operator.itemgetter(2), operator.methodcaller('get_size')),
-    __matcher__.boolean('less', operator.ge, operator.itemgetter(2), operator.methodcaller('get_size')), __matcher__.boolean('le', operator.ge, operator.itemgetter(2), operator.methodcaller('get_size'))
-    __matcher__.boolean('lt', operator.gt, operator.itemgetter(2), operator.methodcaller('get_size'))
+    __matcher__.boolean('ge', operator.le, operator.itemgetter(2), interface.tinfo.size)
+    __matcher__.boolean('gt', operator.lt, operator.itemgetter(2), interface.tinfo.size)
+    __matcher__.boolean('le', operator.ge, operator.itemgetter(2), interface.tinfo.size)
+    __matcher__.boolean('lt', operator.gt, operator.itemgetter(2), interface.tinfo.size)
+    __matcher__.alias('greater', 'ge'), __matcher__.alias('less', 'le')
 
     @utils.multicase(name=internal.types.string)
     @classmethod
