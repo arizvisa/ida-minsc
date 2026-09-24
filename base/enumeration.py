@@ -482,7 +482,7 @@ __matcher__.combinator('repeatable', utils.fcondition(utils.finstance(internal.t
 
 __matcher__.boolean('bitfield', operator.eq, idaapi.is_bf, operator.truth)
 __matcher__.combinator('identifier', utils.fcondition(utils.finstance(internal.types.unordered))(utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance((internal.types.integer, idaapi.tinfo_t))), utils.fpartial(utils.itermap, utils.fcondition(utils.finstance(internal.types.integer))(utils.fidentity, interface.tinfo.identifier)), utils.fpartial(utils.iterfilter, utils.finstance(internal.types.integer)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fcondition(utils.finstance(internal.types.integer))(utils.fidentity, interface.tinfo.identifier), utils.fpartial(utils.fpartial, operator.eq))))
-__matcher__.alias('id', 'identifier')
+__matcher__.alias('enum', 'identifier'), __matcher__.alias('enumeration', 'identifier'), __matcher__.alias('enumerations', 'identifier'), __matcher__.alias('id', 'identifier')
 __matcher__.predicate('predicate'), __matcher__.alias('pred', 'predicate')
 
 def __iterate__():
