@@ -887,7 +887,8 @@ class members(object):
     __members_matcher.combinator('value', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_value)
     __members_matcher.combinator('mask', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance(types.integer)), types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_bmask)
     __members_matcher.alias('bitmask', 'mask')
-    __members_matcher.attribute('identifier'), __members_matcher.alias('id', 'identifier')
+    __members_matcher.combinator('identifier', utils.fcondition(utils.finstance(types.unordered))(utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance((types.integer, idaapi.tinfo_t))), utils.fpartial(utils.itermap, utils.fcondition(utils.finstance(types.integer))(utils.fidentity, interface.tinfo.identifier)), utils.fpartial(utils.iterfilter, utils.finstance(types.integer)), types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fcondition(utils.finstance(types.integer))(utils.fidentity, interface.tinfo.identifier), utils.fpartial(utils.fpartial, operator.eq)))), __members_matcher.alias('id', 'identifier')
+    __members_matcher.alias('member', 'identifier'), __members_matcher.alias('members', 'identifier')
     __members_matcher.combinator('serial', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance(types.integer)), types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_serial)
     __members_matcher.predicate('predicate'), __members_matcher.alias('pred', 'predicate')
 
