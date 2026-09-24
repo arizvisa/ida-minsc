@@ -55,15 +55,17 @@ __matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.s
 __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of, operator.methodcaller('lower'))
 
 if idaapi.__version__ < 7.0:
-    __matcher__.boolean('greater', operator.le, 'endEA')
+    __matcher__.boolean('ge', operator.le, 'endEA')
     __matcher__.boolean('gt', operator.lt, 'endEA')
-    __matcher__.boolean('less', operator.ge, 'startEA')
+    __matcher__.boolean('le', operator.ge, 'startEA')
     __matcher__.boolean('lt', operator.gt, 'startEA')
 else:
-    __matcher__.boolean('greater', operator.le, 'end_ea')
+    __matcher__.boolean('ge', operator.le, 'end_ea')
     __matcher__.boolean('gt', operator.lt, 'end_ea')
-    __matcher__.boolean('less', operator.ge, 'start_ea')
+    __matcher__.boolean('le', operator.ge, 'start_ea')
     __matcher__.boolean('lt', operator.gt, 'start_ea')
+__matcher__.alias('greater', 'ge'), __matcher__.alias('less', 'le')
+
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
 ## enumerating
