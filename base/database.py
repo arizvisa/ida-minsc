@@ -485,14 +485,13 @@ class functions(object):
         `frame` - Match functions with a frame, frame size, or frame members with the specified tag(s)
         `problems` - Filter the functions for any that contain problems with their stack
         `library` - Filter the functions that any which were detected as a library function
-        `wrapper` - Filter the functions that are flagged as wrappers (thunks)
         `lumina` - Filter the functions that were detected by Lumina
         `exceptions` Filter the functions for any that either handles an exception or sets up a handler
         `comment` - Filter the functions for any with comments matching the glob or globs
         `repeatable` - Filter the functions for repeatable comments matching the glob or globs
         `tagged` - Filter the functions for any that use the specified tag(s)
         `contents` - Filter the functions for any that use the specified tag(s) in their contents
-        `thunk` - Filter the functions for any that are thunks
+        `thunk` - Filter the functions for any that are flagged as wrappers (thunks)
         `export` or `exports` - Filter the functions for any that are exports
         `chunks` - Filter the functions by their number of chunks
         `blocks` - Filter the functions by their number of basic blocks
@@ -531,7 +530,6 @@ class functions(object):
     __matcher__.mapping('typed', operator.truth, interface.address.has_typeinfo)
     __matcher__.mapping('decompiled', operator.truth, function.type.decompiled)
     __matcher__.mapping('library', operator.truth, interface.function.by_address, operator.attrgetter('flags'), utils.fpartial(operator.and_, idaapi.FUNC_LIB))
-    __matcher__.mapping('wrapper', operator.truth, interface.function.by_address, operator.attrgetter('flags'), utils.fpartial(operator.and_, idaapi.FUNC_THUNK))
     __matcher__.mapping('lumina', operator.truth, interface.function.by_address, operator.attrgetter('flags'), utils.fpartial(operator.and_, getattr(idaapi, 'FUNC_LUMINA', 0x10000)))
     __matcher__.mapping('thunk', operator.truth, interface.function.by_address, operator.attrgetter('flags'), utils.fpartial(operator.and_, idaapi.FUNC_THUNK))
     __matcher__.combinator('listed', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.integer))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fthrough(utils.fidentity, utils.fcompose(idaapi.get_nlist_idx, idaapi.get_nlist_ea)), utils.funpack(operator.eq))), utils.fcompose(idaapi.get_nlist_ea, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, idaapi.get_nlist_ea), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))))
