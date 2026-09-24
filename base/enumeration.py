@@ -25,6 +25,7 @@ as follows:
     `like` - Filter the enumeration names according to a glob or globs
     `regex` - Filter the enumeration names with a regular-expression or expressions
     `iregex` - Filter the enumeration names with a case-insensitive regular-expression or expressions
+    `comment` - Filter the enumeration comments using a glob or globs
     `size` - Filter the enumerations by their width or widths
     `count` - Filter the enumerations by the number of members they have
     `index` - Match the enumeration by its index
@@ -474,6 +475,9 @@ __matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.s
 __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_name, utils.string.of, operator.methodcaller('lower'))
 __matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_width)
 __matcher__.combinator('count', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_size)
+__matcher__.combinator('comment', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any)))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcondition(operator.truth)(utils.fconstant(builtins.any), utils.fconstant(utils.fcompose(builtins.any, operator.not_)))), utils.fthrough(utils.fcompose(utils.frpartial(idaapi.get_enum_cmt, False), utils.string.of, utils.fdefault('')), utils.fcompose(utils.frpartial(idaapi.get_enum_cmt, True), utils.string.of, utils.fdefault(''))))
+__matcher__.alias('comments', 'comment')
+
 __matcher__.boolean('bitfield', operator.eq, idaapi.is_bf, operator.truth)
 __matcher__.attribute('identifier'), __matcher__.alias('id', 'identifier')
 __matcher__.predicate('predicate'), __matcher__.alias('pred', 'predicate')
