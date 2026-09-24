@@ -6201,7 +6201,7 @@ class types(object):
 
         `ordinal` - Filter the local types by an ordinal or a list of ordinals
         `name` - Filter the local types by a name or a list of names
-        `like` - Filter the names of the local types according to a glob.
+        `like` - Filter the names of the local types according to a glob or globs
         `definition` - Filter the local types by applying a glob to their definition.
         `regex` - Filter the local types by applying a regular-expression to their definition.
         `iregex` - Filter the local types by applying a case-insensitive regular-expression to their definition.
@@ -6239,7 +6239,7 @@ class types(object):
 
     __matcher__ = utils.matcher()
     __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), operator.methodcaller('lower'))
-    __matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1))
+    __matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(1))
     __matcher__.predicate('predicate'), __matcher__.alias('pred', 'predicate')
     __matcher__.combinator('ordinal', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(0))
     __matcher__.combinator('index', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(0))
