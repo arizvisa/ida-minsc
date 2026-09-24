@@ -549,7 +549,7 @@ class members(object):
     The different types that one can list members with are the following:
 
         `name` - Match the members by their name or a list of names
-        `like` - Filter the member names according to a glob
+        `like` - Filter the member names according to a glob or globs
         `regex` - Filter the member names according to a regular-expression
         `iregex` - Filter the member names according to a case-insensitive regular-expression
         `comment` - Filter the members with a comment or by applying a glob to its comment
@@ -876,7 +876,7 @@ class members(object):
     # FIXME: Implement a matcher class for enumeration members that can be used with .iterate and .list below.
     __members_matcher = utils.matcher()
     __members_matcher.combinator('name', utils.fcondition(utils.finstance(types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_name, utils.string.of, operator.methodcaller('lower'))
-    __members_matcher.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), idaapi.get_enum_member_name, utils.string.of)
+    __members_matcher.combinator('like', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_member_name, utils.string.of)
     __members_matcher.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), idaapi.get_enum_member_name, utils.string.of)
     __members_matcher.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), idaapi.get_enum_member_name, utils.string.of)
     __members_matcher.combinator('comment', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcondition(operator.truth)(utils.fconstant(operator.truth), utils.fconstant(operator.not_))), utils.frpartial(idaapi.get_enum_member_cmt, False), utils.string.of, utils.fdefault(''))
