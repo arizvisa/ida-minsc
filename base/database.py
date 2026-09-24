@@ -531,7 +531,7 @@ class functions(object):
     __matcher__.mapping('decompiled', operator.truth, function.type.decompiled)
     __matcher__.mapping('library', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_LIB))
     __matcher__.mapping('lumina', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, getattr(idaapi, 'FUNC_LUMINA', 0x10000)))
-    __matcher__.mapping('thunk', operator.truth, interface.function.by_address, operator.attrgetter('flags'), utils.fpartial(operator.and_, idaapi.FUNC_THUNK))
+    __matcher__.mapping('thunk', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_THUNK))
     __matcher__.combinator('listed', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.integer))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fthrough(utils.fidentity, utils.fcompose(idaapi.get_nlist_idx, idaapi.get_nlist_ea)), utils.funpack(operator.eq))), utils.fcompose(idaapi.get_nlist_ea, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, idaapi.get_nlist_ea), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))))
     __matcher__.alias('list', 'listed')
 
