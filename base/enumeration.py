@@ -22,7 +22,7 @@ to ``enumeration.by(...)``. The types that can be used to filter are
 as follows:
 
     `name` - Filter the enumerations by a name or a list of names
-    `like` - Filter the enumeration names according to a glob
+    `like` - Filter the enumeration names according to a glob or globs
     `regex` - Filter the enumeration names with a regular-expression or expressions
     `iregex` - Filter the enumeration names with a case-insensitive regular-expression or expressions
     `index` - Match the enumeration by its index
@@ -468,7 +468,7 @@ __matcher__ = utils.matcher()
 __matcher__.attribute('index', idaapi.get_enum_idx)
 __matcher__.combinator('iregex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_name, utils.string.of)
 __matcher__.combinator('regex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(re.compile, operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(re.compile, operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_name, utils.string.of)
-__matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), idaapi.get_enum_name, utils.string.of)
+__matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_name, utils.string.of)
 __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_name, utils.string.of, operator.methodcaller('lower'))
 __matcher__.boolean('bitfield', operator.eq, idaapi.is_bf, operator.truth)
 __matcher__.attribute('identifier'), __matcher__.alias('id', 'identifier')
