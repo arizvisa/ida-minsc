@@ -2461,12 +2461,14 @@ class imports(object):
     naming information that is required to dynamically link external
     symbols with the binary.
 
-    By default a tuple is yielded for each import with the format
-    `(address, (shared-object, name, hint))`. In this tuple,
-    `shared-object` represents the name of the shared object the
-    import is imported from. The `name` is the symbol name to link
-    with, and `hint` is the import ordinal hint which is used to speed
-    up the linking process.
+    By default an address is yielded for each import that was found
+    in the database. To get information about the import, you can use
+    the `imports.at` function. This function will return a tuple that
+    contains the `(shared-object, name, ordinal)` for the import. In
+    this tuple, the `shared-object` represents the name of the shared
+    object that the import is imported from. The `name` is the symbol
+    name to link with, and `ordinal` is the import ordinal hint which
+    is used to speed up the dynamic linking process.
 
     When listing the imports that are matched, the following legend can be
     used to identify certain characteristics about them:
