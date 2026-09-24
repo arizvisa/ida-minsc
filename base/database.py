@@ -495,7 +495,7 @@ class functions(object):
         `chunks` - Filter the functions by their number of chunks
         `blocks` - Filter the functions by their number of basic blocks
         `entrypoint` or `entrypoints` - Filter the functions for any that are entrypoints
-        `result` - Filter the functions for any that return the specified type
+        `result` - Filter the functions that return the specified type or types
         `listed` - Filter the functions for any with a listed name or the index from the names
         `greater` or `ge` - Filter the functions for any with a chunk after the specified address
         `less` or `le` - Filter the functions for any with a chunk before the specified address
@@ -533,7 +533,7 @@ class functions(object):
     __matcher__.alias('list', 'listed')
 
     # FIXME: add supporting sequences of types using interface.typematch
-    __matcher__.combinator('result', utils.fpartial(utils.fpartial, interface.tinfo.same), interface.tinfo.function_details, operator.itemgetter(1), operator.attrgetter('rettype'), interface.tinfo.copy)
+    __matcher__.combinator('result', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(idaapi.tinfo_t))(utils.fcompose(utils.fpartial(interface.tinfo.parse, None), utils.fpartial(utils.fpartial, interface.tinfo.same)), utils.fpartial(utils.fpartial, interface.tinfo.same), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fcondition(utils.finstance(internal.types.string))(utils.fpartial(interface.tinfo.parse, None), utils.fidentity), utils.fpartial(utils.fpartial, interface.tinfo.same))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), interface.tinfo.function_details, operator.itemgetter(1), operator.attrgetter('rettype'), interface.tinfo.copy)
 
     # FIXME: we determine a frame is missing by checking if its `func_t.frame`
     #        is `idaapi.BADNODE`. this might be a terrible idea and there's a
