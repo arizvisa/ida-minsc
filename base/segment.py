@@ -14,7 +14,7 @@ one can use in order to filter or match them. These types are as
 follows:
 
     `name` - Filter the segments by a name or a list of names
-    `like` - Filter the segment names according to a glob
+    `like` - Filter the segment names according to a glob or globs
     `regex` - Filter the segment names with a regular-expression or expressions
     `iregex` - Filter the segment names with a case-insensitive regular-expression or expressions
     `index` - Filter the segments by an index or a list of indices
@@ -51,7 +51,7 @@ __matcher__.combinator('regex', utils.fcondition(utils.finstance(internal.types.
 __matcher__.attribute('index', 'index')     # XXX: dirty attribute added to segment_t
 __matcher__.attribute('identifier', 'name'), __matcher__.attribute('id', 'name')
 __matcher__.attribute('selector', 'sel')
-__matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of)
+__matcher__.combinator('like', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of)
 __matcher__.combinator('name', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_segm_name if hasattr(idaapi, 'get_segm_name') else idaapi.get_true_segm_name, utils.string.of, operator.methodcaller('lower'))
 
 if idaapi.__version__ < 7.0:
