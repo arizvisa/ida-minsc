@@ -24,6 +24,7 @@ follows:
     `gt` - Filter the segments for any after the specified address (exclusive)
     `less` or `le` - Filter the segments for any before the specified address (inclusive)
     `lt` - Filter the segments for any before the specified address (exclusive)
+    `size` - Filter the segments for any that are of the specified size or sizes
     `predicate` - Filter the segments by passing their ``idaapi.segment_t`` to a callable
 
 Some examples of using these keywords are as follows::
@@ -65,6 +66,8 @@ else:
     __matcher__.boolean('le', operator.ge, 'start_ea')
     __matcher__.boolean('lt', operator.gt, 'start_ea')
 __matcher__.alias('greater', 'ge'), __matcher__.alias('less', 'le')
+
+__matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.methodcaller('size'))
 
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
