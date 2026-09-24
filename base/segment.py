@@ -26,6 +26,12 @@ follows:
     `writable` or `write` - Filter the segments for any that are writable
     `executable` or `execute` - Filter the segments for any that are executable
     `greater` or `ge` - Filter the segments for any after the specified address (inclusive)
+    `type` - Filter the segments for any with the given type
+    `sclass` - Filter the segments for any of the given class
+    `1oader` - Filter the segments for any that were created by the loader
+    `debug` - Filter the segments for any that were mapped during debugging
+    `hidden` - Filter the segments for any that are hidden or collapsed
+    `header` - Filter the segments for any that are marked as headers
     `gt` - Filter the segments for any after the specified address (exclusive)
     `less` or `le` - Filter the segments for any before the specified address (inclusive)
     `lt` - Filter the segments for any before the specified address (exclusive)
@@ -88,6 +94,12 @@ __matcher__.mapping('read', operator.truth, operator.attrgetter('perm'), utils.f
 __matcher__.mapping('write', operator.truth, operator.attrgetter('perm'), utils.frpartial(operator.and_, idaapi.SEGPERM_WRITE))
 __matcher__.mapping('execute', operator.truth, operator.attrgetter('perm'), utils.frpartial(operator.and_, idaapi.SEGPERM_EXEC))
 __matcher__.alias('readable', 'read'), __matcher__.alias('writable', 'write'), __matcher__.alias('executable', 'execute')
+__matcher__.combinator('type', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.attrgetter('type'))
+__matcher__.combinator('sclass', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_segm_class, utils.string.of, operator.methodcaller('lower')), __matcher__.alias('class', 'sclass')
+__matcher__.mapping('loader', operator.truth, operator.attrgetter('flags'), utils.frpartial(operator.and_, idaapi.SFL_LOADER))
+__matcher__.mapping('debug', operator.truth, operator.attrgetter('flags'), utils.frpartial(operator.and_, idaapi.SFL_DEBUG))
+__matcher__.mapping('hidden', operator.truth, operator.attrgetter('flags'), utils.frpartial(operator.and_, idaapi.SFL_HIDDEN))
+__matcher__.mapping('header', operator.truth, operator.attrgetter('flags'), utils.frpartial(operator.and_, idaapi.SFL_HEADER))
 
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
