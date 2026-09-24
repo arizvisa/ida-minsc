@@ -19,6 +19,7 @@ follows:
     `iregex` - Filter the segment names with a case-insensitive regular-expression or expressions
     `index` - Filter the segments by an index or a list of indices
     `comment` - Filter the comments for each segment according to a glob or globs
+    `repeatable` - Filter the repeatable comments for each segment according to a glob or globs
     `identifier` - Filter the segments by an integer identifier or a list of identifiers
     `selector` - Filter the segments by a selector or a list of selectors
     `greater` or `ge` - Filter the segments for any after the specified address (inclusive)
@@ -78,6 +79,7 @@ __matcher__.combinator('location', utils.fcompose(utils.fcondition(utils.finstan
 
 __matcher__.combinator('comment', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any)))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcondition(operator.truth)(utils.fconstant(builtins.any), utils.fconstant(utils.fcompose(builtins.any, operator.not_)))), utils.fthrough(utils.fcompose(utils.frpartial(idaapi.get_segment_cmt, False), utils.string.of, utils.fdefault('')), utils.fcompose(utils.frpartial(idaapi.get_segment_cmt, True), utils.string.of, utils.fdefault(''))))
 __matcher__.alias('comments', 'comment')
+__matcher__.combinator('repeatable', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcondition(operator.truth)(utils.fconstant(operator.truth), utils.fconstant(operator.not_))), utils.frpartial(idaapi.get_segment_cmt, True), utils.string.of, utils.fdefault(''))
 
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
