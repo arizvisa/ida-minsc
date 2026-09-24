@@ -6203,7 +6203,7 @@ class types(object):
         `name` - Filter the local types by a name or a list of names
         `like` - Filter the names of the local types according to a glob or globs
         `definition` - Filter the local types by applying a glob or globs to their definition
-        `regex` - Filter the local types by applying a regular-expression to their definition.
+        `regex` - Filter the local types by applying a regular-expression or expressions to their definition
         `iregex` - Filter the local types by applying a case-insensitive regular-expression or expressions to their definition
         `typeref` or `typedef` - Filter the local types for any that are an alias declared with typedef.
         `defined` or `present` - Filter the local types for any that are defined.
@@ -6245,7 +6245,7 @@ class types(object):
     __matcher__.combinator('index', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(0))
     __matcher__.combinator('definition', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(2), "{!s}".format)
     __matcher__.combinator('iregex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(2), "{!s}".format)
-    __matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), operator.itemgetter(2), "{!s}".format)
+    __matcher__.combinator('regex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(re.compile, operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(re.compile, operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(2), "{!s}".format)
     __matcher__.mapping('typeref', operator.truth, operator.itemgetter(2), utils.fmap(operator.methodcaller('is_typeref'), operator.methodcaller('present')), all), __matcher__.alias('typedef', 'typeref')
     __matcher__.mapping('defined', operator.truth, operator.itemgetter(2), operator.methodcaller('present')), __matcher__.mapping('present', operator.truth, operator.itemgetter(2), operator.methodcaller('present'))
     __matcher__.mapping('undefined', operator.not_, operator.itemgetter(2), operator.methodcaller('present')), __matcher__.mapping('present', operator.truth, operator.itemgetter(2), operator.methodcaller('present'))
