@@ -554,6 +554,7 @@ class members(object):
         `iregex` - Filter the member names with a case-insensitive regular-expression or expressions
         `comment` - Filter the member comments with a glob or globs
         `repeatable` - Filter the member repeatable comments with a glob or globs
+        `identifier` or `id` - Filter the enumeration member by its identifier or identifiers
         `serial` - Filter the enumeration member by its serial number
         `value` - Match members that have a specific value or a list of values
         `mask` - Match members within a specific bitmask
@@ -886,6 +887,7 @@ class members(object):
     __members_matcher.combinator('value', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), idaapi.get_enum_member_value)
     __members_matcher.combinator('mask', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), idaapi.get_enum_member_bmask)
     __members_matcher.alias('bitmask', 'mask')
+    __members_matcher.attribute('identifier'), __members_matcher.alias('id', 'identifier')
     __members_matcher.combinator('serial', utils.fcondition(utils.finstance(types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance(types.integer)), types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_serial)
     __members_matcher.predicate('predicate'), __members_matcher.alias('pred', 'predicate')
 
