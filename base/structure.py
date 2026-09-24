@@ -42,7 +42,7 @@ The different types that one can filter structures with are the following:
     `name` - Filter the structures by a name or a list of names
     `like` - Filter the structure names according to a glob
     `regex` - Filter the structure names according to a regular-expression
-    `iregex` - Filter the structure names according to a case-insensitive regular-expression
+    `iregex` - Filter the structure names with a case-insensitive regular-expression or expressions
     `index` - Filter the structures by an index or a list of indices
     `identifier` or `id` - Match the structure by its id which is an ``idaapi.uval_t``
     `size` - Filter the structures for any matching a size or a list of sizes
@@ -86,7 +86,7 @@ logging = logging.getLogger(__name__)
 structure_t, member_t = internal.structure.structure_t, internal.structure.member_t
 
 __matcher__ = utils.matcher()
-__matcher__.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(-1), internal.structure.naming.get)
+__matcher__.combinator('iregex', utils.fcondition(utils.finstance(types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(-1), internal.structure.naming.get)
 __matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), operator.itemgetter(-1), internal.structure.naming.get)
 __matcher__.attribute('index', operator.itemgetter(0))
 __matcher__.attribute('identifier', operator.itemgetter(-1), 'id'), __matcher__.alias('id', 'identifier')
