@@ -2515,7 +2515,7 @@ class imports(object):
         return [ea for ea, _ in cls.__iterate__(*string, **type)]
 
     __matcher__ = utils.matcher()
-    __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(builtins.int, idaapi.get_item_head, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, builtins.int), utils.fpartial(builtins.map, idaapi.get_item_head), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(0))
+    __matcher__.combinator('address', utils.fcondition(utils.finstance(internal.types.integer, interface.integerish))(utils.fcompose(builtins.int, interface.address.head, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, builtins.int), utils.fpartial(builtins.map, interface.address.head), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(0))
     __matcher__.alias('ea', 'address')
     __matcher__.boolean('ge', operator.le, operator.itemgetter(0)), __matcher__.alias('greater', 'ge')
     __matcher__.boolean('gt', operator.lt, operator.itemgetter(0))
