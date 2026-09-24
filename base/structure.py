@@ -64,6 +64,7 @@ The different types that one can filter structures with are the following:
     `count` - Filter structures by the number of members
     `anonymous` - Filter structures that are anonymously named
     `contiguous` - Filter structures that are laid out contiguously (no holes)
+    `vftable` or `vtable` - Filter structures that are marked as virtual-function tables
     `structure` - Filter the structures by their ``structure_t`` or a list of ``structure_t``
     `predicate` - Filter the structures by passing them to a callable
 
@@ -106,6 +107,8 @@ __matcher__.mapping('folded', operator.truth, operator.itemgetter(-1), 'ptr', ut
 __matcher__.mapping('union', operator.truth, operator.itemgetter(-1), 'ptr', internal.structure.union)
 __matcher__.mapping('library', operator.truth, operator.itemgetter(-1), 'ptr', utils.fcondition(utils.finstance(idaapi.tinfo_t))(utils.fconstant(True), utils.fcompose(operator.attrgetter('props'), functools.partial(operator.and_, getattr(idaapi, 'SF_GHOST', 0x1000) | getattr(idaapi, 'SF_TYPLIB', 0x10)))))
 __matcher__.mapping('variable', operator.truth, operator.itemgetter(-1), 'ptr', utils.fcondition(utils.finstance(idaapi.tinfo_t))(operator.methodcaller('is_varstruct'), utils.fcompose(operator.attrgetter('props'), functools.partial(operator.and_, getattr(idaapi, 'SF_VAR', 1)))))
+__matcher__.mapping('vftable', operator.truth, operator.itemgetter(-1), 'ptr', utils.fcondition(utils.finstance(idaapi.tinfo_t))(operator.methodcaller('is_vftable'), utils.fconstant(False)))
+__matcher__.alias('vtable', 'vftable')
 
 # FIXME: is it better to rename this to "nested" which makes much more sense?
 __matcher__.mapping('parent', operator.truth, operator.itemgetter(-1), 'ptr', utils.fcondition(utils.finstance(idaapi.tinfo_t))(utils.fcompose(interface.tinfo.identifier, interface.xref.to, functools.partial(utils.itermap, operator.itemgetter(0)), functools.partial(utils.iterfilter, internal.structure.has_member), functools.partial(utils.itermap, utils.fcompose(internal.structure.v9members.by, operator.itemgetter(0)))), utils.fcompose(operator.attrgetter('id'), interface.xref.to, functools.partial(utils.itermap, operator.itemgetter(0)), functools.partial(utils.iterfilter, internal.structure.has_member), functools.partial(utils.itermap, utils.fcompose(idaapi.get_member_by_id, operator.itemgetter(2)) if hasattr(idaapi, 'get_member_by_id') else utils.fconstant(idaapi.BADADDR)))), functools.partial(utils.iterfilter, utils.fcompose(internal.structure.frame, operator.not_)), types.list)
