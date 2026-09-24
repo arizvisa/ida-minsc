@@ -499,6 +499,7 @@ class functions(object):
         `listed` - Filter the functions for any with a listed name or the index from the names
         `greater` or `ge` - Filter the functions for any with a chunk after the specified address
         `less` or `le` - Filter the functions for any with a chunk before the specified address
+        `bounds` - Filter the functions for any inside the specified bounds
         `predicate` - Filter the functions by passing their ``idaapi.func_t`` to a callable
 
     Some examples of how to use these keywords are as follows::
@@ -540,7 +541,7 @@ class functions(object):
     __matcher__.alias('tag', 'tagged'), __matcher__.alias('tags', 'tagged')
     __matcher__.combinator('contents', utils.fcompose(utils.fcompose, utils.fcondition(utils.finstance(internal.types.bool, internal.types.integer), utils.finstance(internal.types.string))(utils.fcondition(operator.truth)(utils.fcompose(utils.fdiscard(internal.tags.select.contents), utils.fpartial(utils.imap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fdiscard(internal.tags.select.contents), utils.fpartial(utils.imap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, utils.fcompose(operator.contains, operator.not_)))), utils.fcompose(internal.tags.select.contents, utils.fpartial(utils.itermap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fthrough(utils.fconstant('include'), internal.types.set), utils.fpack(internal.types.list), internal.types.dictionary, utils.fkeyword(internal.tags.select.contents), utils.fpartial(utils.itermap, operator.itemgetter(0)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)))))
 
-    __matcher__.combinator('bounds', utils.fcondition(utils.finstance(interface.bounds_t))(operator.attrgetter('contains'), utils.fcompose(utils.funpack(interface.bounds_t), operator.attrgetter('contains'))))
+    __matcher__.combinator('bounds', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.funpack(interface.bounds_t)), utils.fcompose(operator.attrgetter('contains'), utils.fpartial(utils.fpartial, utils.imap), utils.frpartial(utils.fcompose, builtins.any))), interface.function.chunks, utils.fpartial(utils.itermap, interface.range.unpack), internal.types.list)
     __matcher__.predicate('predicate', interface.function.by_address), __matcher__.alias('pred', 'predicate')
     __matcher__.combinator('convention', utils.fcondition(utils.finstance(internal.types.integer, internal.types.string, internal.types.none, internal.types.ellipsis))(internal.declaration.convention.matches, utils.funpack(internal.declaration.convention.matches)), interface.function.by_address, utils.fmap(utils.fidentity, function.type), utils.funpack(interface.tinfo.function_details), operator.itemgetter(1), utils.fgetattr('cc'), utils.fpartial(operator.and_, idaapi.CM_CC_MASK))
     __matcher__.alias('cc', 'convention')
