@@ -27,6 +27,7 @@ follows:
     `size` - Filter the segments for any that are of the specified size or sizes
     `bounds` - Filter the segments for any that are within the specified boundaries
     `overlaps` - Filter the segments for any that overlap the specified boundaries
+    `location` - Filter the segments for any that overlap with the specified location
     `predicate` - Filter the segments by passing their ``idaapi.segment_t`` to a callable
 
 Some examples of using these keywords are as follows::
@@ -72,6 +73,7 @@ __matcher__.alias('greater', 'ge'), __matcher__.alias('less', 'le')
 __matcher__.combinator('size', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.methodcaller('size'))
 __matcher__.combinator('bounds', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.fidentity, utils.funpack(interface.bounds_t)), operator.attrgetter('contains')), interface.range.unpack)
 __matcher__.combinator('overlaps', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.funpack(operator.add)), utils.funpack(interface.bounds_t)), utils.fidentity, utils.funpack(interface.bounds_t)), operator.attrgetter('overlaps')), interface.range.unpack)
+__matcher__.combinator('location', utils.fcompose(utils.fcondition(utils.finstance(interface.location_t), utils.finstance(interface.bounds_t))(utils.fidentity, utils.fcompose(utils.fthrough(operator.itemgetter(0), utils.fcompose(utils.fthrough(operator.itemgetter(1), operator.itemgetter(0)), utils.funpack(operator.sub))), utils.funpack(interface.location_t)), utils.funpack(interface.location_t)), operator.attrgetter('contains')), interface.range.unpack)
 
 __matcher__.predicate('predicate'), __matcher__.predicate('pred')
 
