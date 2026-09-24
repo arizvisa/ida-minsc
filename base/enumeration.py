@@ -550,7 +550,7 @@ class members(object):
 
         `name` - Match the members by their name or a list of names
         `like` - Filter the member names according to a glob or globs
-        `regex` - Filter the member names according to a regular-expression
+        `regex` - Filter the member names with a regular-expression or expressions
         `iregex` - Filter the member names with a case-insensitive regular-expression or expressions
         `comment` - Filter the members with a comment or by applying a glob to its comment
         `repeatable` - Filter the members with a repeatable comment or by applying a glob
@@ -878,7 +878,7 @@ class members(object):
     __members_matcher.combinator('name', utils.fcondition(utils.finstance(types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), types.set, utils.fpartial(utils.fpartial, operator.contains))), idaapi.get_enum_member_name, utils.string.of, operator.methodcaller('lower'))
     __members_matcher.combinator('like', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_member_name, utils.string.of)
     __members_matcher.combinator('iregex', utils.fcondition(utils.finstance(types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_member_name, utils.string.of)
-    __members_matcher.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), idaapi.get_enum_member_name, utils.string.of)
+    __members_matcher.combinator('regex', utils.fcondition(utils.finstance(types.string))(utils.fcompose(re.compile, operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(re.compile, operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), idaapi.get_enum_member_name, utils.string.of)
     __members_matcher.combinator('comment', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcondition(operator.truth)(utils.fconstant(operator.truth), utils.fconstant(operator.not_))), utils.frpartial(idaapi.get_enum_member_cmt, False), utils.string.of, utils.fdefault(''))
     __members_matcher.alias('comments', 'comment')
     __members_matcher.combinator('repeatable', utils.fcondition(utils.finstance(types.string))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcondition(operator.truth)(utils.fconstant(operator.truth), utils.fconstant(operator.not_))), utils.frpartial(idaapi.get_enum_member_cmt, True), utils.string.of, utils.fdefault(''))
