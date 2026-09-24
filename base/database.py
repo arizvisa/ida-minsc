@@ -1056,6 +1056,7 @@ class names(object):
         `listed` - Filter the symbol names for any that are listed
         `typed` - Filter the symbol names for any that have type information applied to them
         `comment` Filter the symbol names for comments matching the glob or globs
+        `repeatable` Filter the symbol names for repeatable comments matching the glob or globs
         `tagged` - Filter the symbol names for any that use the specified tag(s)
         `predicate` - Filter the symbols by passing their address to a callable
 
