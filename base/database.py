@@ -2486,7 +2486,7 @@ class imports(object):
         `like` - Filter the names of all the imports according to a glob
         `bounds` - Filter the imports within the given boundaries
         `regex` - Filter the names of all the imports according to a regular-expression
-        `iregex` - Filter the names of all the imports according to a case-insensitive regular-expression
+        `iregex` - Filter the names of the imports with a case-insensitive regular-expression or expressions
         `unmangled` - Filter the unmangled names of the imports using a regular-expression
         `mangled` - Filter the mangled names of the imports using a glob
         `ordinal` - Filter the imports by the import hint (ordinal) or a list of hints
@@ -2515,7 +2515,7 @@ class imports(object):
     __matcher__.combinator('like', utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), interface.imports.name)
     __matcher__.combinator('module', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(operator.methodcaller('lower'), utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(utils.itermap, operator.methodcaller('lower')), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))), operator.itemgetter(1), operator.itemgetter(0), operator.methodcaller('lower'))
     __matcher__.combinator('ordinal', utils.fcondition(utils.finstance(internal.types.integer))(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fpartial, operator.contains)), operator.itemgetter(1), operator.itemgetter(-1))
-    __matcher__.combinator('iregex', utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), operator.itemgetter(1), interface.imports.fullname)
+    __matcher__.combinator('iregex', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any))), operator.itemgetter(1), interface.imports.fullname)
     __matcher__.combinator('regex', utils.fcompose(re.compile, operator.attrgetter('match')), operator.itemgetter(1), interface.imports.fullname)
     __matcher__.combinator('unmangled', utils.fcondition(utils.finstance(internal.types.string))(utils.fcompose(utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'), utils.fcompose(utils.fcompose, utils.fpartial(utils.fcondition(operator.not_), utils.fconstant(None))), utils.fcompose(utils.fpartial(utils.fcompose, utils.fthrough(utils.fcompose(utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)), operator.itemgetter(-1)), utils.fcondition(builtins.all)(utils.fcompose(operator.itemgetter(-1), internal.declaration.demangle), utils.fconstant(''))), utils.fapply)), utils.fcompose(utils.fcompose(operator.truth, utils.fpartial(utils.fpartial, operator.eq)), utils.fpartial(utils.fcompose, utils.funpack(interface.name.mangled), utils.fpartial(operator.ne, idaapi.FF_UNK)))), utils.fthrough(operator.itemgetter(0), utils.fcompose(operator.itemgetter(1), operator.itemgetter(1))))
     __matcher__.alias('demangled', 'unmangled')
