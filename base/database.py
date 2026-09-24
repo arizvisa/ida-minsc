@@ -485,13 +485,18 @@ class functions(object):
         `frame` - Match functions with a frame, frame size, or frame members with the specified tag(s)
         `problems` - Filter the functions for any that contain problems with their stack
         `library` - Filter the functions that any which were detected as a library function
+        `noreturn` - Filter the functions that do not return to a caller
+        `hidden` - Filter the functions that are hidden or collapsed
+        `far` - Filter the functions that are accessed across a segment boundary
+        `static` - Filter the functions that are statically linked
+        `outlined` - Filter the functions that are marked as outlined
         `lumina` - Filter the functions that were detected by Lumina
         `exceptions` Filter the functions for any that either handles an exception or sets up a handler
         `comment` - Filter the functions for any with comments matching the glob or globs
         `repeatable` - Filter the functions for repeatable comments matching the glob or globs
         `tagged` - Filter the functions for any that use the specified tag(s)
         `contents` - Filter the functions for any that use the specified tag(s) in their contents
-        `thunk` - Filter the functions for any that are flagged as wrappers (thunks)
+        `thunk` or `wrapper` - Filter the functions for any that are flagged as wrappers (thunks)
         `export` or `exports` - Filter the functions for any that are exports
         `chunks` - Filter the functions by their number of chunks
         `blocks` - Filter the functions by their number of basic blocks
@@ -532,6 +537,14 @@ class functions(object):
     __matcher__.mapping('library', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_LIB))
     __matcher__.mapping('lumina', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, getattr(idaapi, 'FUNC_LUMINA', 0x10000)))
     __matcher__.mapping('thunk', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_THUNK))
+    __matcher__.alias('wrapper', 'thunk')
+    __matcher__.mapping('noreturn', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_NORET))
+    __matcher__.alias('noret', 'noreturn')
+    __matcher__.mapping('hidden', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_HIDDEN))
+    __matcher__.mapping('far', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_FAR | getattr(idaapi, 'FUNC_USERFAR', 0)))
+    __matcher__.mapping('static', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, idaapi.FUNC_STATICDEF))
+    __matcher__.mapping('outlined', operator.truth, interface.function.by_address, utils.frpartial(interface.function.flags, getattr(idaapi, 'FUNC_OUTLINE', 0x20000)))
+    __matcher__.alias('outline', 'outlined')
     __matcher__.combinator('listed', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.integer))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fthrough(utils.fidentity, utils.fcompose(idaapi.get_nlist_idx, idaapi.get_nlist_ea)), utils.funpack(operator.eq))), utils.fcompose(idaapi.get_nlist_ea, utils.fpartial(utils.fpartial, operator.eq)), utils.fcompose(utils.fpartial(builtins.map, idaapi.get_nlist_ea), internal.types.set, utils.fpartial(utils.fpartial, operator.contains))))
     __matcher__.alias('list', 'listed')
 
