@@ -6217,7 +6217,7 @@ class types(object):
         `function` - Filter the local types for any that are functions.
         `float` - Filter the local types for any that are floating-point.
         `array` - Filter the local types for arrays that have the given number of elements
-        `structure` - Filter the local types for any that describe a structure.
+        `structure` - Filter the local types for structures that have the given number of members
         `union` - Filter the local types for any that describe a union.
         `enumeration` - Filter the local types for any that describe an enumeration.
         `basic` - Filter the local types for any that are an alias for a basic type.
@@ -6255,7 +6255,7 @@ class types(object):
     __matcher__.mapping('function', operator.truth, operator.itemgetter(2), operator.methodcaller('is_func'))
     __matcher__.mapping('float', operator.truth, operator.itemgetter(2), operator.methodcaller('is_floating'))
     __matcher__.combinator('array', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.integer))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fcompose(operator.methodcaller('is_array'), operator.truth))), utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, operator.methodcaller('get_array_nelems')), utils.frpartial(utils.fcondition(operator.methodcaller('is_array')), False)), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains), utils.fpartial(utils.fcompose, operator.methodcaller('get_array_nelems')), utils.frpartial(utils.fcondition(operator.methodcaller('is_array')), False))), operator.itemgetter(2))
-    __matcher__.mapping('structure', operator.truth, operator.itemgetter(2), operator.methodcaller('is_struct'))
+    __matcher__.combinator('structure', utils.fcondition(utils.finstance(internal.types.bool), utils.finstance(internal.types.integer))(utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, utils.fcompose(operator.methodcaller('is_struct'), operator.truth))), utils.fcompose(utils.fpartial(utils.fpartial, operator.eq), utils.fpartial(utils.fcompose, operator.methodcaller('get_udt_nmembers')), utils.frpartial(utils.fcondition(operator.methodcaller('is_struct')), False)), utils.fcompose(internal.types.set, utils.fpartial(utils.fpartial, operator.contains), utils.fpartial(utils.fcompose, operator.methodcaller('get_udt_nmembers')), utils.frpartial(utils.fcondition(operator.methodcaller('is_struct')), False))), operator.itemgetter(2))
     __matcher__.mapping('union', operator.truth, operator.itemgetter(2), operator.methodcaller('is_union'))
     __matcher__.mapping('enumeration', operator.truth, operator.itemgetter(2), operator.methodcaller('is_enum'))
     __matcher__.mapping('basic', operator.truth, operator.itemgetter(2), interface.tinfo.basic)
