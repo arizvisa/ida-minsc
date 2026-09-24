@@ -481,7 +481,8 @@ __matcher__.alias('comments', 'comment')
 __matcher__.combinator('repeatable', utils.fcondition(utils.finstance(internal.types.string), utils.finstance(internal.types.unordered))(utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match')), utils.fcompose(utils.fpartial(utils.imap, utils.fcompose(fnmatch.translate, utils.fpartial(re.compile, flags=re.IGNORECASE), operator.attrgetter('match'))), utils.funpack(utils.fthrough), utils.frpartial(utils.fcompose, builtins.any)), utils.fcondition(operator.truth)(utils.fconstant(operator.truth), utils.fconstant(operator.not_))), utils.frpartial(idaapi.get_enum_cmt, True), utils.string.of, utils.fdefault(''))
 
 __matcher__.boolean('bitfield', operator.eq, idaapi.is_bf, operator.truth)
-__matcher__.attribute('identifier'), __matcher__.alias('id', 'identifier')
+__matcher__.combinator('identifier', utils.fcondition(utils.finstance(internal.types.unordered))(utils.fcompose(utils.fpartial(utils.iterfilter, utils.finstance((internal.types.integer, idaapi.tinfo_t))), utils.fpartial(utils.itermap, utils.fcondition(utils.finstance(internal.types.integer))(utils.fidentity, interface.tinfo.identifier)), utils.fpartial(utils.iterfilter, utils.finstance(internal.types.integer)), internal.types.set, utils.fpartial(utils.fpartial, operator.contains)), utils.fcompose(utils.fcondition(utils.finstance(internal.types.integer))(utils.fidentity, interface.tinfo.identifier), utils.fpartial(utils.fpartial, operator.eq))))
+__matcher__.alias('id', 'identifier')
 __matcher__.predicate('predicate'), __matcher__.alias('pred', 'predicate')
 
 def __iterate__():
