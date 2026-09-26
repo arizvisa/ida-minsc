@@ -7566,6 +7566,95 @@ class ctree(object):
         ea, itp = internal.declaration.preciser.resolve(cfunc, item, position)
         return function.set_comment(cfunc, ea, itp, comment)
 
+    @classmethod
+    def arguments(cls, func, item):
+        '''Return the indices of the argument expressions of the call expression `item` from the function `func`.'''
+        cfunc = function(func)
+        count = cfunc.treeitems.size()
+
+        index = item.index if isinstance(item, ida_hexrays_types.citem_t) else item
+        if 0 <= index < count:
+            citem = cfunc.treeitems[index]
+        else:
+            raise exceptions.IndexOutOfBoundsError(u"{:s}.arguments({:#x}, {:d}) : Unable to locate the specified item due to the index ({:d}) being out of bounds ({:s}).".format('.'.join([__name__, cls.__name__]), function.address(cfunc), index, index, "{:d}..{:d}".format(0, count) if count else "{:d}".format(0)))
+
+        # only a call expression has arguments.
+        if citem.is_expr() and citem.cexpr.op == ida_hexrays.cot_call:
+            arglist = citem.cexpr.a
+            listable = [] if arglist is None else [arglist[position].index for position in range(arglist.size())]
+            return sorted(listable)
+        return []
+
+    @classmethod
+    def callee(cls, func, item):
+        '''Return the index of the callee expression of the call expression `item` from the function `func`.'''
+        cfunc = function(func)
+        count = cfunc.treeitems.size()
+
+        index = item.index if isinstance(item, ida_hexrays_types.citem_t) else item
+        if 0 <= index < count:
+            citem = cfunc.treeitems[index]
+        else:
+            raise exceptions.IndexOutOfBoundsError(u"{:s}.callee({:#x}, {:d}) : Unable to locate the specified item due to the index ({:d}) being out of bounds ({:s}).".format('.'.join([__name__, cls.__name__]), function.address(cfunc), index, index, "{:d}..{:d}".format(0, count) if count else "{:d}".format(0)))
+
+        # only a call expression that has a callee object.
+        if citem.is_expr() and citem.cexpr.op == ida_hexrays.cot_call and citem.cexpr.x is not None:
+            return [citem.cexpr.x.index]
+        return []
+
+    @classmethod
+    def instruction(cls, func, item):
+        '''Return the index of the ``ida_hexrays.cinsn_t`` from the function `func` that the expression `item` is a part of.'''
+        cfunc = function(func)
+        count = cfunc.treeitems.size()
+
+        index = item.index if isinstance(item, ida_hexrays_types.citem_t) else item
+        if 0 <= index < count:
+            citem = cfunc.treeitems[index]
+        else:
+            raise exceptions.IndexOutOfBoundsError(u"{:s}.instruction({:#x}, {:d}) : Unable to locate the specified item due to the index ({:d}) being out of bounds ({:s}).".format('.'.join([__name__, cls.__name__]), function.address(cfunc), index, index, "{:d}..{:d}".format(0, count) if count else "{:d}".format(0)))
+
+        # only expressions are part of an instruction.
+        if not citem.is_expr():
+            return []
+
+        # traverse upward exactly like cls.up, but stop at the
+        # very first parent that is an instruction and return it.
+        cindex = citem.index
+        while citem.is_expr():
+            cexpr = citem.cexpr
+            for index in range(1, cexpr.index + 1)[::-1]:
+                citem = cfunc.treeitems[index - 1]
+                if cexpr.is_child_of(citem):
+                    cindex = index - 1
+                    break
+                continue
+            else:
+                return [0]
+            citem = cfunc.treeitems[cindex]
+        return [citem.index]
+
+    @classmethod
+    def expressions(cls, func, item):
+        '''Return the indices of each ``ida_hexrays.cexpr_t`` from the function `func` that belong to the instruction `item` (pruned at any nested instructions).'''
+        cfunc = function(func)
+        count = cfunc.treeitems.size()
+
+        index = item.index if isinstance(item, ida_hexrays_types.citem_t) else item
+        if 0 <= index < count:
+            citem = cfunc.treeitems[index]
+        else:
+            raise exceptions.IndexOutOfBoundsError(u"{:s}.expressions({:#x}, {:d}) : Unable to locate the specified item due to the index ({:d}) being out of bounds ({:s}).".format('.'.join([__name__, cls.__name__]), function.address(cfunc), index, index, "{:d}..{:d}".format(0, count) if count else "{:d}".format(0)))
+
+        # only instructions can own an expression.
+        if citem.is_expr():
+            return []
+
+        # gather the subtree and keep the expressions whose nearest enclosing
+        # instruction is this one (prunes expressions owned by nested instructions).
+        listable = [position for position in cls.down(cfunc, index) if cfunc.treeitems[position].is_expr() and cls.instruction(cfunc, position) == [index]]
+        return sorted(listable)
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
