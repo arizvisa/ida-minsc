@@ -970,11 +970,11 @@ class variables(object):
 
     @classmethod
     def iterate(cls, func):
-        '''Yield the ``ida_hexrays.lvar_locator_t`` for each variable in the function `func`.'''
+        '''Yield the index and ``ida_hexrays.lvar_locator_t`` for each variable in the function `func`.'''
         lvars = cls(func)
         for index in range(lvars.size()):
             lvar = lvars[index]
-            yield variable.new_locator(lvar.defea, lvar.location)
+            yield index, variable.new_locator(lvar.defea, lvar.location)
         return
 
     @classmethod
@@ -1014,7 +1014,7 @@ class variables(object):
 
         # grab the storage location for each variable and filter them for only
         # locations which implies that it is being stored within the frame.
-        iterable = ((item, cls.storage(owner, item)) for item in cls.iterate(owner))
+        iterable = ((item, cls.storage(owner, item)) for index, item in cls.iterate(cfunc))
         filtered = ((item, storage) for item, storage in iterable if isinstance(storage, interface.location_t))
 
         # now we will search for any variables that overlap the bounds that we
@@ -1055,7 +1055,7 @@ class variables(object):
         # otherwise we have to do the search linearly.
         owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
         lvars = cls(owner)
-        for locator in cls.iterate(owner):
+        for index, locator in cls.iterate(owner):
             lvar = lvars.find(locator)
             if utils.string.of(lvar.name) == name:
                 return locator
@@ -1180,7 +1180,7 @@ class variables(object):
 
         elif isinstance(locator, types.string):
             ea, lvars, name = function.address(func), cls(func), locator
-            iterable = (lvars.find(locator) for locator in cls.iterate(lvars))
+            iterable = (lvars.find(item) for index, item in cls.iterate(lvars))
             filtered = (lvar for lvar in iterable if lvar is not None)
             return any(utils.string.of(lvar.name) == name for lvar in filtered)
 
@@ -1195,7 +1195,7 @@ class variables(object):
         elif isinstance(locator, (interface.bounds_t, interface.location_t, types.integer)):
             bounds = locator.bounds if isinstance(locator, interface.location_t) else locator
             ea, lvars = function.address(func), cls(func)
-            iterable = ((item, cls.storage(func, item)) for item in cls.iterate(lvars))
+            iterable = ((item, cls.storage(func, item)) for index, item in cls.iterate(lvars))
             filtered = ((item, storage) for item, storage in iterable if isinstance(storage, interface.location_t))
             matched = (item for item, storage in filtered if storage.bounds.overlaps(bounds))
             return next(matched, None) is not None
