@@ -5993,7 +5993,7 @@ class decompilermonitor_state(object):
     def collect_variables(self, cfunc):
         '''Return all of the information for the variables in the decompiled function `cfunc` as a list.'''
         results = []
-        for locator in internal.hexrays.variables.iterate(cfunc):
+        for index, locator in internal.hexrays.variables.iterate(cfunc):
             variable = self.get_variable(cfunc, locator)
             results.append(variable)
         return results
