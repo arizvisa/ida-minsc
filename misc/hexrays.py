@@ -5385,6 +5385,186 @@ class snippet(object):
         return counts
 
     @classmethod
+    def occurrences(cls, mba):
+        '''Yield the variable index, opcode, and slot name for every local-variable operands from the microcode specified by `mba`.'''
+        processor = processors.hexrays
+        for mblock, _, minsn in cls.instructions(mba):
+            for index, opcode, slot in processor.instruction.occurrences(minsn):
+                yield index, opcode, slot
+            continue
+        return
+
+    # This table contains the available roles for validating the ones returned.
+    __roles__ = frozenset({
+        'additive',
+        'argument',
+        'arithmetic',
+        'bitwise',
+        'called',
+        'casted',
+        'compared',
+        'complement',
+        'condition',
+        'copied',
+        'dereferenced',
+        'floating',
+        'loaded',
+        'multiplicative',
+        'negated',
+        'stored',
+        'switch',
+    })
+
+    # This table is used to define the roles as keyed by the microinstruction
+    # opcode and the slot that is being used for the operand.
+    __microinstruction_roles__ = {
+        (ida_hexrays.m_ldx, 'r'): {'dereferenced', 'loaded'},
+        (ida_hexrays.m_stx, 'd'): {'dereferenced', 'stored'},
+
+        # calls and related.
+        (ida_hexrays.m_icall, 'r'): {'called'},
+        (ida_hexrays.m_call, 'args'): {'argument'},
+        (ida_hexrays.m_icall, 'args'): {'argument'},
+
+        # arithmetic w/ addition.
+        (ida_hexrays.m_add, 'l'): {'arithmetic', 'additive'},
+        (ida_hexrays.m_add, 'r'): {'arithmetic', 'additive'},
+        (ida_hexrays.m_sub, 'l'): {'arithmetic', 'additive'},
+        (ida_hexrays.m_sub, 'r'): {'arithmetic', 'additive'},
+
+        # arithmetic w/ product.
+        (ida_hexrays.m_mul, 'l'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_mul, 'r'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_udiv, 'l'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_udiv, 'r'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_sdiv, 'l'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_sdiv, 'r'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_umod, 'l'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_umod, 'r'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_smod, 'l'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.m_smod, 'r'): {'arithmetic', 'multiplicative'},
+
+        # bitwise.
+        (ida_hexrays.m_and, 'l'): {'bitwise'},
+        (ida_hexrays.m_and, 'r'): {'bitwise'},
+        (ida_hexrays.m_or, 'l'): {'bitwise'},
+        (ida_hexrays.m_or, 'r'): {'bitwise'},
+        (ida_hexrays.m_xor, 'l'): {'bitwise'},
+        (ida_hexrays.m_xor, 'r'): {'bitwise'},
+        (ida_hexrays.m_shl, 'l'): {'bitwise'},
+        (ida_hexrays.m_shl, 'r'): {'bitwise'},
+        (ida_hexrays.m_shr, 'l'): {'bitwise'},
+        (ida_hexrays.m_shr, 'r'): {'bitwise'},
+        (ida_hexrays.m_sar, 'l'): {'bitwise'},
+        (ida_hexrays.m_sar, 'r'): {'bitwise'},
+
+        # copied (destination).
+        (ida_hexrays.m_mov, 'd'): {'copied'},
+
+        # conditional (branch)
+        (ida_hexrays.m_jcnd, 'l'): {'condition'},
+        (ida_hexrays.m_jz, 'l'): {'condition'},
+        (ida_hexrays.m_jz, 'r'): {'condition'},
+        (ida_hexrays.m_jnz, 'l'): {'condition'},
+        (ida_hexrays.m_jnz, 'r'): {'condition'},
+        (ida_hexrays.m_ja, 'l'): {'condition'},
+        (ida_hexrays.m_ja, 'r'): {'condition'},
+        (ida_hexrays.m_jae, 'l'): {'condition'},
+        (ida_hexrays.m_jae, 'r'): {'condition'},
+        (ida_hexrays.m_jb, 'l'): {'condition'},
+        (ida_hexrays.m_jb, 'r'): {'condition'},
+        (ida_hexrays.m_jbe, 'l'): {'condition'},
+        (ida_hexrays.m_jbe, 'r'): {'condition'},
+        (ida_hexrays.m_jg, 'l'): {'condition'},
+        (ida_hexrays.m_jg, 'r'): {'condition'},
+        (ida_hexrays.m_jge, 'l'): {'condition'},
+        (ida_hexrays.m_jge, 'r'): {'condition'},
+        (ida_hexrays.m_jl, 'l'): {'condition'},
+        (ida_hexrays.m_jl, 'r'): {'condition'},
+        (ida_hexrays.m_jle, 'l'): {'condition'},
+        (ida_hexrays.m_jle, 'r'): {'condition'},
+
+        # unary negation and complement.
+        (ida_hexrays.m_neg, 'l'): {'arithmetic', 'negated'},
+        (ida_hexrays.m_bnot, 'l'): {'bitwise', 'complement'},
+        (ida_hexrays.m_lnot, 'l'): {'complement'},
+
+        # width and type casts.
+        (ida_hexrays.m_xds, 'l'): {'casted'},
+        (ida_hexrays.m_xdu, 'l'): {'casted'},
+        (ida_hexrays.m_low, 'l'): {'casted'},
+        (ida_hexrays.m_high, 'l'): {'casted'},
+        (ida_hexrays.m_f2i, 'l'): {'casted', 'floating'},
+        (ida_hexrays.m_f2u, 'l'): {'casted', 'floating'},
+        (ida_hexrays.m_i2f, 'l'): {'casted', 'floating'},
+        (ida_hexrays.m_u2f, 'l'): {'casted', 'floating'},
+        (ida_hexrays.m_f2f, 'l'): {'casted', 'floating'},
+
+        # floating-point arithmetic.
+        (ida_hexrays.m_fadd, 'l'): {'arithmetic', 'additive', 'floating'},
+        (ida_hexrays.m_fadd, 'r'): {'arithmetic', 'additive', 'floating'},
+        (ida_hexrays.m_fsub, 'l'): {'arithmetic', 'additive', 'floating'},
+        (ida_hexrays.m_fsub, 'r'): {'arithmetic', 'additive', 'floating'},
+        (ida_hexrays.m_fmul, 'l'): {'arithmetic', 'multiplicative', 'floating'},
+        (ida_hexrays.m_fmul, 'r'): {'arithmetic', 'multiplicative', 'floating'},
+        (ida_hexrays.m_fdiv, 'l'): {'arithmetic', 'multiplicative', 'floating'},
+        (ida_hexrays.m_fdiv, 'r'): {'arithmetic', 'multiplicative', 'floating'},
+
+        # comparisons (set-on-condition).
+        (ida_hexrays.m_sets, 'l'): {'compared'},
+        (ida_hexrays.m_seto, 'l'): {'compared'},
+        (ida_hexrays.m_seto, 'r'): {'compared'},
+        (ida_hexrays.m_setp, 'l'): {'compared'},
+        (ida_hexrays.m_setp, 'r'): {'compared'},
+        (ida_hexrays.m_setnz, 'l'): {'compared'},
+        (ida_hexrays.m_setnz, 'r'): {'compared'},
+        (ida_hexrays.m_setz, 'l'): {'compared'},
+        (ida_hexrays.m_setz, 'r'): {'compared'},
+        (ida_hexrays.m_setae, 'l'): {'compared'},
+        (ida_hexrays.m_setae, 'r'): {'compared'},
+        (ida_hexrays.m_setb, 'l'): {'compared'},
+        (ida_hexrays.m_setb, 'r'): {'compared'},
+        (ida_hexrays.m_seta, 'l'): {'compared'},
+        (ida_hexrays.m_seta, 'r'): {'compared'},
+        (ida_hexrays.m_setbe, 'l'): {'compared'},
+        (ida_hexrays.m_setbe, 'r'): {'compared'},
+        (ida_hexrays.m_setg, 'l'): {'compared'},
+        (ida_hexrays.m_setg, 'r'): {'compared'},
+        (ida_hexrays.m_setge, 'l'): {'compared'},
+        (ida_hexrays.m_setge, 'r'): {'compared'},
+        (ida_hexrays.m_setl, 'l'): {'compared'},
+        (ida_hexrays.m_setl, 'r'): {'compared'},
+        (ida_hexrays.m_setle, 'l'): {'compared'},
+        (ida_hexrays.m_setle, 'r'): {'compared'},
+
+        # switch (jump table).
+        (ida_hexrays.m_jtbl, 'l'): {'condition', 'switch'},
+    }
+
+    @classmethod
+    def roles(cls, mba):
+        '''Return a dictionary mapping each local-variable index to the microcode-occurrence roles for the microcode specified by `mba`.'''
+        mcode, result = cls(mba), {}
+        for index, opcode, slot in cls.occurrences(mcode):
+            if (opcode, slot) not in cls.__microinstruction_roles__:
+                continue
+
+            # use the opcode and slot to get the roles and iterate through them.
+            for role in cls.__microinstruction_roles__[(opcode, slot)]:
+                counts = result.setdefault(index, {})
+                counts[role] = counts.get(role, 0) + 1
+            continue
+
+        # validate all of the roles that we are returning to the caller.
+        used = {role for role in itertools.chain(*(values for _, values in result.items()))}
+        if used - cls.__roles__:
+            ea, invalid = cls.address(mcode), sorted(used - cls.__roles__)
+            iterable = itertools.chain(invalid[:-1], invalid[-1:] if len(invalid) < 2 else ["and {:s}".format(*invalid[-1:])])
+            descriptions = [role for role in iterable]
+            raise AssertionError(u"{:s}.roles({:#x}) : Aborting resolution of roles for the specified microcode ({:#x}) due to {:d} role{!s} ({!s}) being unavailable.".format('.'.join([__name__, cls.__name__]), ea, ea, len(invalid), '' if len(invalid) == 1 else 's', ' '.join(descriptions) if len(descriptions) <= 2 else ', '.join(descriptions)))
+        return result
+
+    @classmethod
     def frame_extents(cls, mba, indices, *widths):
         '''Return the bounds and layout of the frame variables specified by `indices` from the microcode `mba`.'''
         mcode, [widths] = cls(mba), widths if widths else [{}]
