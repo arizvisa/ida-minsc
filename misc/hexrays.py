@@ -7835,6 +7835,16 @@ class ctree(object):
         listable = [position for position in cls.down(cfunc, index) if cfunc.treeitems[position].is_expr() and cls.instruction(cfunc, position) == [index]]
         return sorted(listable)
 
+    @classmethod
+    def select(cls, func, predicate, *args, **kwds):
+        '''Yield the index of every item matching `predicate` from the function `func`.'''
+        cfunc = function(func)
+        for index in range(cfunc.treeitems.size()):
+            if predicate(cfunc.treeitems[index], *args, **kwds):
+                yield index
+            continue
+        return
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
