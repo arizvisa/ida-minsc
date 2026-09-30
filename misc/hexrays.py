@@ -7947,6 +7947,37 @@ class ctree(object):
             return cinsn.op, statements.get(cinsn.op)
         return cinsn.op, statements.get(cinsn.op)
 
+    @classmethod
+    def slot(cls, func, index, *parent):
+        '''Return the parent index and slot name for the child at the specified `index` of the function `func`.'''
+        cfunc = function(func)
+
+        # if we were handed the parent, then go ahead and use it directly.
+        if parent:
+            [item] = parent
+            parentindex = item.index if isinstance(item, ida_hexrays_types.citem_t) else item
+
+        # otherwise climb upward to find the first parent of the child index.
+        else:
+            parents = cls.up(cfunc, index)
+            parentindex = parents[0] if parents else -1
+
+        # if we couldn't find the parent, then abort with an error.
+        if parentindex < 0:
+            return ()
+
+        # grab the parent item, and then check if we received a `cfor` label. if
+        # so, then we need to collapse it so that the caller can simply test for
+        # a tuple in order to identify a call-argument position.
+        parentitem = cfunc.treeitems[parentindex]
+        _, slot = cls.label(parentitem, index)
+        if isinstance(slot, tuple) and slot:
+            label, clause = slot
+            if label == 'cfor':
+                return parentitem.index, 'cfor'
+            return parentitem.index, slot
+        return parentitem.index, slot
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
