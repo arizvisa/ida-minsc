@@ -8230,6 +8230,48 @@ class ctree(object):
             raise AssertionError(u"{:s}.roles({:#x}) : Aborting resolution of roles for the specified function ({:#x}) due to {!s} ({!s}) being unavailable.".format('.'.join([__name__, cls.__name__]), ea, ea, 'a role' if len(invalid) == 1 else "{:d} roles".format(len(invalid)), ' '.join(descriptions) if len(descriptions) <= 2 else ', '.join(descriptions)))
         return result
 
+    @classmethod
+    def casts(cls, func):
+        '''Return a dictionary mapping each local-variable index to a list of the types it is cast to within the function specified by `func`.'''
+        cfunc, serializations, typemap = function(func), {}, {}
+
+        # define a closure for stashing a unique cast target for a variable.
+        def add(index, type):
+            '''Update the results to add the cast `type` for the variable specified by `index`.'''
+            ti = interface.tinfo.concretize(type)
+            serialized, collection = ti.serialize(), serializations.setdefault(index, {item for item in []})
+            typemap[serialized] = interface.tinfo.copy(type)
+            if serialized not in collection:
+                collection.add(serialized)
+            return
+
+        # define a closure for visiting each ctree expression for variables.
+        def visit(item, parents):
+            '''Record the cast target type for any variable microoperand in `item` that is the operand of an enclosing cast expression.'''
+            if not all([item.is_expr(), item.op == ida_hexrays.cot_var, not parents.empty()]):
+                return True
+
+            # a variable in the "x" slot of a cast is the target type. so, we
+            # stash the target type from the parent expression.
+            parent = parents.back()
+            op, label = cls.label(parent, item.index)
+            if op == ida_hexrays.cot_cast and label == 'x':
+                add(item.v.idx, parent.cexpr.type)
+            return True
+
+        # apply the closure to the tree items for `cfunc`.
+        cls.apply_items(cfunc, visit)
+
+        # now we need to transform the collected serializations into a
+        # dictionary of the variable index and its types from the typemap.
+        result = {}
+        for index, byteses in serializations.items():
+            types = result.setdefault(index, [])
+            for bytes in byteses:
+                types.append(typemap[bytes])
+            continue
+        return result
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
