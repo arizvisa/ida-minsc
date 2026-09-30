@@ -7978,6 +7978,18 @@ class ctree(object):
             return parentitem.index, slot
         return parentitem.index, slot
 
+    @classmethod
+    def enclosing(cls, ancestors, item):
+        '''Return the item index, type, and attribute for the nearest enclosing instruction from the specified `item` using the given stack of `ancestors`.'''
+        child = item.index
+        for position in range(ancestors.size())[::-1]:
+            ancestor = ancestors.at(position)
+            if not ancestor.is_expr():
+                op, slot = cls.label(ancestor, child)
+                return ancestor.index, op, slot
+            child = ancestor.index
+        return ()
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
