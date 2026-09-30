@@ -7349,6 +7349,45 @@ class code(snippet):
         result.verify(True)
         return result
 
+class hierarchy_visitor_t(ida_hexrays.ctree_visitor_t):
+    """
+    This class is a helper based on the ``ida_hexrays.ctree_visitor_t``
+    class that executes a callable for every treeitem it visits. Its purpose
+    is specifically to assist with understanding the hierarchy of the items.
+
+    If the specified callable has a minimum of two explicit parameters, it
+    will be called with the expression and the current ancestor stack. If it
+    is called with one parameter, then only the expression will be used.
+    """
+    def __init__(self, callable, *args, **kwds):
+        function = utils.pycompat.function.extract(callable)
+        code = utils.pycompat.function.code(function)
+
+        # count the number of parameters from the code type so that we can
+        # figure out if we should be including the ancestor stack.
+        defaults = utils.pycompat.function.defaults(function)
+        count = utils.pycompat.code.argcount(code)
+        count -= len(defaults) if defaults else 0
+        count -= 1 if isinstance(callable, types.method) else 0
+
+        # use the parameter count to figure out the flags we should use.
+        flags = ida_hexrays.CV_FAST if count < 2 else ida_hexrays.CV_PARENTS
+        super(hierarchy_visitor_t, self).__init__(flags)
+
+        # build an anonymous closure that packs the user-specified
+        # parameters and parents to dispatch them the provided callable.
+        if count < 2:
+            F = lambda item, parents: callable(item, *args, **kwds)
+        else:
+            F = lambda item, parents: callable(item, parents, *args, **kwds)
+        self.callable = F
+
+    def visit_insn(self, insn):
+        return 0 if self.callable(insn, self.parents) else 1
+
+    def visit_expr(self, expr):
+        return 0 if self.callable(expr, self.parents) else 1
+
 class ctree(object):
     """
     This namespace provides basic utility functions for the elements that
@@ -7844,6 +7883,14 @@ class ctree(object):
                 yield index
             continue
         return
+
+    @classmethod
+    def apply_items(cls, func, callable, *args, **kwds):
+        '''Apply the given `callable` to every tree item of the function `func`.'''
+        cfunc = function(func)
+        visitor = hierarchy_visitor_t(callable, *args, **kwds)
+        error = visitor.apply_to(cfunc.body, None)
+        return None if error else cfunc
 
 class ctext(object):
     """
