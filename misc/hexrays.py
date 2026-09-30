@@ -7892,6 +7892,61 @@ class ctree(object):
         error = visitor.apply_to(cfunc.body, None)
         return None if error else cfunc
 
+    @classmethod
+    def label(cls, parent, index):
+        '''Return the item type and attribute of the item specified by `parent` that contains the child at the given `index`.'''
+        citem = parent
+
+        # if the parent is an expression, then go through each of its attributes
+        # while looking for the child index that was being requested.
+        if citem.is_expr():
+            cexpr = citem.cexpr
+            for slot in 'xyz':
+                child = getattr(cexpr, slot, None)
+                if child is not None and child.index == index:
+                    return cexpr.op, slot
+                continue
+
+            # if our expression is a call, then we need to check its arguments.
+            if cexpr.op == ida_hexrays.cot_call and cexpr.a is not None:
+                carglist = cexpr.a
+                for aindex in range(carglist.size()):
+                    if carglist[aindex].index == index:
+                        return cexpr.op, ('a', aindex)
+                    continue
+                return cexpr.op, None
+
+            # otherwise, there is no attribute we can use.
+            return cexpr.op, None
+
+        # otherwise we are looking at an instruction type and so we will use a
+        # table to return the instruction name so the caller can figure it out.
+        statements = {
+            ida_hexrays.cit_block: 'cblock',
+            ida_hexrays.cit_expr: 'cexpr',
+            ida_hexrays.cit_if: 'cif',
+            ida_hexrays.cit_for: 'cfor',
+            ida_hexrays.cit_while: 'cwhile',
+            ida_hexrays.cit_do: 'cdo',
+            ida_hexrays.cit_switch: 'cswitch',
+            ida_hexrays.cit_return: 'creturn',
+            ida_hexrays.cit_goto: 'cgoto',
+            ida_hexrays.cit_asm: 'casm',
+        }
+
+        # if we're processing an instruction, then check if we are interacting
+        # with a `ida_hexrays.cit_for` instruction. this is because it has 4
+        # different clauses that we need to distinguish the child from.
+        cinsn = citem.cinsn
+        if cinsn.op == ida_hexrays.cit_for:
+            for clause in ['init', 'expr', 'step', 'body']:
+                child = getattr(cinsn.cfor, clause, None)
+                if child is not None and child.index == index:
+                    return cinsn.op, ('cfor', clause)
+                continue
+            return cinsn.op, statements.get(cinsn.op)
+        return cinsn.op, statements.get(cinsn.op)
+
 class ctext(object):
     """
     This namespace provides various tools that can be used with the CTEXT
