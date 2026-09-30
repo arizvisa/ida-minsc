@@ -7461,7 +7461,7 @@ class ctree(object):
 
             # traverse backwards until we find an item that is a parent of the
             # expression that we're currently at.
-            for index in range(cexpr.index, 0, -1):
+            for index in range(1, cexpr.index + 1)[::-1]:
                 citem = cfunc.treeitems[index - 1]
                 if cexpr.is_child_of(citem):
                     cindex = index - 1
@@ -7989,6 +7989,246 @@ class ctree(object):
                 return ancestor.index, op, slot
             child = ancestor.index
         return ()
+
+    @classmethod
+    def occurrences(cls, func):
+        '''Yield the variable index, the treeitem opcode, and attribute name for every local-variable occurrence in the function specified by `func`.'''
+        Fis_var = lambda citem: citem.is_expr() and citem.cexpr.op == ida_hexrays.cot_var
+
+        # iterate through every treeitem that is a `ida_hexrays.cot_var`, and
+        # then grab the index of the variable being accessed by it.
+        cfunc = function(func)
+        for index in cls.select(cfunc, Fis_var):
+            citem = cfunc.treeitems[index]
+            cexpr = citem.cexpr
+            variable = cexpr.v.idx
+
+            # try to figure out its relationship to its parent treeitem.
+            relation = cls.slot(cfunc, index)
+            if not relation:
+                continue
+
+            # unpack the index of the parent and the attribute to use, and then
+            # get the citem type for the parent treeitem.
+            parentindex, label = relation
+            parent = cfunc.treeitems[parentindex]
+            opcode = parent.cexpr.op if parent.is_expr() else parent.cinsn.op
+
+            # if the label is a tuple, then we were given an argument index that
+            # we will need to unpack to get the attribute from.
+            if isinstance(label, internal.types.tuple):
+                slot, index = label
+                yield variable, opcode, slot
+
+            # otherwise, we can just yield the slot we received.
+            else:
+                yield variable, opcode, label
+            continue
+        return
+
+    # define all of the available roles to allow verifying them.
+    __roles__ = frozenset({
+        'accumulator',
+        'additive',
+        'addressof',
+        'arithmetic',
+        'base',
+        'bitwise',
+        'called',
+        'casted',
+        'compared',
+        'condition',
+        'dereferenced',
+        'literal',
+        'loopvariable',
+        'member',
+        'multiplicative',
+        'output',
+        'recurrent',
+        'returned',
+        'subscript',
+        'switch',
+    })
+
+    # define the roles for each microoperand and the slot which contains it.
+    __mop_roles__ = {
+        (ida_hexrays.cot_idx, 'x'): {'base'},
+        (ida_hexrays.cot_idx, 'y'): {'subscript'},
+        (ida_hexrays.cot_memptr, 'x'): {'member'},
+        (ida_hexrays.cot_memref, 'x'): {'member'},
+        (ida_hexrays.cot_cast, 'x'): {'casted'},
+        (ida_hexrays.cot_ptr, 'x'): {'dereferenced'},
+        (ida_hexrays.cot_call, 'x'): {'called'},
+        (ida_hexrays.cot_ref, 'x'): {'addressof'},
+        (ida_hexrays.cot_add, 'x'): {'arithmetic', 'additive'},
+        (ida_hexrays.cot_add, 'y'): {'arithmetic', 'additive'},
+        (ida_hexrays.cot_sub, 'x'): {'arithmetic', 'additive'},
+        (ida_hexrays.cot_sub, 'y'): {'arithmetic', 'additive'},
+        (ida_hexrays.cot_mul, 'x'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_mul, 'y'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_sdiv, 'x'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_sdiv, 'y'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_udiv, 'x'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_udiv, 'y'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_smod, 'x'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_smod, 'y'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_umod, 'x'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_umod, 'y'): {'arithmetic', 'multiplicative'},
+        (ida_hexrays.cot_band, 'x'): {'bitwise'},
+        (ida_hexrays.cot_band, 'y'): {'bitwise'},
+        (ida_hexrays.cot_bor, 'x'): {'bitwise'},
+        (ida_hexrays.cot_bor, 'y'): {'bitwise'},
+        (ida_hexrays.cot_xor, 'x'): {'bitwise'},
+        (ida_hexrays.cot_xor, 'y'): {'bitwise'},
+        (ida_hexrays.cot_shl, 'x'): {'bitwise'},
+        (ida_hexrays.cot_shl, 'y'): {'bitwise'},
+        (ida_hexrays.cot_sshr, 'x'): {'bitwise'},
+        (ida_hexrays.cot_sshr, 'y'): {'bitwise'},
+        (ida_hexrays.cot_ushr, 'x'): {'bitwise'},
+        (ida_hexrays.cot_ushr, 'y'): {'bitwise'},
+
+        # comparison operands.
+        (ida_hexrays.cot_eq, 'x'): {'compared'},
+        (ida_hexrays.cot_eq, 'y'): {'compared'},
+        (ida_hexrays.cot_ne, 'x'): {'compared'},
+        (ida_hexrays.cot_ne, 'y'): {'compared'},
+        (ida_hexrays.cot_sge, 'x'): {'compared'},
+        (ida_hexrays.cot_sge, 'y'): {'compared'},
+        (ida_hexrays.cot_uge, 'x'): {'compared'},
+        (ida_hexrays.cot_uge, 'y'): {'compared'},
+        (ida_hexrays.cot_sle, 'x'): {'compared'},
+        (ida_hexrays.cot_sle, 'y'): {'compared'},
+        (ida_hexrays.cot_ule, 'x'): {'compared'},
+        (ida_hexrays.cot_ule, 'y'): {'compared'},
+        (ida_hexrays.cot_sgt, 'x'): {'compared'},
+        (ida_hexrays.cot_sgt, 'y'): {'compared'},
+        (ida_hexrays.cot_ugt, 'x'): {'compared'},
+        (ida_hexrays.cot_ugt, 'y'): {'compared'},
+        (ida_hexrays.cot_slt, 'x'): {'compared'},
+        (ida_hexrays.cot_slt, 'y'): {'compared'},
+        (ida_hexrays.cot_ult, 'x'): {'compared'},
+        (ida_hexrays.cot_ult, 'y'): {'compared'},
+
+        # compound assignments.
+        (ida_hexrays.cot_asgadd, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgsub, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgmul, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgsdiv, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgudiv, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgsmod, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgumod, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgband, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgbor, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgxor, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgshl, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgsshr, 'x'): {'accumulator'},
+        (ida_hexrays.cot_asgushr, 'x'): {'accumulator'},
+    }
+
+    # define the roles for the enclosing microinstruction along with the slot
+    # that contains it.
+    __cinsn_roles__ = {
+        (ida_hexrays.cit_if, 'cif'): {'condition'},
+        (ida_hexrays.cit_while, 'cwhile'): {'condition'},
+        (ida_hexrays.cit_do, 'cdo'): {'condition'},
+        (ida_hexrays.cit_switch, 'cswitch'): {'switch'},
+        (ida_hexrays.cit_return, 'creturn'): {'output'},
+        (ida_hexrays.cit_for, ('cfor', 'expr')): {'condition'},
+        (ida_hexrays.cit_for, ('cfor', 'init')): {'loopvariable'},
+        (ida_hexrays.cit_for, ('cfor', 'step')): {'loopvariable'},
+    }
+
+    # define the roles for the expression object.
+    __asg_cexpr_roles__ = {
+        ida_hexrays.cot_call: {'returned'},
+        ida_hexrays.cot_num: {'literal'},
+        ida_hexrays.cot_str: {'literal'},
+        ida_hexrays.cot_fnum: {'literal'},
+        ida_hexrays.cot_obj: {'literal'},
+    }
+
+    @classmethod
+    def roles(cls, func):
+        '''Return a dictionary mapping each local-variable index to a dictionary of the ctree-recovered roles for the function specified by `func`.'''
+        cfunc, result = function(func), {}
+
+        # define a closure for stashing the role for a variable to the results.
+        def add(index, role):
+            '''Update the results to add the given `role` for the variable specified by `index`.'''
+            if role:
+                counts = result.setdefault(index, {})
+                counts[role] = counts.get(role, 0) + 1
+            return
+
+        # define a closure for detecting recursive assignments.
+        def recurrent(ancestors, item, index):
+            '''Return whether the variable `index` occurs on the right-hand side of its own assignment.'''
+            child = item.index
+            for position in range(ancestors.size())[::-1]:
+                ancestor = ancestors.at(position)
+                if not ancestor:
+                    continue
+                elif not ancestor.is_expr():
+                    slot, child = '', ancestor.index
+                elif ancestor.cexpr.op != ida_hexrays.cot_asg:
+                    slot, child = '', ancestor.index
+                else:
+                    (_, slot), child = cls.label(ancestor, child), ancestor.index
+
+                # next we check the expression operands for the variable index.
+                x = ancestor.cexpr.x
+                if slot == 'y' and x and x.op == ida_hexrays.cot_var and x.v.idx == index:
+                    return True
+                continue
+            return False
+
+        # define a closure for visiting each item and tracking its ancestors.
+        def visit(item, parents):
+            '''Determine the roles using the given `parents` for any variable microoperands in the specified `item`.'''
+            if not all([item.is_expr(), item.op == ida_hexrays.cot_var, not parents.empty()]):
+                return True
+
+            index, parent = item.v.idx, parents.back()
+
+            # fetch the slot for the current item and add every matching role.
+            op, label = cls.label(parent, item.index)
+            for role in cls.__mop_roles__.get((op, label), {}):
+                add(index, role)
+
+            # if it's an assignment, check the righthand side is in our table.
+            if op == ida_hexrays.cot_asg and label == 'x' and parent.cexpr.y:
+                y, roles = parent.cexpr.y, []
+                for role in cls.__asg_cexpr_roles__.get(y.op, {}):
+                    roles.append(role)
+                [ add(index, role) for role in roles ]
+
+            # if it's on right side of its own assignment, its recurrent.
+            if recurrent(parents, item, index):
+                add(index, 'recurrent')
+
+            # find the instruction that encloses the current item, and then
+            # add the variable index and the role from the instruction.
+            enclosing = cls.enclosing(parents, item)
+            if not enclosing:
+                return True
+
+            # go through all the instructions adding any matching roles.
+            ancestor, op, clause = enclosing
+            for role in cls.__cinsn_roles__.get((op, clause), {}):
+                add(index, role)
+            return True
+
+        # apply the closure to the tree items for `cfunc` and get the results.
+        cls.apply_items(cfunc, visit)
+
+        # get all of the roles being used and then verify they are valid.
+        used = {role for role in itertools.chain(*(values for _, values in result.items()))}
+        if used - cls.__roles__:
+            ea, invalid = function.address(cfunc), sorted(used - cls.__roles__)
+            iterable = itertools.chain(invalid[:-1], invalid[-1:] if len(invalid) < 2 else ["and {:s}".format(*invalid[-1:])])
+            descriptions = [role for role in iterable]
+            raise AssertionError(u"{:s}.roles({:#x}) : Aborting resolution of roles for the specified function ({:#x}) due to {!s} ({!s}) being unavailable.".format('.'.join([__name__, cls.__name__]), ea, ea, 'a role' if len(invalid) == 1 else "{:d} roles".format(len(invalid)), ' '.join(descriptions) if len(descriptions) <= 2 else ', '.join(descriptions)))
+        return result
 
 class ctext(object):
     """
