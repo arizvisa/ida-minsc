@@ -1824,16 +1824,6 @@ class variables(object):
             continue
         return [Flocation(item) for item in cls.chains.unique(locations)]
 
-    @classmethod
-    def index(cls, func, locator):
-        '''Return the index of the specified `variable` into the vector of variables from the function `func`.'''
-        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
-        locator = cls.by(owner, locator)
-        lvar = cls.get(owner, locator)
-        type = variable.get_type(lvar)
-        width = interface.tinfo.size(type)
-        return cls(owner).find_lvar(locator.location, width)
-
     # XXX: the following function might not actually be necessary at all...
     @classmethod
     def same(cls, func, locators):
