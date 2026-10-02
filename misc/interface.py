@@ -15345,7 +15345,7 @@ class location_t(integerish):
     This tuple is used to represent the size at a given location and has the format `(offset, size)`.
     """
     _fields = ('offset', 'size')
-    _types = ((internal.types.integer, register_t), internal.types.integer)
+    _types = ((internal.types.integer, register_t, internal.types.ellipsis), internal.types.integer)
     _operands = (internal.utils.fcurry, internal.utils.fconstant)
     _formats = lambda offset: "{:#x}".format(offset) if isinstance(offset, internal.types.integer) else "{!s}".format(offset), "{:d}".format
 
