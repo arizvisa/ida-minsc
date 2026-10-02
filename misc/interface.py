@@ -11559,12 +11559,12 @@ class namedtypedtuple(tuple):
     def __str__(self):
         cls, formats = self.__class__, itertools.chain(getattr(self, '_formats', []), len(self._fields) * ["{!s}".format])
         res = ("{!s}={!s}".format(internal.utils.string.escape(name, ''), format(value)) for name, value, format in zip(self._fields, self, formats))
-        return "{:s}({:s})".format(cls.__name__, ', '.join(res))
+        return "{:s}({:s})".format(getattr(self, '__name__', cls.__name__), ', '.join(res))
 
     def __unicode__(self):
         cls, formats = self.__class__, itertools.chain(getattr(self, '_formats', []), len(self._fields) * ["{!s}".format])
         res = ("{!s}={!s}".format(internal.utils.string.escape(name, ''), format(value)) for name, value, format in zip(self._fields, self, formats))
-        return u"{:s}({:s})".format(cls.__name__, ', '.join(res))
+        return u"{:s}({:s})".format(getattr(self, '__name__', cls.__name__), ', '.join(res))
 
     def __repr__(self):
         return u"{!s}".format(self)
