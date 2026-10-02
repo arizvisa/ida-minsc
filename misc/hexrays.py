@@ -3199,6 +3199,222 @@ class function(object):
         renamed and result.refresh_func_ctext()
         return result
 
+class list(object):
+    """
+    This namespace is for interacting with the different list types that are used
+    by the decompiler to represent a set of registers and memory locations. The
+    following types are supported by this namespace:
+
+        ``ida_hexrays.mlist_t`` - registers and memory locations
+        ``ida_hexrays.rlist_t`` - registers
+        ``ida_hexrays.ivlset_t`` - memory
+        ``register_t`` - register
+        ``partialregister_t`` - register slice
+        ``location_t`` - memory location
+
+    Each supported type can be used interchangeably throughout this namespace.
+    """
+
+    def __new__(cls, mba, container):
+        if isinstance(container, (ida_hexrays_types.mlist_t, ida_hexrays_types.rlist_t, ida_hexrays_types.ivlset_t)):
+            return {item for item in cls.__iterate__(mba, container)}
+        elif isinstance(container, types.unordered):
+            return cls.encode(container)
+        raise exceptions.InvalidParameterError(u"{:s}(...) : Unable to encode the specified container ({!s}) due to being of an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), container, container.__class__))
+
+    @classmethod
+    def copy(cls, list):
+        '''Return a copy of the ``ida_hexrays.mlist_t`` specified by `list`.'''
+        result = ida_hexrays.mlist_t()
+        encoded = list if isinstance(list, ida_hexrays_types.mlist_t) else cls.encode(list)
+        result.add(encoded)
+        return result
+
+    @classmethod
+    def __iterate__(cls, mba, container):
+        '''Yield each register or location within the specified `container` belonging to the microcode `mba`.'''
+        registers, memory = ida_hexrays.rlist_t(), ida_hexrays.ivlset_t()
+        region, fn = mba.get_lvars_region(), idaapi.get_func(mba.entry_ea)
+        Fregion = functools.partial(interface.function.frame_offset, fn)
+        rleft, rright = region.off, region.off + region.size
+
+        # if its an mlist, then recurse through memory locations and registers.
+        if isinstance(container, ida_hexrays_types.mlist_t):
+            registers.add(container.reg), memory.add(container.mem)
+            Fiterate = functools.partial(cls.__iterate__, mba)
+            iterable = itertools.chain(*map(Fiterate, [registers, memory]))
+
+        # if it is a register list, then copy it before yielding each one.
+        elif isinstance(container, ida_hexrays_types.rlist_t):
+            registers.add(container)
+            iterable = microarchitecture.by_rlist(registers)
+
+        # if it's an interval, then copy it and yield an `interface.location_t`.
+        elif isinstance(container, ida_hexrays_types.ivlset_t):
+            memory.add(container)
+            iterable = utils.imap(memory.getivl, range(memory.nivls()))
+            iterable = ((rleft <= ivl.off < rright, ivl.off, ivl.size) for ivl in iterable)
+            translated = ((inside, Fregion(ioff - rleft), ioff, isize) for inside, ioff, isize in iterable)
+            iterable = (interface.location_t(roff if inside else ioff, isize) for inside, roff, ioff, isize in translated)
+
+        # if it is any other supported location or an unordered collection, then
+        # encode it and iterate through the result.
+        elif isinstance(container, ida_hexrays_types.hexrays_mlist_types) or isinstance(container, types.unordered):
+            iterable = cls.__iterate__(mba, cls.encode(container))
+
+        # otherwise it's an unsupported type and we need to raise an exception.
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.__iterate__(...) : Unable to iterate through the specified container ({!s}) due to being of an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), container, container.__class__))
+        return iterable
+
+    @classmethod
+    def encode(cls, items):
+        '''Return an ``ida_hexrays.mlist_t`` containing the registers or locations specified by `items`.'''
+        result = ida_hexrays.mlist_t()
+
+        # if we were given a native list type, then just go ahead and add it.
+        if isinstance(items, ida_hexrays_types.mlist_t):
+            result.add(items)
+        elif isinstance(items, ida_hexrays_types.rlist_t):
+            result.add(items)
+        elif isinstance(items, ida_hexrays_types.ivlset_t):
+            result.mem.add(items)
+
+        # if we were given a single interval, then add it as a memory location.
+        elif isinstance(items, ida_hexrays_types.ivl_t):
+            result.add(items)
+
+        # if we were given a register or partial, then add that to the result.
+        elif isinstance(items, (interface.register_t, interface.partialregister_t)):
+            selected = microarchitecture.select_partial(items)
+            if isinstance(selected, interface.partialregister_t):
+                result.add(selected.register.id + selected.position // 8, selected.bits // 8)
+            else:
+                result.add(selected.id, selected.size)
+            return result
+
+        # if it was a `location_t`, then add it as a memory location.
+        # FIXME: check if we can resolve the register before exceptioning.
+        elif isinstance(items, interface.location_t):
+            offset, size = items
+            if not isinstance(offset, types.integer):
+                raise exceptions.InvalidParameterError(u"{:s}.encode(...) : Unable to encode the register-relative location ({!s}) because its memory location cannot be resolved.".format('.'.join([__name__, cls.__name__]), items))
+            result.addmem(offset, size)
+
+        # if it was a value-interval, then add its register or its memory location.
+        elif isinstance(items, ida_hexrays_types.vivl_t):
+            if items.is_reg():
+                result.add(items.get_reg(), items.size)
+            elif items.is_stkoff():
+                result.addmem(items.get_stkoff(), items.size)
+            else:
+                raise exceptions.InvalidParameterError(u"{:s}.encode(...) : Unable to encode the specified value-interval ({!s}) because it is undefined.".format('.'.join([__name__, cls.__name__]), items))
+            return result
+
+        # if it is an unordered collection, then add each one to the result.
+        elif isinstance(items, types.unordered):
+            for item in items:
+                result.add(cls.encode(item))
+            return result
+
+        # it the item was unsupported, then raise an exception and abort.
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.encode(...) : Unable to encode the specified item ({!s}) due to it being of an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), items, items.__class__))
+        return result
+
+    @classmethod
+    def decode(cls, mba, list):
+        '''Return the registers and locations from the specified `list`.'''
+        encoded = cls.encode(list)
+        return {item for item in cls.__iterate__(mba, encoded)}
+
+    @classmethod
+    def has(cls, list, item):
+        '''Return whether the specified `list` contains the register, location, or list in `item`.'''
+        target, encoded = map(cls.encode, [list, item])
+        return target.includes(encoded)
+
+    @classmethod
+    def overlaps(cls, list, item):
+        '''Return whether the specified `list` shares any register or location with the register, location, or list in `item`.'''
+        target, encoded = map(cls.encode, [list, item])
+        return target.has_common(encoded)
+
+    @classmethod
+    def union(cls, list, item):
+        '''Return an ``ida_hexrays.mlist_t`` for the union of the specified `list` and `item`.'''
+        target, encoded = map(cls.encode, [list, item])
+        target.add(encoded)
+        return target
+
+    @classmethod
+    def difference(cls, list, other):
+        '''Return an ``ida_hexrays.mlist_t`` of the specified `list` with the `other` list removed from it.'''
+        target, encoded = map(cls.encode, [list, other])
+        target.sub(encoded)
+        return target
+
+    @classmethod
+    def intersection(cls, list, item):
+        '''Return an ``ida_hexrays.mlist_t`` for the intersection of the specified `list` and `item`.'''
+        target, encoded = map(cls.encode, [list, item])
+        target.intersect(encoded)
+        return target
+
+    @classmethod
+    def empty(cls, list):
+        '''Return whether the specified `list` is empty.'''
+        encoded = cls.encode(list)
+        return encoded.empty()
+
+    @classmethod
+    def count(cls, list):
+        '''Return the number of registers and memory locations represented by the specified `list`.'''
+        encoded = cls.encode(list)
+        return encoded.reg.count() + encoded.mem.nivls()
+
+    @classmethod
+    def registers(cls, list):
+        '''Return the ``ida_hexrays.rlist_t`` containing only the registers from the specified `list`.'''
+        encoded = cls.encode(list)
+        result = ida_hexrays.rlist_t()
+        result.add(encoded.reg)
+        return result
+
+    @classmethod
+    def memory(cls, list):
+        '''Return the ``ida_hexrays.ivlset_t`` containing only the memory locations from the specified `list`.'''
+        encoded = cls.encode(list)
+        result = ida_hexrays.ivlset_t()
+        result.add(encoded.mem)
+        return result
+
+    @classmethod
+    def equals(cls, this, that):
+        '''Return whether the specified `this` and `that` represent the exact same set of registers and locations.'''
+        this, that = map(cls.encode, [this, that])
+        return this == that
+
+    @classmethod
+    def has_memory(cls, list):
+        '''Return whether the specified `list` contains any memory locations.'''
+        encoded = cls.encode(list)
+        return encoded.has_memory()
+
+    @classmethod
+    def has_registers(cls, list):
+        '''Return whether the specified `list` contains any registers.'''
+        encoded = cls.encode(list)
+        memory = ida_hexrays.mlist_t()
+        memory.mem.add(encoded.mem)
+        return encoded != memory
+
+    @classmethod
+    def repr(cls, list):
+        '''Return the canonical string representation for the specified `list`.'''
+        encoded = cls.encode(list)
+        return encoded.dstr()
+
 class chain_visitor_t(ida_hexrays.chain_visitor_t):
     """
     This class is a helper based on the ``ida_hexrays.chain_visitor_t`` class
