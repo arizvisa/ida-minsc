@@ -14598,21 +14598,23 @@ class function(object):
         '''Return the base offset used by the frame belonging to the function `func`.'''
         fn = func if isinstance(func, idaapi.func_t) or func is None else cls.by(func)
         res = 0 if fn is None or fn.frame == idaapi.BADNODE else -idaapi.frame_off_args(fn) + idaapi.get_frame_retsize(fn)
-        return operator.add(res, *map(int, offset)) if offset else res
+        coerce_integerish = lambda object: object if isinstance(object, integerish) else int(object)
+        return operator.add(res, *map(coerce_integerish, offset)) if offset else res
 
     @classmethod
     def frame_disassembler_offset(cls, func, *offset):
         '''Return the disassembler offset used by the frame belonging to the function `func`.'''
         fn = func if isinstance(func, idaapi.func_t) or func is None else cls.by(func)
         res = 0 if fn is None or fn.frame == idaapi.BADNODE else -fn.frsize
-        return operator.add(res, *map(int, offset)) if offset else res
+        coerce_integerish = lambda object: object if isinstance(object, integerish) else int(object)
+        return operator.add(res, *map(coerce_integerish, offset)) if offset else res
 
     @classmethod
     def frame_member_offset(cls, func, offset):
         '''Return the offset used by the member name at the specified `offset` of the frame belonging to the function `func`.'''
         fn = func if isinstance(func, idaapi.func_t) or func is None else cls.by(func)
         vars, retaddr, args = idaapi.frame_off_savregs(fn), idaapi.frame_off_retaddr(fn), idaapi.frame_off_args(fn)
-        return cls.frame_disassembler_offset(fn, offset) if offset < retaddr else offset - args if args <= offset else 0
+        return cls.frame_disassembler_offset(fn, offset) if int(offset) < retaddr else offset - args if args <= offset else operator.sub(offset, offset)
 
     @classmethod
     def frame_registers(cls, func):
