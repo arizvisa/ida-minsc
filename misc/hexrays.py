@@ -4086,6 +4086,342 @@ class snippet(object):
                 continue
             return result
 
+    class slice(object):
+        """
+        This namespace is for computing program slices over the dataflow of an
+        ``ida_hexrays.mba_t``. Where `snippet.blocks` is concerned with the
+        control-flow between microcode blocks, this namespace is driven by the
+        storage locations that a slice depends upon, resolving each of them to
+        the blocks that define or use them.
+
+        The functionality in this namespace returns a union of the locations
+        that are required by or affected by the given criteria.
+        """
+
+        def __new__(cls, mba, *criteria):
+            '''Return the blocks both required by and affected by the locations in `criteria` from the microcode specified by `mba`.'''
+            required = cls.requires(mba, *criteria)
+            affected = cls.affects(mba, *criteria)
+            return cls.union(required, affected)
+
+        @classmethod
+        def requires(cls, mba, *criteria):
+            '''Return the blocks that the locations in `criteria` depend upon in the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+            writers = snippet.chain.writers(mcode, *criteria)
+            requires = snippet.chain.requires(mcode, *criteria)
+            unioned = cls.union(requires, writers)
+            return cls.closed(mcode, unioned)
+
+        @classmethod
+        def affects(cls, mba, *criteria):
+            '''Return the blocks that depend upon the locations in `criteria` in the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+            readers = snippet.chain.readers(mcode, *criteria)
+            affects = snippet.chain.affects(mcode, *criteria)
+            controlled = cls.controlled(mcode, affects)
+            unioned = cls.union(controlled, readers)
+            return cls.closed(mcode, unioned)
+
+        @classmethod
+        def connects(cls, mba, source, sink):
+            '''Return the blocks that connect the `source` locations to the `sink` locations in the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+            affects = snippet.chain.affects(mcode, source)
+            dependents = cls.controlled(mcode, affects)
+            dependencies = snippet.chain.requires(mcode, sink)
+            available = {block for block in dependencies}
+            connected = [block for block in dependents if block in available]
+            return cls.closed(mcode, connected)
+
+        @classmethod
+        def union(cls, blocks, additional):
+            '''Return the specified `blocks` followed by any in `additional` while preserving their order.'''
+            seen, result = {block for block in blocks}, [block for block in blocks]
+            for block in additional:
+                if block not in seen:
+                    result.append(block), seen.add(block)
+                continue
+            return result
+
+        @classmethod
+        def reachable(cls, mba, blocks):
+            '''Return the reachable blocks from the entry of the microcode specified by `mba` using only those in `blocks`.'''
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            Favailable = functools.partial(operator.contains, {block for block in map(Fblock, blocks)})
+            seen, result, queue = {block for block in []}, [], [0]
+            while queue:
+                block = queue.pop(0)
+                mblock = mcode.get_mblock(block if isinstance(block, types.integer) else block.serial)
+                if block not in seen and Favailable(block):
+                    seen.add(block), result.append(block)
+                    successors = filter(Favailable, mblock.succset)
+                    queue.extend(successors)
+                continue
+            return result
+
+        @classmethod
+        def controlled(cls, mba, blocks):
+            '''Spread the condition `blocks` through the blocks they control from the microcode specified by `mba`.'''
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+
+            # Collect the blocks we're given in order as the current selection.
+            current, ordered = {block for block in []}, []
+            for block in map(Fblock, blocks):
+                if block not in current:
+                    ordered.append(block), current.add(block)
+                continue
+            blocks = ordered
+
+            # Collect each conditional and the blocks it post-dominates. These
+            # are the blocks that are responsible for controlling the condition.
+            conditionals = [block for block in range(mcode.qty) if mcode.get_mblock(block).nsucc() > 1]
+            relation = snippet.blocks.postdominators(mcode)
+            iterable = ((block, snippet.blocks.controls(mcode, block, relation)) for block in conditionals)
+            controlled = {block : {item for item in controls} for block, controls in iterable}
+
+            # Fold each block controlled by a condition into the slice. Then, we
+            # reach into what those blocks define until there is nothing new.
+            snapshot = not blocks
+            while snapshot != blocks:
+                snapshot = [block for block in blocks]
+                for block in conditionals:
+                    if block not in current:
+                        continue
+
+                    # Find the blocks that are controlling the current block. If
+                    # there aren't any then we try the next conditional block.
+                    affected = sorted(controlled[block] - current)
+                    if not affected:
+                        continue
+
+                    # Add the controlling blocks to our list that we snapshot.
+                    for id in affected:
+                        if id not in current:
+                            blocks.append(id), current.add(id)
+                        continue
+
+                    # Use all the memory locations that might be defined to add
+                    # the next set of blocks that we affect.
+                    iterable = ((id, mcode.get_mblock(id)) for id in affected)
+                    maybe_defined = {id : snippet.block.maydefs(mblock) for id, mblock in iterable}
+                    for id in snippet.chain.affects(mcode, maybe_defined):
+                        if id not in current:
+                            blocks.append(id), current.add(id)
+                        continue
+                    continue
+                continue
+            return blocks
+
+        @classmethod
+        def guards(cls, mba, *criteria):
+            '''Return the branch blocks whose condition controls whether the blocks holding the locations in `criteria` are executed in the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+
+            # Resolve the criteria to the blocks that actually hold them.
+            targets = {block for mlist, block in snippet.chain.seeds(mcode, *criteria)}
+
+            # Grab all of the conditionals by checking the number of successors.
+            conditionals = [block for block in range(mcode.qty) if mcode.get_mblock(block).nsucc() > 1]
+
+            # Use the postdominators from the microcode, and gather all of the
+            # controlling blocks so that we can look them up on the spot.
+            relation = snippet.blocks.postdominators(mcode)
+
+            # Keep each conditional whose decision controls one of the targets.
+            result = []
+            for decision in conditionals:
+                controlled = {block for block in snippet.blocks.controls(mcode, decision, relation)}
+                if controlled & targets:
+                    result.append(decision)
+                continue
+            return result
+
+        @classmethod
+        def input(cls, mba, blocks):
+            '''Return the locations used by the specified `blocks` from the microcode `mba` but never defined by them (inputs).'''
+            mcode, Fmblock = snippet(mba), lambda block: block if isinstance(block, ida_hexrays.mblock_t) else mcode.get_mblock(block)
+            used, defined = ida_hexrays.mlist_t(), ida_hexrays.mlist_t()
+            for mblock in map(Fmblock, blocks):
+                uses, defs = (F(mblock) for F in [snippet.block.mayuses, snippet.block.maydefs])
+                used.add(uses), defined.add(defs)
+            used.sub(defined)
+            return used
+
+        @classmethod
+        def output(cls, mba, blocks):
+            '''Return the locations defined by the given `blocks` from the microcode specified by `mba` that are used by blocks outside of them (outputs).'''
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            region = {block for block in map(Fblock, blocks)}
+
+            # Grab the maybe-defined memory lists from each microblock.
+            defined = ida_hexrays.mlist_t()
+            for mblock in map(mcode.get_mblock, region):
+                defs = snippet.block.maydefs(mblock)
+                defined.add(defs)
+
+            # Grab the maybe-uses memory lists from each microblock that wasn't
+            # selected. These are the external accesses that we will diff.
+            external = ida_hexrays.mlist_t()
+            for block, mblock in snippet.blocks(mcode):
+                if block not in region:
+                    uses = snippet.block.mayuses(mblock)
+                    external.add(uses)
+                continue
+
+            # The outputs are defined locations that are used externally. So, we
+            # take the intersection of them and subtract that from the defined.
+            removed = ida_hexrays.mlist_t()
+            removed.add(defined)
+            removed.sub(external)
+            defined.sub(removed)
+            return defined
+
+        @classmethod
+        def signature(cls, mba, blocks):
+            '''Return a list of tuples composed of the name, type, and storage for the prototype of the slice over the given `blocks` from the microcode specified by `mba`.'''
+            mcode = snippet(mba)
+
+            # Define a table for looking up a specific type by its size.
+            primitives = {
+                0: idaapi.BT_VOID | idaapi.BTMT_SIZE0,
+                1: idaapi.BT_VOID | idaapi.BTMT_SIZE12,
+                2: idaapi.BT_UNK | idaapi.BTMT_SIZE12,
+                4: idaapi.BT_VOID | idaapi.BTMT_SIZE48,
+                8: idaapi.BT_UNK | idaapi.BTMT_SIZE48,
+                16: idaapi.BT_VOID | idaapi.BTMT_SIZE128,
+            }
+
+            # Order the boundary storage with registers before stack by index.
+            def order(storage):
+                if isinstance(storage, interface.register_t):
+                    return 0, storage.id, 0
+                elif isinstance(storage, interface.partialregister_t):
+                    return 0, storage.register.id, storage.position
+                elif isinstance(storage, interface.location_t):
+                    offset, _ = storage
+                    return 1, offset if isinstance(offset, types.integer) else 0, 0
+                return 2, 0, 0
+
+            # Resolve the specified width to a primitive type or an array.
+            def primitive(size):
+                if size in primitives:
+                    return idaapi.tinfo_t(primitives[size])
+
+                # First figure out the largest power of size that can fit.
+                iterable = ((choice, divmod(size, choice)) for choice in sorted(primitives)[::-1])
+                candidates = (choice for choice, (_, remainder) in iterable if remainder == 0)
+                element = next(candidates)
+
+                # Then we use the element to create an array type descriptor.
+                atd = idaapi.array_type_data_t()
+                atd.base = 0
+                atd.nelems, _ = divmod(size, element)
+                atd.elem_type = idaapi.tinfo_t(primitives[element])
+
+                # Finally we use the array type descriptor to build the type.
+                result = idaapi.tinfo_t()
+                if not result.create_array(atd):
+                    raise exceptions.DisassemblerError(u"{:s}.signature({:#x}, {!s}) : Unable to describe a storage of {:d} byte{:s} as an array of integers with the calculated width ({:d}).".format('.'.join([__name__, cls.__name__]), snippet.address(mcode), blocks, size, '' if size == 1 else 's', element))
+                return result
+
+            # Capture the inputs and outputs from the microcode.
+            inputs = sorted(list.decode(mcode, cls.input(mcode, blocks)), key=order)
+            outputs = sorted(list.decode(mcode, cls.output(mcode, blocks)), key=order)
+
+            # Then we calculate the result type for the first element.
+            size = sum(storage.size for storage in outputs)
+            iterable = (storage for storage in outputs)
+            if not outputs:
+                result = [(u'', primitive(size), None)]
+            elif len(outputs) == 1:
+                result = [(u'', primitive(size), next(iterable))]
+            else:
+                result = [(u'', primitive(size), [storage for storage in iterable])]
+
+            # Finally we can finish up by appending each of the arguments.
+            for storage in inputs:
+                result.append(('', primitive(storage.size), storage))
+            return result
+
+        @classmethod
+        def closed(cls, mba, blocks):
+            '''Return the specified `blocks` closed into a connected, control-dependent region of the microcode `mba`.'''
+            mcode, Fblock = snippet(mba), lambda block: block.serial if isinstance(block, ida_hexrays.mblock_t) else block
+
+            # Grab all of the conditionals by checking the number of successors.
+            iterable = ((block, mcode.get_mblock(block)) for block in range(mcode.qty))
+            conditionals = [block for block, mblock in iterable if mblock.nsucc() > 1]
+
+            # Use the postdominators from the microcode, and gather all of the
+            # controlling blocks so that we can look them up on the spot.
+            relations = snippet.blocks.postdominators(mcode)
+            iterable = ((block, snippet.blocks.controls(mcode, block, relations)) for block in conditionals)
+            controlled = {block : {item for item in controls} for block, controls in iterable}
+
+            # Begin the region with the given blocks and repeatedly close over
+            # it. Only stop when an iteration leaves the region unchanged.
+            region = [block for block in map(Fblock, blocks)]
+            seen = {block for block in region}
+            snapshot = not seen
+            while seen != snapshot:
+                snapshot = {block for block in seen}
+
+                # Keep every conditional that controls a block we are keeping.
+                for block in conditionals:
+                    if block not in seen and block in controlled and controlled[block] & seen:
+                        region.append(block), seen.add(block)
+                    continue
+
+                # Connect blocks unable to reach the entry while continuing to
+                # drop the ones having no path until the region stabilizes.
+                entry, connected = 0, None
+                while seen != connected:
+                    connected = {block for block in seen}
+
+                    # Figure out the blocks that can be reached from the entry,
+                    # and save all of the ones that aren't in that list.
+                    reaching = {block for block in cls.reachable(mcode, region)}
+                    Funreachable = utils.fcompose(functools.partial(operator.contains, reaching), operator.not_)
+                    for block in sorted(filter(Funreachable, region)):
+                        path = snippet.blocks.shortest(mcode, entry, block)
+                        additions = (id for id in path if id not in seen)
+                        removals = (id for id in [block] if id in seen)
+                        if path:
+                            [(region.append(id), seen.add(id)) for id in additions]
+                        else:
+                            [(region.remove(id), seen.discard(id)) for id in removals]
+                        continue
+                    continue
+
+                # Reseed each kept branch condition back through the list.
+                conditions = {}
+                for block in region:
+                    mblock = mcode.get_mblock(block)
+                    if mblock.nsucc() < 2:
+                        continue
+
+                    # The condition for a block is carried by its terminator.
+                    terminator = snippet.block.terminator(mblock)
+                    if not terminator:
+                        continue
+
+                    # Reseed whatever the terminator reads so that the inputs
+                    # for the condition remain in the slice.
+                    used = snippet.block.uses(mblock, terminator)
+                    if not used.empty():
+                        conditions[block] = used
+                    continue
+
+                # Fold the blocks that compute those conditions back into the
+                # region so that it says closed over its dependent branches.
+                for id in snippet.chain.requires(mcode, conditions):
+                    if id not in seen:
+                        region.append(id), seen.add(id)
+                    continue
+                continue
+            return region
+
     class block(object):
         """
         This namespace provides a number of tools for interacting with a
