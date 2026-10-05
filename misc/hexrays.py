@@ -1019,9 +1019,8 @@ class variables(object):
 
         # now we will search for any variables that overlap the bounds that we
         # were given and try to return the first one that we find.
-        matched = (item for item, storage in filtered if storage.bounds.overlaps(bounds))
-
-        res = next(matched, None)
+        iterable = (item for item, storage in filtered if storage.bounds.overlaps(bounds))
+        res = next(iterable, None)
         if res is None:
             ea, description = owner.entry_ea, "{:#x}".format(offset) if isinstance(offset, types.integer) else bounds
             raise exceptions.MemberNotFoundError(u"{:s}.by_offset({:#x}, {:s}) : Unable to find a variable in the frame for the given function ({:#x}) at the specified offset {:s}.".format('.'.join([__name__, cls.__name__]), ea, description, ea, description))
@@ -1208,52 +1207,104 @@ class variables(object):
         '''Return the storage location for the variable identified by the given `locator` and `size` in the function `func`.'''
         if len(args) > 2:
             fn, locator, size, count = itertools.chain(args, [2])
-        elif len(args) > 1 and isinstance(args[1], types.integer):
+        elif len(args) > 1 and isinstance(args[0], (ida_hexrays_types.lvar_locator_t, ida_hexrays_types.lvar_t, ida_hexrays_types.var_ref_t, ida_hexrays_types.lvar_ref_t, ida_hexrays_types.stkvar_ref_t)) and isinstance(args[1], types.integer):
             fn, locator, size, count = itertools.chain([None], args, [1])
         elif len(args) > 1:
             fn, locator, size, count = itertools.chain(args, [0], [-1])
         else:
             fn, locator, size, count = itertools.chain([None], args, [0, -1])
 
-        # Get the variable locator so that we can use it to find the function if
-        # we weren't given one. We complain if its address is not in a function.
-        locator = cls.by(locator) if fn is None else cls.by(fn, locator)
-        if fn is None and not variable.has_location(locator):
-            description = variable.repr_locator(locator)
-            raise exceptions.DecompilerError(u"{:s}.storage({!s}{:s}) : Unable to determine the function for the variable `{!s}` due to its usage of an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), description, ", {:d}".format(size) if count > 0 else '', variable.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
-        elif fn is None:
-            owner = function(locator.defea)
-        elif isinstance(fn, (ida_hexrays.cfuncptr_t, ida_hexrays.cfunc_t, ida_hexrays_types.mba_t)):
-            owner = fn
-        else:
-            owner = function(fn)
-
         # Now we can use the locator to grab the function, or use the parameter
         # if we were actually given one. With that, we can grab its variables.
-        ea, lvars = owner.entry_ea, cls(owner)
+        if fn is None:
+            locator = cls.by(locator)
+            if not variable.has_location(locator):
+                raise exceptions.DecompilerError(u"{:s}.storage({!s}{:s}) : Unable to determine the function for the variable `{!s}` due to its usage of an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), variable.repr_locator(locator), ", {:d}".format(size) if count > 0 else '', variable.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
+            resolved = function(locator.defea)
+        elif isinstance(fn, ida_hexrays_types.mba_t):
+            resolved = code(fn)
+            locator = cls.by(resolved, locator)
+        elif isinstance(fn, (types.integer, idaapi.func_t, ida_hexrays_types.hexrays_func_types)):
+            resolved = function(fn)
+            locator = cls.by(resolved, locator)
+        else:
+            raise exceptions.InvalidParameterError(u"{:s}.storage({!s}) : Unable to get the variables for the specified type ({!s}) due to the type being unsupported.".format('.'.join([__name__, cls.__name__]), fn, fn.__class__))
+
+        # Derive the variables and microcode from the single resolved object.
+        ea, lvars, mba = locator.defea, cls(resolved), code(resolved)
         iterable = itertools.chain(["{:#x}".format(ea), variable.repr_locator(locator)], ["{:d}".format(size)] if count > 0 else [])
         descriptions = [description for description in iterable]
 
-        # Search through the list of variables for the specified locator, and
-        # figure out what the variable size is so we can find a register later.
+        # Search for the locator and figure out the width for the location.
         lvar = lvars.find(locator)
-        if lvar is None:
+        if not lvar:
             raise exceptions.ItemNotFoundError(u"{:s}.storage({!s}) : Unable to find the variable for the locator `{!s}` in the function at {:#x}.".format('.'.join([__name__, cls.__name__]), ', '.join(descriptions), variable.repr_locator(locator), ea))
         width = size if count > 0 else lvar.width
 
-        # Use the cached bytecode to copy out the stacksize for the frame, so
-        # that our vantage point is from the perspective of the function
-        # entrypoint. Essentially, offset 0 should be pointing directly at our
-        # return address which requires us to translate it by this stacksize.
-        mba = owner if isinstance(owner, ida_hexrays_types.mba_t) else owner.mba
-        tmpstk_size = mba.tmpstk_size
-        stacksize = mba.stacksize
-        delta = -stacksize
-
-        # Now we can return the location information translated by our delta if
-        # itś actually a variable in the stack frame.
+        # Now we can return the location information translated by our delta
+        # relative to the entrypoint when the variable lives inside the frame.
+        delta = -mba.stacksize
         alocinfo = interface.tinfo.location_raw(locator.location)
-        location = interface.tinfo.location(width, microarchitecture, *alocinfo)
+
+        # Unpack the location information and check to see if it is a stack
+        # location or the address of a static variable.
+        atype, locinfo = alocinfo
+        if atype in {idaapi.ALOC_STATIC, idaapi.ALOC_STACK}:
+            location = interface.tinfo.location(width, microarchitecture, *alocinfo)
+
+        # If it is a register type, then check if it is a temporary kreg that we
+        # handle... which is why we're not using `interface.tinfo.location`.
+        elif atype == idaapi.ALOC_REG1 and ida_hexrays.is_kreg(locinfo & 0x0000ffff):
+            index, offset = (locinfo & 0x0000ffff) >> 0, (locinfo & 0xffff0000) >> 16
+            if not microarchitecture.has(mba, index):
+                name = ida_hexrays.get_mreg_name(index, width) or "k{:d}_{:d}".format(index, 8 * width)
+                raise exceptions.DecompilerError(u"{:s}.storage({:#x}) : Unable to resolve the microcode temporary register \"{:s}\" as it is not available for the microcode at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), mba.entry_ea, name, mba.entry_ea))
+
+            # Go ahead and grab the microregister which should be cached.
+            register = microarchitecture.by(mba, index)
+            if register.size != width:
+                register = microarchitecture.by_partial(register, 0, width)
+
+            # Figure out whether it's a register or a phrase with an offset.
+            location = interface.phrase_t(register, offset) if offset else register
+
+        # If it's a double-register type, then go through and filter things out
+        # so that we can identify which register is a temporary one.
+        elif atype == idaapi.ALOC_REG2 and any(ida_hexrays.is_kreg(0xFFFF & (locinfo // pow(2, bit))) for bit in [0, 16]):
+            regs = (locinfo & 0x0000ffff) >> 0, (locinfo & 0xffff0000) >> 16
+            if not all(microarchitecture.has(mba, index) for index in regs):
+                names = [ida_hexrays.get_mreg_name(index, width // 2) or "k{:d}_{:d}".format(index, 4 * width) for index in regs]
+                unresolved = [names[position] for position, index in enumerate(regs) if not microarchitecture.has(mba, index)]
+                raise exceptions.DecompilerError(u"{:s}.storage({:#x}) : Unable to resolve the register pair ({:s}) for the microcode at the specified address ({:#x}) because the microcode temporary register{:s} ({:s}) {:s} not available.".format('.'.join([__name__, cls.__name__]), mba.entry_ea, ', '.join(names), mba.entry_ea, '' if len(unresolved) == 1 else 's', ', '.join(unresolved), 'is' if len(unresolved) == 1 else 'are'))
+
+            # Get all the registers, and pack them into a list for the location.
+            iterable = (microarchitecture.by(mba, ridx) for ridx in regs)
+            location = [(reg if reg.size == width else microarchitecture.by_partial(reg, 0, width)) for reg in iterable]
+
+        # If it's a register-relative type, then check if its register is a
+        # temporary register that we need to fetch.
+        elif atype == idaapi.ALOC_RREL and (lambda ridx, roff: ida_hexrays.is_kreg(ridx))(*locinfo):
+            index, offset = locinfo
+            if not microarchitecture.has(mba, index):
+                name = ida_hexrays.get_mreg_name(index, width) or "k{:d}_{:d}".format(index, 8 * width)
+                raise exceptions.DecompilerError(u"{:s}.storage({:#x}) : Unable to resolve the microcode temporary register \"{:s}\" as it is not available for the microcode at the specified address ({:#x}).".format('.'.join([__name__, cls.__name__]), mba.entry_ea, name, mba.entry_ea))
+
+            # Check if we need to fragment it into a partial register.,
+            register = microarchitecture.by(mba, index)
+            if register.size != width:
+                register = microarchitecture.by_partial(register, 0, width)
+
+            # If we have an offset, then return a phrase. Otherwise a register.
+            location = interface.phrase_t(register, offset) if offset else register
+
+        # If it's a scattered type, then just pass it on through since we don't
+        # really support these. The decompiler doesn't like these types anyways.
+        elif atype == idaapi.ALOC_DIST:
+            location = interface.tinfo.location(width, microarchitecture, *alocinfo)
+
+        # Otherwise we can just trust whatever `interface.tinfo.location` gives.
+        else:
+            location = interface.tinfo.location(width, microarchitecture, *alocinfo)
         return location + delta if isinstance(location, interface.integerish) else location
 
     class chains(object):
