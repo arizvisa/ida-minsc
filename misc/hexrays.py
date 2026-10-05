@@ -1856,6 +1856,553 @@ class variables(object):
         reduced = functools.reduce(lambda agg, item: agg + [(item, interface.tinfo.equals(agg[-1][0], item))], iterable, [(next(iterable), True)])
         return all(ok for type, ok in reduced)
 
+    class criteria(object):
+        """
+        This namespace produces the slicing criteria that are consumed by the
+        `snippet.slice` and `code.slice` namespaces. Each specialization returns
+        a dictionary that maps a block serial to the storage locations to seed at
+        that block. Calling it seeds each selected variable or location at every
+        block of the microcode that defines or uses it.
+        """
+
+        def __new__(cls, mba, *criteria):
+            '''Return the selected `criteria` from the microcode specified by `mba` coalesced in its canonical form for the given locations.'''
+            [selected] = criteria if criteria else [()]
+
+            # a selection that is not already a criteria mapping resolves to
+            # the blocks that access (define or use) it.
+            if not isinstance(selected, types.dictionary):
+                return cls.accessed(mba, *criteria)
+
+            # a criteria mapping is coalesced per block into a single mlist of
+            # the slice's seed coordinates, translating each stack location.
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            region, result = mcode.get_lvars_region(), {}
+            for block, locations in selected.items():
+                iterable = [locations] if isinstance(locations, ida_hexrays_types.hexrays_mlist_types) else locations
+                translated, locations = [], iterable
+                for location in locations:
+                    if isinstance(location, interface.location_t):
+                        location += region.off
+                    translated.append(location)
+                mlist = result.setdefault(Fblock(block), ida_hexrays.mlist_t())
+                mlist.add(list.encode(translated))
+                continue
+            return result
+
+        @classmethod
+        def accessed(cls, mba, *locations):
+            '''Return the criteria seeding the given `locations` at every block that defines or uses it from the microcode specified by `mba`.'''
+            mcode, [storage] = snippet.ready(mba), locations if locations else [()]
+
+            # figure out what the user gave us to expose as the criteria.
+            if not locations:
+                iterable = itertools.starmap(interface.location_t, snippet.globals(mcode).items())
+                iterable = map(operator.attrgetter('bounds'), iterable)
+                iterable = itertools.chain(iterable, *(F(mcode).values() for F in [snippet.registers, snippet.stackvars]))
+            elif isinstance(storage, (ida_hexrays_types.hexrays_mlist_types, ida_hexrays_types.hexrays_funcvar_types)):
+                iterable = [storage]
+            elif isinstance(storage, (interface.location_t, interface.bounds_t, types.string, types.ellipsis)):
+                iterable = [storage]
+            elif isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            else:
+                ea = snippet.address(mcode)
+                raise exceptions.InvalidParameterError(u"{:s}.accessed({:#x}, {!s}) : Unable to determine the storage locations from the parameter ({!s}) due to the type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), ea, ", {!s}".format("{!r}".format(storage)) if locations else '', "{!r}".format(storage), storage.__class__))
+
+            # seed both directions with the locations from the parameters.
+            locations = [cls.__storage_locations(mcode, storage) for storage in iterable]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs, snippet.block.mayuses])
+
+        @classmethod
+        def defined(cls, mba, *locations):
+            '''Return the criteria seeding the given `locations` at every block that defines it from the microcode specified by `mba`.'''
+            mcode, [storage] = snippet.ready(mba), locations if locations else [()]
+
+            # figure out what the user gave us to expose as the criteria.
+            if not locations:
+                iterable = itertools.starmap(interface.location_t, snippet.globals(mcode).items())
+                iterable = map(operator.attrgetter('bounds'), iterable)
+                iterable = itertools.chain(iterable, *(F(mcode).values() for F in [snippet.registers, snippet.stackvars]))
+            elif isinstance(storage, (ida_hexrays_types.hexrays_mlist_types, ida_hexrays_types.hexrays_funcvar_types)):
+                iterable = [storage]
+            elif isinstance(storage, (interface.location_t, interface.bounds_t, types.string, types.ellipsis)):
+                iterable = [storage]
+            elif isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            else:
+                ea = snippet.address(mcode)
+                raise exceptions.InvalidParameterError(u"{:s}.defined({:#x}{!s}) : Unable to determine the storage locations from the parameter ({!s}) due to the type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), ea, ", {!s}".format("{!r}".format(storage)) if locations else '', "{!r}".format(storage), storage.__class__))
+
+            # seed using the storage locations from the given parameters.
+            locations = [cls.__storage_locations(mcode, storage) for storage in iterable]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs])
+
+        @classmethod
+        def used(cls, mba, *locations):
+            '''Return the criteria seeding the given `locations` at every block using it from the microcode specified by `mba`.'''
+            mcode, [storage] = snippet.ready(mba), locations if locations else [()]
+
+            # figure out what the user gave us to expose as the criteria.
+            if not locations:
+                iterable = itertools.starmap(interface.location_t, snippet.globals(mcode).items())
+                iterable = map(operator.attrgetter('bounds'), iterable)
+                iterable = itertools.chain(iterable, *(F(mcode).values() for F in [snippet.registers, snippet.stackvars]))
+            elif isinstance(storage, (ida_hexrays_types.hexrays_mlist_types, ida_hexrays_types.hexrays_funcvar_types)):
+                iterable = [storage]
+            elif isinstance(storage, (interface.location_t, interface.bounds_t, types.string, types.ellipsis)):
+                iterable = [storage]
+            elif isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            else:
+                ea = snippet.address(mcode)
+                raise exceptions.InvalidParameterError(u"{:s}.used({:#x}{!s}) : Unable to determine the storage locations from the parameter ({!s}) due to the type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), ea, ", {!s}".format("{!r}".format(storage)) if locations else '', "{!r}".format(storage), storage.__class__))
+
+            # seed with the storage locations from the parameters we were given.
+            locations = [cls.__storage_locations(mcode, storage) for storage in iterable]
+            return cls.__seed_locations(mcode, locations, [snippet.block.mayuses])
+
+        @classmethod
+        def at(cls, mba, point, *locations):
+            """Return the criteria seeding each variable or `locations` at the specified `point` of the microcode `mba`.
+
+            The given `point` can be an ``ida_hexrays.mblock_t`` or a block
+            serial to reference the whole block. If a microinstruction or a
+            container of microinstructions is specified, then return the
+            criteria seeding those particular instructions.
+            """
+            mcode, [storage] = snippet.ready(mba), locations if locations else [()]
+
+            # with no locations, enumerate every storage the microcode exposes
+            # and keep only those that the given point defines or uses.
+            if not locations:
+                carriers = itertools.starmap(interface.location_t, snippet.globals(mcode).items())
+                carriers = map(operator.attrgetter('bounds'), carriers)
+                carriers = itertools.chain(carriers, *(F(mcode).values() for F in [snippet.registers, snippet.stackvars]))
+
+                # now we go through and get everything that is ever touched.
+                touched = ida_hexrays.mlist_t()
+                if isinstance(point, (types.integer, ida_hexrays_types.mblock_t)):
+                    mblock = mcode.get_mblock(point) if isinstance(point, types.integer) else point
+                    defsuses = ([Fmaybe(mblock)] for Fmaybe in [snippet.block.maydefs, snippet.block.mayuses])
+                elif isinstance(point, ida_hexrays_types.minsn_t):
+                    identities = {int(instruction.this) for instruction in [point] if isinstance(instruction, ida_hexrays_types.minsn_t)}
+                    instructions = ((mcode.get_mblock(block), minsn) for block, _, minsn in snippet.blocks.iterate(mcode))
+                    iterable = ((mblock, minsn) for mblock, minsn in instructions if int(minsn.this) in identities)
+                    defsuses = ((F(*coordinate) for F in [snippet.block.defs, snippet.block.uses]) for coordinate in iterable)
+                else:
+                    identities = {int(minsn.this) for minsn in point if isinstance(minsn, ida_hexrays_types.minsn_t)}
+                    instructions = ((mcode.get_mblock(block), minsn) for block, _, minsn in snippet.blocks.iterate(mcode))
+                    iterable = ((mblock, minsn) for mblock, minsn in instructions if int(minsn.this) in identities)
+                    defsuses = ((F(*coordinate) for F in [snippet.block.defs, snippet.block.uses]) for coordinate in iterable)
+
+                # flatten everything that was touched, collect the storage
+                # locations and then filter everything from the microcode.
+                [touched.add(locations) for locations in itertools.chain(*defsuses)]
+                storage_locations = ((storage, list.encode(cls.__storage_locations(mcode, storage))) for storage in carriers)
+                iterable = (storage for storage, encoded in storage_locations if encoded.has_common(touched))
+            elif isinstance(storage, (ida_hexrays_types.hexrays_mlist_types, ida_hexrays_types.hexrays_funcvar_types)):
+                iterable = [storage]
+            elif isinstance(storage, (interface.location_t, interface.bounds_t, types.string, types.ellipsis)):
+                iterable = [storage]
+            elif isinstance(storage, (types.unordered, types.dictionary)):
+                iterable = [item for item in storage]
+            elif isinstance(point, (types.integer, ida_hexrays_types.mblock_t, ida_hexrays_types.minsn_t)):
+                ea, description = snippet.address(mcode), "{:#x}".format(point.ea) if isinstance(point, ida_hexrays_types.minsn_t) else "{:d}".format(getattr(point, 'serial', point))
+                raise exceptions.InvalidParameterError(u"{:s}.at({:#x}, {!s}, {!s}) : Unable to determine the storage locations from the parameter ({!s}) due to the type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), ea, description, "{!r}".format(storage), "{!r}".format(storage), storage.__class__))
+            else:
+                ea, description = snippet.address(mcode), "{!r}".format(point)
+                raise exceptions.InvalidParameterError(u"{:s}.at({:#x}, {!s}, {!s}) : Unable to determine the storage locations from the parameter ({!s}) due to the type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), ea, description, "{!r}".format(storage), "{!r}".format(storage), storage.__class__))
+
+            # resolve the input to storage, translate stack locations, and then
+            # coalesce them to an mlist of the seed coordinates from the slice.
+            region = mcode.get_lvars_region()
+            resolved = [cls.__storage_locations(mcode, storage) for storage in iterable]
+            locations = list.encode([entry + region.off if isinstance(entry, interface.location_t) else entry for entry in resolved])
+
+            # a microblock (mblock_t) or a block serial seeds the whole block.
+            if isinstance(point, ida_hexrays_types.mblock_t):
+                return {point.serial : locations}
+
+            # an integer represents the block index (serial) to seed.
+            elif isinstance(point, types.integer):
+                return {point : locations}
+
+            # if it is a microinstruction, then its a single point.
+            elif isinstance(point, ida_hexrays_types.minsn_t):
+                instructions = [point]
+
+            # otherwise, it is multiple points that we need to convert.
+            else:
+                instructions = point
+
+            # map every resident microinstruction to the serial and index it
+            # occupies by the identity of the microinstruction.
+            iterable = ((block, index, int(minsn.this)) for block, index, minsn in snippet.blocks.iterate(mcode))
+            resolved = {id : (block, index) for block, index, id in iterable}
+            coordinates, unique = [], {item for item in []}
+
+            # refuse anything that is not a microinstruction resident in this
+            # microcode, then keep the coordinate of each one in order.
+            for instruction in instructions:
+                if not isinstance(instruction, ida_hexrays_types.minsn_t):
+                    ea = snippet.address(mcode)
+                    raise exceptions.InvalidParameterError(u"{:s}.at({:#x}, {!r}) : Unable to seed a point from the item ({!r}) of the given selection as its type ({!s}) is not the microinstruction required to seed a point rather than an address.".format('.'.join([__name__, cls.__name__]), ea, point, instruction, instruction.__class__))
+
+                # grab the instruction identity and check if it is resident.
+                id = int(instruction.this)
+                if id not in resolved:
+                    ea = snippet.address(mcode)
+                    raise exceptions.MicroInstructionNotFoundError(u"{:s}.at({:#x}, {!r}) : Unable to locate the given microinstruction ({!r}) within the microcode.".format('.'.join([__name__, cls.__name__]), ea, point, instruction))
+
+                # keep the coordinate once, preserving the first time it was seen.
+                coordinate = resolved[int(instruction.this)]
+                if coordinate not in unique:
+                    coordinates.append(coordinate), unique.add(coordinate)
+                continue
+
+            # if it's an instruction, then keep it as a single point. if it's
+            # ordered, then preserve it. if it's unordered, then sort it.
+            if isinstance(point, ida_hexrays_types.minsn_t):
+                iterable = coordinates
+                return {tuple(iterable) : locations}
+            elif isinstance(point, types.ordered):
+                iterable = coordinates
+                return {tuple(iterable) : locations}
+            elif isinstance(point, (types.unordered, types.dictionary)):
+                iterable = sorted(coordinates)
+                return {tuple(iterable) : locations}
+
+            # if it is an invalid type, then throw up a complaint.
+            ea = snippet.address(mcode)
+            raise exceptions.InvalidParameterError(u"{:s}.at({:#x}, {!r}) : Unable to seed a point from the given selection as its type ({!s}) is unsupported.".format('.'.join([__name__, cls.__name__]), ea, point, point.__class__))
+
+        @classmethod
+        def arguments(cls, mba, *location):
+            '''Return the criteria seeding the arguments at the specified `location` of the microcode `mba`.'''
+            mcode, accessors = snippet.ready(mba), [snippet.block.maydefs, snippet.block.mayuses]
+            entry, [selected] = 0, location if location else [[]]
+
+            # if there is no location, use the detected argument variables.
+            if not location:
+                lvars = variables(mcode)
+                locations = [cls.__storage_locations(mcode, lvars[index]) for index in range(lvars.size()) if lvars[index].is_arg_var]
+                return cls.__seed_locations(mcode, locations, accessors)
+
+            # a container contributes each of its storage locations.
+            elif isinstance(selected, (types.ordered, types.unordered)):
+                iterable = (cls.__storage_locations(mcode, storage) for storage in selected)
+                return cls.__seed_locations(mcode, [storage for storage in iterable], accessors)
+
+            # if it is not a type, then it's a single storage location.
+            elif not isinstance(selected, idaapi.tinfo_t):
+                storage = cls.__storage_locations(mcode, selected)
+                return cls.__seed_locations(mcode, [storage], accessors)
+
+            # otherwise we need to unpack the locations from the type.
+            else:
+                prototype = interface.tinfo.function(selected)
+
+            # otherwise take each storage from the prototype arguments, which
+            # may be a register, a register pair, or a stack location.
+            locations, result = [], prototype.pop(0)
+            for name, type, storage in prototype:
+                if isinstance(storage, (interface.register_t, interface.partialregister_t)):
+                    locations.append(microarchitecture.select(storage))
+                elif isinstance(storage, types.list) and storage:
+                    locations.extend(microarchitecture.select(register) for register in storage)
+                elif isinstance(storage, interface.location_t):
+                    locations.append(storage + mcode.stacksize)
+                continue
+            return cls.__seed_locations(mcode, locations, accessors)
+
+        @classmethod
+        def argument(cls, mba, index, *location):
+            '''Return the criteria seeding the argument at the specified `index` of the microcode specified by `mba`.'''
+            mcode, accessors = snippet.ready(mba), [snippet.block.maydefs, snippet.block.mayuses]
+            [selected] = location if location else [[]]
+
+            # if there is no location, use the argument variable at the index.
+            if not location:
+                lvars = variables(mcode)
+                arguments = [lvars[position] for position in range(lvars.size()) if lvars[position].is_arg_var]
+                storage = cls.__storage_locations(mcode, arguments[index])
+                return cls.__seed_locations(mcode, [storage], accessors)
+
+            # a value that is not a type is a storage location seeded directly.
+            elif not isinstance(selected, idaapi.tinfo_t):
+                storage = cls.__storage_locations(mcode, selected)
+                return cls.__seed_locations(mcode, [storage], accessors)
+
+            # otherwise we need to unpack the indexed argument from the type.
+            else:
+                prototype = interface.tinfo.function(selected)
+                result = prototype.pop(0) if prototype else ()
+
+            # otherwise take the indexed storage from the prototype, which
+            # may be a register, a register pair, or a stack location.
+            name, type, storage = prototype[index]
+            if isinstance(storage, (interface.register_t, interface.partialregister_t)):
+                return cls.__seed_locations(mcode, [microarchitecture.select(storage)], accessors)
+            elif isinstance(storage, types.list) and storage:
+                return cls.__seed_locations(mcode, [microarchitecture.select(register) for register in storage], accessors)
+            elif isinstance(storage, interface.location_t):
+                return cls.__seed_locations(mcode, [storage + mcode.stacksize], accessors)
+            return cls.__seed_locations(mcode, [], accessors)
+
+        @classmethod
+        def result(cls, mba, *location):
+            '''Return the criteria seeding the return value of the specified `mba` at its exit block, taken from an optional ``idaapi.tinfo_t`` or storage location in `location`.'''
+            mcode, BTF_VOID = snippet.ready(mba), idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1) | getattr(idaapi, 'BTMT_SIZE0', 0)
+            exit, [selected] = mcode.qty - 1, location if location else [[]]
+            region = mcode.get_lvars_region()
+
+            # with no location, use whatever is still live leaving the exit.
+            if not location:
+                mblock = mcode.get_mblock(exit)
+                uses = ida_hexrays.mlist_t()
+                uses.add(snippet.block.mayuses(mblock))
+                locations = [uses]
+
+            # a value that is not a type is a storage location used directly.
+            elif not isinstance(selected, idaapi.tinfo_t):
+                locations = [cls.__storage_locations(mcode, selected)]
+
+            # otherwise take the first storage from the prototype, which may
+            # be a register, a register pair, or a stack location.
+            else:
+                prototype = interface.tinfo.function(selected)
+                result = prototype.pop(0) if prototype else ()
+                name, type, storage = result if result else ('', idaapi.tinfo_t(BTF_VOID), None)
+                if isinstance(storage, (interface.register_t, interface.partialregister_t)):
+                    iterable = [microarchitecture.select(storage)]
+                elif isinstance(storage, types.list) and storage:
+                    iterable = [microarchitecture.select(register) for register in storage]
+                elif isinstance(storage, interface.location_t):
+                    iterable = [storage + mcode.stacksize]
+                else:
+                    iterable = []
+                locations = [item for item in iterable]
+
+            # coalesce the storage and return a criteria with the encoded result
+            # being associated with the exit-block from the microcode.
+            result = []
+            for location in locations:
+                if isinstance(location, interface.location_t):
+                    location += region.off
+                result.append(location)
+            return {exit : list.encode(result)}
+
+        @classmethod
+        def selectors(cls, mba):
+            '''Return the criteria seeding the branch-condition variables of the microcode specified by `mba`.'''
+            mcode, lvars = snippet.ready(mba), snippet.ready(mba, ida_hexrays.MMAT_LVARS)
+            locations = [cls.__storage_locations(lvars, locator) for locator in variables.selectors(lvars)]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs, snippet.block.mayuses])
+
+        @classmethod
+        def addressed(cls, mba):
+            '''Return the criteria seeding the address-taken variables of the microcode specified by `mba`.'''
+            mcode, lvars = snippet.ready(mba), snippet.ready(mba, ida_hexrays.MMAT_LVARS)
+            locations = [cls.__storage_locations(lvars, locator) for locator in variables.addressed(lvars)]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs, snippet.block.mayuses])
+
+        @classmethod
+        def inducers(cls, mba):
+            '''Return the criteria seeding the loop induction variables of the microcode specified by `mba`.'''
+            mcode, lvars = snippet.ready(mba), snippet.ready(mba, ida_hexrays.MMAT_LVARS)
+            locations = [cls.__storage_locations(lvars, locator) for locator in variables.inducers(lvars)]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs, snippet.block.mayuses])
+
+        @classmethod
+        def results(cls, mba):
+            '''Return the criteria seeding the return value of each called function within the microcode specified by `mba`.'''
+            mcode, lvars = snippet.ready(mba), snippet.ready(mba, ida_hexrays.MMAT_LVARS)
+            locations = [cls.__storage_locations(lvars, locator) for locator, ea in variables.results(lvars)]
+            return cls.__seed_locations(mcode, locations, [snippet.block.maydefs, snippet.block.mayuses])
+
+        @classmethod
+        def union(cls, mba, *criteria):
+            '''Return the every storage location from the microcode in `mba` seeded together from each criterion in the specified `criteria`.'''
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            region, result = mcode.get_lvars_region(), {}
+
+            # Encode each criterion's locations per block and union the storage
+            # from every criterion that seeds the same block.
+            for criterion in criteria:
+                data = criterion if isinstance(criterion, types.dictionary) else cls(mcode, criterion)
+                for block, locations in data.items():
+                    iterable = [locations] if isinstance(locations, ida_hexrays_types.hexrays_mlist_types) else locations
+                    storage, locations = [], iterable
+                    for location in locations:
+                        if isinstance(location, interface.location_t):
+                            location += region.off
+                        storage.append(location)
+                    encoded = list.encode(storage)
+                    mlist = result.setdefault(Fblock(block), ida_hexrays.mlist_t())
+                    mlist.add(encoded)
+                continue
+            return result
+
+        @classmethod
+        def intersection(cls, mba, criteria, other):
+            '''Return the specified `criteria` for the microcode specified by `mba` seeding the storage locations that are in common with the same blocks from `other`.'''
+            this, that = (cls.union(mba, items) for items in [criteria, other])
+
+            # Keep only the storage that both criteria actually seed.
+            # Iterate through the criteria that have the same block, so that we
+            # can keep only the storage that both criteria have in common.
+            result = {}
+            for block, mlist in this.items():
+                if block in that:
+                    other = that[block]
+                else:
+                    continue
+
+                # Add the current mlist to our shared blocks while removing the
+                # ones that belong to the other selected criteria from it.
+                shared, removed = ida_hexrays.mlist_t(), ida_hexrays.mlist_t()
+                shared.add(mlist)
+                removed.add(shared)
+                removed.sub(other)
+                shared.sub(removed)
+
+                # If we have any items remaining, then add it to our results.
+                if shared.count():
+                    result[block] = shared
+                continue
+            return result
+
+        @classmethod
+        def difference(cls, mba, criteria, subtract):
+            '''Return the specified `criteria` for the microcode specified by `mba` with the storage locations that are in common with `other` removed from them.'''
+            this = cls.union(mba, criteria)
+            removed = cls.union(mba, subtract)
+
+            # Iterate through all the criteria and using the mlist for each
+            # block as the base to remove common elements from.
+            result = {}
+            for block, mlist in this.items():
+                remaining = ida_hexrays.mlist_t()
+                remaining.add(mlist)
+
+                # If the current block exists in the selected criteria to
+                # remove, then use its mlist to subtract what is remaining.
+                if block in removed:
+                    remaining.sub(removed[block])
+
+                # If we have any items in the mlist remaining, then add it.
+                if remaining.count():
+                    result[block] = remaining
+                continue
+            return result
+
+        @classmethod
+        def __storage_locations(cls, mba, location):
+            '''Return the storage location in `mba` for the specified `location`.'''
+            mcode, locator = snippet(mba), location
+
+            # a location represents a frame variable, so translate it from the
+            # disassembler frame so that the decompiler can understand it.
+            if isinstance(locator, interface.location_t):
+                offset, size = locator
+                if isinstance(offset, (interface.register_t, interface.partialregister_t)):
+                    return list.encode(offset)
+                return locator + mcode.stacksize
+
+            # an `interface.bounds_t` is a range over some absolute addresses.
+            elif isinstance(locator, interface.bounds_t):
+                return cls.__memory_location(locator)
+
+            # if it is one of the native mlist types, then return it as-is.
+            elif isinstance(locator, ida_hexrays_types.hexrays_mlist_types):
+                return locator
+
+            # an ellipsis resolves to the any-memory wildcard.
+            elif isinstance(locator, types.ellipsis):
+                return cls.__memory_location(locator)
+
+            # a variable reference might not be resident in this microcode when
+            # its locator was produced at a different maturity. so, we go ahead
+            # and try to re-resolve it against mature microcode where it exists.
+            elif isinstance(locator, ida_hexrays_types.lvar_locator_t):
+                identity = variable.identity(locator)
+                lvars = map(functools.partial(operator.getitem, mcode.vars), range(mcode.vars.size()))
+                locations = map(variable.get_locator, lvars)
+                resident = any(id == identity for id in map(variable.identity, locations))
+                reference = mcode if resident else code.maturity(snippet.address(mcode), ida_hexrays.MMAT_LVARS)
+
+            else:
+                reference = mcode
+
+            # resolve the variable storage and then add the frame back, since
+            # the stack-variable location is always relative to the entrypoint.
+            storage = variables.storage(reference, locator)
+            if isinstance(storage, interface.location_t):
+                return storage + mcode.stacksize
+
+            # a static variable resolves to a bare absolute address, so lower
+            # that address directly into a memory list.
+            elif isinstance(storage, types.integer):
+                return cls.__memory_location(storage)
+            return storage
+
+        @classmethod
+        def __seed_locations(cls, mba, locations, accessors):
+            '''Return the criteria seeding each of the `locations` as an ``ida_hexrays.mlist_t`` at every block of `mba` whose `accessors` list overlaps it.'''
+            mcode = snippet(mba)
+
+            # translate each location into the slice's absolute address and keep
+            # it at any block that defines or uses it per the chosen accessors.
+            result, region = {}, mcode.get_lvars_region()
+            for location in locations:
+                query = list.encode(location + region.off if isinstance(location, interface.location_t) else location)
+                for id, block in snippet.blocks(mcode):
+                    if any(query.has_common(accessor(block)) for accessor in accessors):
+                        result.setdefault(id, ida_hexrays.mlist_t()).add(query)
+                    continue
+                continue
+            return result
+
+        @classmethod
+        def __memory_location(cls, location):
+            '''Return an ``ida_hexrays.mlist_t`` seeding the absolute memory address described by the specified `location`.'''
+            offset, size = location if isinstance(location, interface.location_t) else (location, 1)
+
+            # if the location offset is an ellipsis, then use it as any address.
+            if isinstance(offset, types.ellipsis):
+                result = ida_hexrays.mlist_t()
+                result.mem.add(ida_hexrays.ivl_t(0, idaapi.BADADDR))
+                return result
+
+            # a location carries an offset and a size. the offset can also be
+            # either a register or an integer representing an absolute address.
+            elif isinstance(location, interface.location_t):
+                offset, size = location
+                if isinstance(offset, (interface.register_t, interface.partialregister_t)):
+                    return list.encode(offset)
+                ea, size = int(offset), size or interface.address.size(int(offset)) or 1
+
+            # a bounds is a address range over the absolute memory.
+            elif isinstance(location, interface.bounds_t):
+                left, right = location
+                ea, size = left, max(1, right - left)
+
+            # otherwise it is a bare absolute address whose size is derived.
+            else:
+                resolved = int(location)
+                ea, size = resolved, interface.address.size(resolved) or 1
+
+            # validate the resolved address before building its memory interval.
+            result = ida_hexrays.mlist_t()
+            if isinstance(location, interface.bounds_t):
+                result.addmem(ea, size)
+            elif interface.address.has(ea):
+                result.addmem(ea, size)
+            else:
+                raise exceptions.InvalidParameterError(u"{:s}.__memory_location({!r}) : Refusing to seed the address ({:#x}) because it is not within the database.".format('.'.join([__name__, cls.__name__]), location, ea))
+            return result
+
 class variable(object):
     """
     This namespace contains utilities that are related to an individual variable
