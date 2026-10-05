@@ -4154,6 +4154,30 @@ class mangled(object):
         return ()
 
     @classmethod
+    def recompose(cls, scheme, reference, symbol):
+        '''Return the pieces wrapping the given `reference` into a mangled name for the specified `scheme` and sample `symbol` name.'''
+        namespace = getattr(cls, scheme, object)
+
+        # a normalized reference record carries its locator in a named field,
+        # so unwrap that record and recompose the reference from its locator.
+        if isinstance(reference, cls.reference):
+            return cls.recompose(scheme, reference.locator, symbol)
+
+        # if the reference is a 3-tuple, then unpack the kind, locator, and
+        # arguments from it and then recurse to recompose only the locator.
+        elif isinstance(reference, tuple) and len(reference) == 3:
+            kind, reference, args = reference
+            return cls.recompose(scheme, reference, symbol)
+
+        # if the reference is a 2-tuple, containing the domain and the encoded
+        # string, then use the scheme to figure out the right recompose.
+        elif isinstance(reference, tuple) and len(reference) == 2:
+            if scheme in {'itanium', 'microsoft'}:
+                return namespace.recompose(reference, symbol)
+            return ()
+        return ()
+
+    @classmethod
     def resolve(cls, string, range):
         '''Return the encoding from the mangled `string` that the back-references within the given `range` resolve to.'''
         undecorated = name.stripped(string)
@@ -4995,6 +5019,20 @@ class mangled(object):
             '''Decode the special-name kind and owning-type reference from the specified Itanium-mangled `string`.'''
             value, branch = cls._host_(string)
             return value
+
+        @classmethod
+        def recompose(cls, reference, symbol):
+            '''Return the pieces wrapping the given Itanium `reference` into a mangled name or type carrier for the sample `symbol` name.'''
+            domain, encoded = reference if reference else ('', '')
+            if domain in {'name', 'symbol'}:
+                return '_Z', encoded, '', ''
+            elif domain == 'type' and not encoded:
+                return '', '', '', ''
+            elif domain == 'type':
+                prefix = "_Z{:d}{:s}".format(len(symbol), symbol)
+                return prefix, encoded, '', symbol
+            return ()
+
 
         @classmethod
         def thunk_target(cls, string):
@@ -10127,6 +10165,20 @@ class mangled(object):
             '''Decode the target-type for a cast operator from the specified Microsoft-mangled `string`.'''
             value, branch = cls._cast_(string)
             return value
+
+        @classmethod
+        def recompose(cls, reference, symbol):
+            '''Return the pieces wrapping the given Microsoft `reference` into a mangled name or type carrier for the sample `symbol` name.'''
+            domain, encoded = reference if reference else ('', '')
+            if domain == 'name':
+                return "?{:s}@".format(symbol), encoded, '3HA', symbol
+            elif domain == 'symbol':
+                return '', encoded, '', ''
+            elif domain == 'type':
+                return "?{:s}@@3".format(symbol), encoded, 'A', symbol
+            elif domain == 'scope':
+                return "?{:s}@@3".format(symbol), 'V' + encoded, 'A', symbol
+            return ()
 
         @classmethod
         def literal(cls, string):
