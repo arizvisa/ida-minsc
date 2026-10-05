@@ -8314,6 +8314,267 @@ class code(snippet):
         result.verify(True)
         return result
 
+    class slice(snippet.slice):
+        """
+        This namespace realizes a program slice of a whole function from its
+        decompiled microcode. It mirrors `snippet.slice` and returns the block
+        serials of a slice, but where that namespace walks the use-def lists,
+        this one follows the decompiler use-def chains for a precise result.
+
+        The functions here return the blocks of a slice for the microcode of a
+        function that matches the given criteria. To render a slice, hand its
+        blocks to `code.view` or `code.isolate`.
+        """
+
+        def __new__(cls, function, *criteria):
+            '''Return the blocks of the decompiled `function` both required by and affected by the locations in `criteria`.'''
+            required = cls.requires(function, *criteria)
+            affected = cls.affects(function, *criteria)
+            return cls.union(required, affected)
+
+        @classmethod
+        def requires(cls, function, *criteria):
+            '''Return the blocks of the decompiled `function` that the locations in `criteria` depend upon, following the use-def chains.'''
+            mba = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+
+            # Grab the memory writers and the blocks that require the given
+            # criteria, then union them to get the backward dataflow region.
+            writers = snippet.chain.writers(mba, *criteria)
+            requires = code.chain.requires(mba, *criteria)
+            unioned = cls.union(requires, writers)
+            return cls.closed(mba, unioned)
+
+        @classmethod
+        def affects(cls, function, *criteria):
+            '''Return the blocks of the decompiled `function` that depend upon the locations in `criteria`, following the def-use chains.'''
+            mba = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+
+            # Grab the memory readers and the blocks that are affected by the
+            # criteria, then spread them through the blocks they control.
+            readers = snippet.chain.readers(mba, *criteria)
+            affects = code.chain.affects(mba, *criteria)
+            controlled = cls.controlled(mba, affects)
+            unioned = cls.union(controlled, readers)
+            return cls.closed(mba, unioned)
+
+        @classmethod
+        def connects(cls, function, source, sink):
+            '''Return the blocks of the decompiled `function` that connect the `source` locations to the `sink` locations.'''
+            mba = code.maturity(function, ida_hexrays.MMAT_GLBOPT2)
+
+            # Get the affected blocks, spread them through the blocks they
+            # control, then intersect with the blocks the sink requires.
+            affects = code.chain.affects(mba, source)
+            dependents = cls.controlled(mba, affects)
+            dependencies = code.chain.requires(mba, sink)
+            available = {block for block in dependencies}
+            connected = [block for block in dependents if block in available]
+            return cls.closed(mba, connected)
+
+        @classmethod
+        def controlled(cls, mba, blocks):
+            '''Spread the condition `blocks` through the blocks they control for the microcode `mba`, following the decompiler chains.'''
+            mcode, Fblock = snippet(mba), lambda block: block.serial if isinstance(block, ida_hexrays.mblock_t) else block
+
+            # Use the graph to get all the def-use chains as a dictionary.
+            graph = snippet.graph(mcode)
+            defuse = graph.get_du(ida_hexrays.GC_REGS_AND_STKVARS)
+            collated = code.chain.collate(mcode, defuse)
+
+            # Now we need to uniqueify the given blocks, preserving their order.
+            current, ordered = {block for block in []}, []
+            for block in map(Fblock, blocks):
+                if block not in current:
+                    ordered.append(block), current.add(block)
+                continue
+            blocks = ordered
+
+            # Get the microblocks and find the ones that are associated with
+            # conditionals by counting the successors.
+            iterable = ((block, mcode.get_mblock(block)) for block in range(mcode.qty))
+            conditionals = [block for block, mblock in iterable if mblock.nsucc() > 1]
+
+            # Next we use the postdominators to get the controlling blocks.
+            relation = snippet.blocks.postdominators(mcode)
+            iterable = ((block, snippet.blocks.controls(mcode, block, relation)) for block in conditionals)
+            controlled = {block : {item for item in controls} for block, controls in iterable}
+
+            # Then we loop, reducing the blocks until no changes can be made.
+            snapshot = not blocks
+            while blocks != snapshot:
+                snapshot = [block for block in blocks]
+                for block in conditionals:
+                    if block not in current:
+                        continue
+
+                    # Take the blocks this condition controls that are not
+                    # already part of the slice.
+                    affected = sorted(controlled[block] - current)
+                    if not affected:
+                        continue
+
+                    # Fold the controlled blocks in, recording what each of
+                    # them may define.
+                    maybe_defined = [(snippet.block.maydefs(mcode.get_mblock(id)), id) for id in affected]
+                    for id in affected:
+                        if id not in current:
+                            blocks.append(id), current.add(id)
+                        continue
+
+                    # Seed the forward chain walk from the definitions of the
+                    # controlled blocks, noting which are already kept.
+                    seen, processed = {id for id in []}, {}
+                    for mlist, id in maybe_defined:
+                        seen.add(id)
+
+                    # Follow the def-use chains forward from those definitions.
+                    queue = [item for item in maybe_defined]
+                    while queue:
+                        produced, at = queue.pop()
+                        for found, chains in collated.get(at, []):
+                            if not produced.has_common(found):
+                                continue
+
+                            # Keep every block the chain passes through.
+                            for id in chains:
+                                if id not in current:
+                                    blocks.append(id), current.add(id)
+
+                                # Grab what this block may define, and then add
+                                # the block if it produces something new.
+                                produces = snippet.block.maydefs(mcode.get_mblock(id))
+                                accumulated = processed.setdefault(id, ida_hexrays.mlist_t())
+                                if not accumulated.includes(produces):
+                                    accumulated.add(produces)
+                                    queue.append((produces, id))
+                                continue
+                            continue
+                    continue
+                continue
+            return blocks
+
+        @classmethod
+        def closed(cls, mba, blocks):
+            '''Return the specified `blocks` closed into a connected, control-dependent region of the microcode `mba`, reseeding branch conditions through the decompiler chains.'''
+            mcode, Fblock = snippet(mba), lambda block: block.serial if isinstance(block, ida_hexrays.mblock_t) else block
+            graph = snippet.graph(mcode)
+            collated = code.chain.collate(mcode, graph.get_ud(ida_hexrays.GC_REGS_AND_STKVARS))
+            relations = snippet.blocks.postdominators(mcode)
+
+            # First grab all the conditionals by counting the successors.
+            iterable = ((block, mcode.get_mblock(block)) for block in range(mcode.qty))
+            conditionals = [block for block, mblock in iterable if mblock.nsucc() > 1]
+
+            # Now we spread that to get the controlling blocks for conditionals.
+            iterable = ((block, snippet.blocks.controls(mcode, block, relations)) for block in conditionals)
+            controlled = {block : {item for item in controls} for block, controls in iterable}
+
+            # Seed the region with the given blocks, then keep closing over
+            # it until a full pass makes no further change.
+            region = [block for block in map(Fblock, blocks)]
+            seen = {block for block in region}
+            snapshot = not seen
+            while seen != snapshot:
+                snapshot = {block for block in seen}
+
+                # Keep every conditional that controls a block already kept.
+                for block in conditionals:
+                    if block not in seen and block in controlled and controlled[block] & seen:
+                        region.append(block), seen.add(block)
+                    continue
+
+                # Keep connecting blocks that are unable to reach the entry
+                # while dropping any that have no path until it stabilizes.
+                entry, connected = 0, None
+                while seen != connected:
+                    connected = {block for block in seen}
+
+                    # Recompute which blocks the entry point can reach, and take
+                    # those it cannot whilst preserving the order.
+                    reaching = {block for block in cls.reachable(mcode, region)}
+                    unreachable = (block for block in region if block not in reaching)
+                    for block in sorted(unreachable):
+                        path = snippet.blocks.shortest(mcode, entry, block)
+                        additions = (id for id in path if id not in seen)
+                        removals = (id for id in [block] if id in seen)
+                        if path:
+                            [(region.append(id), seen.add(id)) for id in additions]
+                        else:
+                            [(region.remove(id), seen.discard(id)) for id in removals]
+                        continue
+                    continue
+
+                # Collect the branch condition of each kept conditional so its
+                # inputs can be reseeded into the region.
+                conditions = []
+                for block in region:
+                    mblock = mcode.get_mblock(block)
+                    if mblock.nsucc() < 2:
+                        continue
+
+                    # A block's branch condition is carried by its terminator.
+                    terminator = snippet.block.terminator(mblock)
+                    if not terminator:
+                        continue
+
+                    # Reseed whatever the terminator reads so the condition's
+                    # inputs stay in the slice.
+                    used = snippet.block.uses(mblock, terminator)
+                    if not used.empty():
+                        conditions.append((used, block))
+                    continue
+
+                # Seed the backward chain walk from each kept branch condition.
+                reseeded, visited = [], {id for id in []}
+                for mlist, id in conditions:
+                    if id not in visited:
+                        reseeded.append(id)
+                        visited.add(id)
+                    continue
+
+                # Walk the use-def chains backward to the blocks that define
+                # each condition.
+                queue, processed = [item for item in conditions], {}
+                while queue:
+                    needed, at = queue.pop()
+                    for mlist, chains in collated.get(at, []):
+                        if not needed.has_common(mlist):
+                            continue
+
+                        # Keep every block the chain passes through.
+                        for id in chains:
+                            mblock = mcode.get_mblock(id)
+                            if id not in visited:
+                                reseeded.append(id), visited.add(id)
+
+                            # What the block must-define and what it uses.
+                            defined = snippet.block.mustdefs(mblock)
+                            used = snippet.block.mayuses(mblock)
+
+                            # Carry what is still needed: drop the must-defined
+                            # and add what the block uses.
+                            needs = ida_hexrays.mlist_t()
+                            needs.add(needed)
+                            needs.sub(defined)
+                            needs.add(used)
+
+                            # Queue the block onward only when it still needs
+                            # something new.
+                            accumulated = processed.setdefault(id, ida_hexrays.mlist_t())
+                            if not accumulated.includes(needs):
+                                accumulated.add(needs), queue.append((needs, id))
+                            continue
+                        continue
+                    continue
+
+                # Fold the blocks that define those conditions into the region.
+                for id in reseeded:
+                    if id not in seen:
+                        region.append(id), seen.add(id)
+                    continue
+                continue
+            return region
+
 class hierarchy_visitor_t(ida_hexrays.ctree_visitor_t):
     """
     This class is a helper based on the ``ida_hexrays.ctree_visitor_t``
