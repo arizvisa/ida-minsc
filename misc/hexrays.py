@@ -1069,32 +1069,35 @@ class variables(object):
         if len(args) > 1:
             [func, arg] = args
             if isinstance(arg, (ida_hexrays_types.lvar_locator_t, ida_hexrays_types.lvar_t)):
-                locator = variable.get_locator(arg)
+                return variable.get_locator(arg)
             elif isinstance(arg, (ida_hexrays_types.var_ref_t, ida_hexrays_types.lvar_ref_t, ida_hexrays_types.stkvar_ref_t)):
                 return cls.by(arg)
-            elif isinstance(arg, types.string):
-                locator = cls.by_string(func, arg)
+
+            # resolve the function or microcode once for the lookup below.
+            origin = code if isinstance(func, ida_hexrays_types.mba_t) else function
+            resolved = origin(func)
+            if isinstance(arg, types.string):
+                return cls.by_string(resolved, arg)
             elif isinstance(arg, (idaapi.member_t, internal.structure.member_t)):
-                locator = cls.by_member(func, arg)
-            elif isinstance(arg, (interface.bounds_t, interface.location_t, types.integer)):
-                locator = cls.by_offset(func, arg)
-            else:
-                ea = function.address(func)
-                raise exceptions.InvalidTypeOrValueError(u"{:s}.by({:#x}, {!r}) : Unable to locate a variable in the given function ({:#x}) using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ea, arg, ea, arg.__class__))
-            return locator
+                return cls.by_member(resolved, arg)
+            elif isinstance(arg, (interface.bounds_t, interface.location_t)):
+                return cls.by_offset(resolved, arg)
+            elif isinstance(arg, types.integer):
+                return variable.get_locator(cls(resolved)[arg])
+            raise exceptions.InvalidTypeOrValueError(u"{:s}.by({:#x}, {!r}) : Unable to locate a variable in the given function ({:#x}) using an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), origin.address(resolved), arg, origin.address(resolved), arg.__class__))
 
         [locator] = args
         if isinstance(locator, (ida_hexrays_types.var_ref_t, ida_hexrays_types.lvar_ref_t)):
-            ea, lvar = locator.mba.entry_ea, locator.mba.vars[locator.idx]
+            lvar = locator.mba.vars[locator.idx]
             return variable.get_locator(lvar)
 
         elif isinstance(locator, ida_hexrays_types.stkvar_ref_t):
-            ea, lvars, stkoff = locator.mba.entry_ea, locator.mba.vars, locator.off
+            lvars, stkoff = locator.mba.vars, locator.off
             mptr = locator.get_stkvar()
             if not mptr:
-                raise exceptions.MemberNotFoundError(u"{:s}.by({:#x}, {!r}) : Unable to locate a member at the given offset ({:+#x}) of the frame for the specified function ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, locator, stkoff, ea))
+                raise exceptions.MemberNotFoundError(u"{:s}.by({:#x}, {!r}) : Unable to locate a member at the given offset ({:+#x}) of the frame for the specified function ({:#x}).".format('.'.join([__name__, cls.__name__]), code.address(locator.mba), locator, stkoff, code.address(locator.mba)))
             msize = internal.structure.member.size(mptr)
-            lvar = mba.vars.find_stkvar(locator.off, msize)
+            lvar = lvars.find_stkvar(locator.off, msize)
             return variable.get_locator(lvar)
 
         elif isinstance(locator, (idaapi.member_t, internal.structure.member_t)):
@@ -1109,11 +1112,12 @@ class variables(object):
         elif not variable.has_location(locator):
             raise exceptions.DecompilerError(u"{:s}.by({!s}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), variable.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
 
-        cfunc = function(locator.defea)
-        lvars = cls(locator.defea)
+        # resolve the containing function once and search it for the locator.
+        resolved = function(locator.defea)
+        lvars = cls(resolved)
         lvar = lvars.find(locator)
         if lvar is None:
-            ea, description = cfunc.entry_ea, variable.repr_locator(locator)
+            ea, description = function.address(resolved), variable.repr_locator(locator)
             raise exceptions.ItemNotFoundError(u"{:s}.by({:#x}, {:s}) : Unable to find a variable for the specified locator in the function at {:#x}.".format('.'.join([__name__, cls.__name__]), ea, description, ea))
         return locator
 
