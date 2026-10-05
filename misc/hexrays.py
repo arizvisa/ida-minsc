@@ -2999,6 +2999,70 @@ class function(object):
         mba = code.view(func, seed, blocks, ida_hexrays.MMAT_LVARS)
         return cls.decompile(mba)
 
+    class slice(object):
+        """
+        This namespace realizes a program slice of a whole function as a decompiled
+        ``ida_hexrays.cfunc_t``. It mirrors `code.slice`, but where that namespace
+        returns the block serials of a slice, this one renders those serials
+        into microcode with `code.view` and decompiles that into a ctree.
+        Calling it returns the union required by and affected by `criteria`.
+        """
+
+        def __new__(cls, func, *criteria):
+            '''Return the decompiled `func` for the blocks both required by and affected by the locations in `criteria`.'''
+            mba = code.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+            blocks = code.slice(mba, *criteria)
+
+            # Render the sliced blocks into a decompiled result, raising when
+            # the slice holds nothing outside the entry and exit blocks.
+            entryexit = {0, mba.qty - 1}
+            available = [block for block in blocks if block not in entryexit]
+            if available:
+                return function.view(mba, blocks)
+            raise exceptions.MicroBlockNotFoundError(u"{:s}({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the union of the blocks required by and affected by the given criteria is empty.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
+
+        @classmethod
+        def requires(cls, func, *criteria):
+            '''Return the decompiled `func` for the blocks that the locations in `criteria` depend upon.'''
+            mba = code.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+            blocks = code.slice.requires(mba, *criteria)
+
+            # Render the sliced blocks into a decompiled result, raising when
+            # the criteria depend upon nothing outside the entry and exit.
+            entryexit = {0, mba.qty - 1}
+            available = [block for block in blocks if block not in entryexit]
+            if available:
+                return function.view(mba, blocks)
+            raise exceptions.MicroBlockNotFoundError(u"{:s}.requires({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the given criteria depend upon no blocks.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
+
+        @classmethod
+        def affects(cls, func, *criteria):
+            '''Return the decompiled `func` for the blocks that depend upon the locations in `criteria`.'''
+            mba = code.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+            blocks = code.slice.affects(mba, *criteria)
+
+            # Render the sliced blocks into a decompiled result, raising when
+            # nothing outside the entry and exit depends upon the criteria.
+            entryexit = {0, mba.qty - 1}
+            available = [block for block in blocks if block not in entryexit]
+            if available:
+                return function.view(mba, blocks)
+            raise exceptions.MicroBlockNotFoundError(u"{:s}.affects({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no blocks depend upon the given criteria.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
+
+        @classmethod
+        def connects(cls, func, source, sink):
+            '''Return the decompiled `func` for the blocks that connect the `source` locations to the `sink` locations.'''
+            mba = code.maturity(func, ida_hexrays.MMAT_GLBOPT2)
+            blocks = code.slice.connects(mba, source, sink)
+
+            # Render the connecting blocks into a decompiled result, raising
+            # when nothing connects the source to the sink.
+            entryexit = {0, mba.qty - 1}
+            available = [block for block in blocks if block not in entryexit]
+            if available:
+                return function.view(mba, blocks)
+            raise exceptions.MicroBlockNotFoundError(u"{:s}.connects({:#x}, {!r}, {!r}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no blocks connect the given source to the sink.".format('.'.join([__name__, cls.__name__]), function.address(func), source, sink, function.address(func)))
+
     @classmethod
     def user_comments(cls, comments):
         '''Yield each user-defined label belonging to the specified `comments`.'''
