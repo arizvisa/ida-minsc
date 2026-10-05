@@ -980,26 +980,26 @@ class variables(object):
     @classmethod
     def get(cls, *args):
         '''Return an ``ida_hexrays.lvar_t`` for the variable identified by the given `args`.'''
-        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
-            fn = args[0]
-        elif len(args) > 1:
-            fn = function(*args[:1])
+        fn = args[0] if len(args) > 1 else None
+
+        # Resolve the function or microcode a single time so that the locator and
+        # the list of variables are taken from the very same object.
+        if fn is None:
+            locator = cls.by(*args)
+            if not variable.has_location(locator):
+                raise exceptions.DecompilerError(u"{:s}.get({!s}) : Unable to access the location for the specified variable due it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), variable.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
+            resolved = function(locator.defea)
+        elif isinstance(fn, ida_hexrays_types.mba_t):
+            resolved = code(fn)
+            locator = cls.by(resolved, *args[1:])
+        elif isinstance(fn, (types.integer, idaapi.func_t, ida_hexrays_types.hexrays_func_types)):
+            resolved = function(fn)
+            locator = cls.by(resolved, *args[1:])
         else:
-            fn = None
+            raise exceptions.InvalidParameterError(u"{:s}.get({!s}{!s}) : Unable to get the variables for the specified type ({!s}) due to it being unsupported.".format('.'.join([__name__, cls.__name__]), fn, ", {!s}".format(', '.join(args[1:])) if args[1:] else '', fn.__class__))
 
-        # Get the variable locator so that we can use it to find the function if
-        # we weren't given one. We complain if its address is not in a function.
-        locator = cls.by(*itertools.chain(args if fn is None else [fn], args[1:]))
-        if fn is None and not variable.has_location(locator):
-            description = variable.repr_locator(locator)
-            raise exceptions.DecompilerError(u"{:s}.get({!s}) : Unable to access the location for the specified variable due it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), description, idaapi.as_signed(locator.defea, interface.database.bits())))
-
-        # Now we can use the locator to grab the function, or use the parameter
-        # if we were actually given one. With that, we can grab its variables.
-        cfunc = function(locator.defea) if fn is None else fn
-        ea, lvars = cfunc.entry_ea, cls(cfunc)
-
-        # Search through the list of variables for the specified locator.
+        # Now we can search the function variables for the locator.
+        ea, lvars = locator.defea, cls(resolved)
         lvar = lvars.find(locator)
         if lvar is None:
             description = variable.repr_locator(locator)
