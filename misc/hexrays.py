@@ -1009,20 +1009,20 @@ class variables(object):
     @classmethod
     def by_offset(cls, func, offset):
         '''Return an ``ida_hexrays.lvar_locator_t`` for the variable at the given `offset` in the frame for the function `func`.'''
+        origin = code if isinstance(func, ida_hexrays_types.mba_t) else function
+        resolved = origin(func)
         bounds = offset.bounds if isinstance(offset, interface.location_t) else offset
-        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
 
-        # grab the storage location for each variable and filter them for only
-        # locations which implies that it is being stored within the frame.
-        iterable = ((item, cls.storage(owner, item)) for index, item in cls.iterate(cfunc))
+        # grab the storage for each variable (reusing the resolved function) and
+        # filter them for only the locations stored within the frame.
+        iterable = ((item, cls.storage(resolved, item)) for index, item in cls.iterate(resolved))
         filtered = ((item, storage) for item, storage in iterable if isinstance(storage, interface.location_t))
 
-        # now we will search for any variables that overlap the bounds that we
-        # were given and try to return the first one that we find.
+        # now we search for any variable whose storage overlaps the given bounds.
         iterable = (item for item, storage in filtered if storage.bounds.overlaps(bounds))
         res = next(iterable, None)
         if res is None:
-            ea, description = owner.entry_ea, "{:#x}".format(offset) if isinstance(offset, types.integer) else bounds
+            ea, description = origin.address(resolved), "{:#x}".format(offset) if isinstance(offset, types.integer) else bounds
             raise exceptions.MemberNotFoundError(u"{:s}.by_offset({:#x}, {:s}) : Unable to find a variable in the frame for the given function ({:#x}) at the specified offset {:s}.".format('.'.join([__name__, cls.__name__]), ea, description, ea, description))
         return res
 
@@ -1044,22 +1044,19 @@ class variables(object):
     @classmethod
     def by_string(cls, func, name):
         '''Return an ``ida_hexrays.lvar_locator_t`` for the variable with the given `name` in the function `func`.'''
-        ea = func.entry_ea if isinstance(func, ida_hexrays_types.mba_t) else function.address(func)
-
-        # if we were given a locator, then we can just return it.
-        locator = ida_hexrays.lvar_locator_t()
+        origin = code if isinstance(func, ida_hexrays_types.mba_t) else function
+        resolved = origin(func)
+        ea, locator = origin.address(resolved), ida_hexrays.lvar_locator_t()
         if hasattr(ida_hexrays, 'locate_lvar') and ida_hexrays.locate_lvar(locator, ea, name):
             return locator
 
-        # otherwise we have to do the search linearly.
-        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
-        lvars = cls(owner)
-        for index, locator in cls.iterate(owner):
+        # otherwise we search the resolved function variables in linear time.
+        lvars = cls(resolved)
+        for index, locator in cls.iterate(resolved):
             lvar = lvars.find(locator)
             if utils.string.of(lvar.name) == name:
                 return locator
             continue
-        ea = owner.entry_ea
         raise exceptions.ItemNotFoundError(u"{:s}.by_string({:#x}, {!r}) : Unable to find a variable with the given name in the variables for the chosen function ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, name, ea))
 
     ### Wildcard argument functions...
