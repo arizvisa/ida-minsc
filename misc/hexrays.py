@@ -3652,6 +3652,47 @@ class function(object):
                 return function.view(mba, blocks)
             raise exceptions.MicroBlockNotFoundError(u"{:s}.connects({:#x}, {!r}, {!r}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no blocks connect the given source to the sink.".format('.'.join([__name__, cls.__name__]), function.address(func), source, sink, function.address(func)))
 
+        class instruction(object):
+            """
+            This namespace realizes an instruction-granular program slice of a
+            whole function as a decompiled ``ida_hexrays.cfunc_t``. It mirrors
+            `code.slice.instruction`, but where that namespace keeps and returns
+            the sliced microinstructions, this one decompiles that microcode and
+            returns the ctree-based result. Calling it returns the union of the
+            instructions required by and affected by the `criteria`.
+            """
+
+            def __new__(cls, func, criteria, *maturity):
+                '''Return the decompiled `func` for the instructions both required by and affected by the locations in `criteria`.'''
+                mcode = code.slice.instruction(func, criteria, *maturity)
+                if mcode:
+                    return function.decompile(mcode)
+                raise exceptions.MicroInstructionNotFoundError(u"{:s}({:#x}, {!r}{:s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the union of the microinstructions required by and affected by the given criteria is empty.".format('.'.join([__name__, cls.__name__]), function.address(func), criteria, ", {:d}".format(*maturity) if maturity else '', function.address(func)))
+
+            @classmethod
+            def requires(cls, func, criteria, *maturity):
+                '''Return the decompiled `func` for the instructions that the locations in `criteria` depend upon.'''
+                mcode = code.slice.instruction.requires(func, criteria, *maturity)
+                if mcode:
+                    return function.decompile(mcode)
+                raise exceptions.MicroInstructionNotFoundError(u"{:s}.requires({:#x}, {!r}{:s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the given criteria depend upon no microinstructions.".format('.'.join([__name__, cls.__name__]), function.address(func), criteria, ", {:d}".format(*maturity) if maturity else '', function.address(func)))
+
+            @classmethod
+            def affects(cls, func, criteria, *maturity):
+                '''Return the decompiled `func` for the instructions that depend upon the locations in `criteria`.'''
+                mcode = code.slice.instruction.affects(func, criteria, *maturity)
+                if mcode:
+                    return function.decompile(mcode)
+                raise exceptions.MicroInstructionNotFoundError(u"{:s}.affects({:#x}, {!r}{:s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no microinstructions depend upon the given criteria.".format('.'.join([__name__, cls.__name__]), function.address(func), criteria, ", {:d}".format(*maturity) if maturity else '', function.address(func)))
+
+            @classmethod
+            def connects(cls, func, source, sink, *maturity):
+                '''Return the decompiled `func` for the instructions that connect the `source` locations to the `sink` locations.'''
+                mcode = code.slice.instruction.connects(func, source, sink, *maturity)
+                if mcode:
+                    return function.decompile(mcode)
+                raise exceptions.MicroInstructionNotFoundError(u"{:s}.connects({:#x}, {!r}, {!r}{:s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no microinstructions connect the given source to the sink.".format('.'.join([__name__, cls.__name__]), function.address(func), source, sink, ", {:d}".format(*maturity) if maturity else '', function.address(func)))
+
     @classmethod
     def user_comments(cls, comments):
         '''Yield each user-defined label belonging to the specified `comments`.'''
