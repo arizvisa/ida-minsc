@@ -5075,6 +5075,36 @@ class snippet(object):
                 continue
             return region
 
+        class instruction(object):
+            """
+            This namespace isolates an instruction-granular program slice within
+            the microcode of an ``ida_hexrays.mba_t``. It mirrors `snippet.slice`,
+            but where that namespace returns the block serials of a slice, this one
+            selects the participating microinstructions with `processors.hexrays`
+            and isolates them, returning the resulting microcode. Calling it keeps
+            the union of the instructions required by and affected by the `criteria`.
+            """
+
+            def __new__(cls, mba, criteria):
+                '''Isolate the instructions both required by and affected by the locations in `criteria` within the microcode specified by `mba`.'''
+                selection = processors.hexrays.chain.union(processors.hexrays.chain.requires(mba, snippet.slice.requires, criteria), processors.hexrays.chain.affects(mba, snippet.slice.affects, criteria))
+                return processors.hexrays.slice.isolate(mba, selection)
+
+            @classmethod
+            def requires(cls, mba, criteria):
+                '''Isolate the instructions that the locations in `criteria` depend upon within the microcode specified by `mba`.'''
+                return processors.hexrays.slice.requires(mba, snippet.slice.requires, criteria)
+
+            @classmethod
+            def affects(cls, mba, criteria):
+                '''Isolate the instructions that depend upon the locations in `criteria` within the microcode specified by `mba`.'''
+                return processors.hexrays.slice.affects(mba, snippet.slice.affects, criteria)
+
+            @classmethod
+            def connects(cls, mba, source, sink):
+                '''Isolate the instructions that connect the `source` locations to the `sink` locations within the microcode specified by `mba`.'''
+                return processors.hexrays.slice.connects(mba, snippet.slice.affects, snippet.slice.requires, source, sink)
+
     class block(object):
         """
         This namespace provides a number of tools for interacting with a
