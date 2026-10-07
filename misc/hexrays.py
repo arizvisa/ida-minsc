@@ -9258,6 +9258,111 @@ class code(snippet):
                 continue
             return region
 
+        class instruction(object):
+            """
+            This namespace realizes an instruction-granular program slice of a
+            whole function as decompiled microcode. It mirrors `code.slice`, but
+            where that namespace keeps whole blocks, this one keeps only the
+            individual microinstructions selected by `processors.hexrays.chain`
+            before decompiling. Calling it returns the union of the instructions
+            required by and affected by the `criteria`.
+            """
+
+            def __new__(cls, function, criteria, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions both required by and affected by the locations in `criteria`.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # a selector, collection, or dictionary becomes criteria.
+                if not isinstance(criteria, types.dictionary):
+                    criteria = variables.criteria(mba, criteria)
+
+                # keep the selected instructions and decompile.
+                requires = processor.chain.requires(mba, snippet.slice.requires, criteria)
+                affects = processor.chain.affects(mba, snippet.slice.affects, criteria)
+                blocks = processor.chain.union(requires, affects)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
+            @classmethod
+            def requires(cls, function, criteria, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions that the locations in `criteria` depend upon.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # a selector, collection, or dictionary becomes criteria.
+                if not isinstance(criteria, types.dictionary):
+                    criteria = variables.criteria(mba, criteria)
+
+                # keep the backward instructions and decompile.
+                blocks = processor.chain.requires(mba, snippet.slice.requires, criteria)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
+            @classmethod
+            def affects(cls, function, criteria, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions that depend upon the locations in `criteria`.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # a selector, collection, or dictionary becomes criteria.
+                if not isinstance(criteria, types.dictionary):
+                    criteria = variables.criteria(mba, criteria)
+
+                # keep the forward instructions and decompile.
+                blocks = processor.chain.affects(mba, snippet.slice.affects, criteria)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
+            @classmethod
+            def reaching(cls, function, locations, point, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions defining `locations` that reach the given block `point`.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # keep the instructions reaching the point and decompile.
+                locs = [locations] if isinstance(locations, types.hexrays_mlist_types) else locations
+                blocks = processor.chain.reaching(mba, snippet.chain.reaching(mba, point, locations), point, *locs)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
+            @classmethod
+            def reached(cls, function, locations, point, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions using `locations` from the given block `point`.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # keep the instructions reached from the point and decompile.
+                locs = [locations] if isinstance(locations, types.hexrays_mlist_types) else locations
+                blocks = processor.chain.reached(mba, snippet.chain.reached(mba, point, locations), point, *locs)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
+            @classmethod
+            def connects(cls, function, source, sink, *maturity):
+                '''Return the microcode of the decompiled `function` for the instructions that connect the `source` locations to the `sink` locations.'''
+                mba, processor = code.maturity(function, *maturity if maturity else [ida_hexrays.MMAT_GLBOPT2]), processors.hexrays
+
+                # resolve the source selector or collection into its criteria.
+                if not isinstance(source, types.dictionary):
+                    source = variables.criteria(mba, source)
+
+                # resolve the sink the same way so both ends are criteria.
+                if not isinstance(sink, types.dictionary):
+                    sink = variables.criteria(mba, sink)
+
+                # keep the chop instructions and decompile.
+                blocks = processor.chain.connects(mba, snippet.slice.affects, snippet.slice.requires, source, sink)
+                if blocks:
+                    mcode = processor.slice.isolate(mba, blocks)
+                    return code.immature.advance(mcode)
+                return None
+
 class hierarchy_visitor_t(ida_hexrays.ctree_visitor_t):
     """
     This class is a helper based on the ``ida_hexrays.ctree_visitor_t``
