@@ -283,10 +283,20 @@ class architecture_t(object):
         self.__cache__[key, dtype] = name
         self.__cache__.setdefault(key, name)
 
-        # we also update the cache with any parent registers that are above us. if the
-        # parent is a real-register, then update the cache with us being relative to it.
+        # we also update the cache with any parent registers that are above us.
+        # if the parent is real, then update the cache with us being relative to
+        # it. we lean towards the lowest position by giving it priority.
         if parent.realname is not None:
-            self.__cache__.setdefault((parent.realname, dtype), name)
+            family = (parent.realname, dtype)
+            state = self.__register__.__state__
+            incumbent = self.__cache__.get(family)
+            if family not in self.__cache__:
+                register = name
+            elif position < state[incumbent].__position__:
+                register = name
+            else:
+                register = self.__cache__[family]
+            self.__cache__[family] = register
 
         # otherwise our parent is a pseudo-register (and our current register isn't), so
         # we need to update the cache so that the parent register is relative to us.
