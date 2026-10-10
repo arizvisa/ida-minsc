@@ -1009,9 +1009,12 @@ else:
 
         def has_indextype(self, index, dtype):
             '''Return true if the microregister for the given `index` and `dtype` exists within the architecture.'''
-            index_dtype = index, dtype
-            name = self.__cache__.get(index_dtype, '')
-            return self.has(name)
+            if hasattr(self.__register__, self.__cache__.get((index, dtype), '')):
+                return True
+            elif not super(uarchitecture_t, self).has_indextype(index, dtype):
+                return False
+            register = super(uarchitecture_t, self).by_indextype(index, dtype)
+            return register.realname == index
 
         def by_index(self, index):
             '''Return the (complete) microregister for the given `index`.'''
@@ -1026,11 +1029,15 @@ else:
         def by_indextype(self, index, dtype):
             '''Return the (complete) microregister for the given `index` and `dtype`.'''
             cls, name = self.__class__, self.__cache__.get((index, dtype), '')
-            if (index, dtype) in self.__cache__:
-                if hasattr(self.__register__, name):
-                    return getattr(self.__register__, name)
-                return self.by_name(name)
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({!r}, {:d}) : Unable to find a microregister for the specified index ({!r}) and dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, dtype))
+            if name and hasattr(self.__register__, name):
+                return getattr(self.__register__, name)
+
+            # Reaching for a register can end up at one that contains the index
+            # that was requested, instead of at one that begins there.
+            register = super(uarchitecture_t, self).by_indextype(index, dtype)
+            if register.realname == index:
+                return register
+            raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find a microregister with the specified dtype ({:d}) at the given index ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, dtype, index))
         byindextype = utils.alias(by_indextype)
 
         def by_indexsize(self, index, size):
@@ -1043,8 +1050,9 @@ else:
             if hasattr(idaapi, 'is_kreg') and idaapi.is_kreg(index) and idaapi.get_dtype_size(dtype) != size:
                 return self.by_partial(index, size)
 
-            # if the register exists in the cache, then we can return the whole thing.
-            elif (index, dtype) in self.__cache__:
+            # if a whole register of the dtype exists, then return it. we
+            # consult the register tree to ensure we get the correct register.
+            elif self.has_indextype(index, dtype):
                 return self.by_indextype(index, dtype)
 
             # otherwise, this is a part of a uregister and we need to return that.
