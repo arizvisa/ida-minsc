@@ -989,12 +989,6 @@ else:
                 return (scope, mreg) in references
             return mreg in self.__cache__
 
-        def has_indextype(self, index, dtype):
-            '''Return true if the microregister for the given `index` and `dtype` exists within the architecture.'''
-            index_dtype = index, dtype
-            name = self.__cache__.get(index_dtype, '')
-            return self.has(name)
-
         def by_index(self, index):
             '''Return the (complete) microregister for the given `index`.'''
             cls, res = self.__class__, self.__cache__.get(index, '')
@@ -1005,23 +999,14 @@ else:
             raise internal.exceptions.MicroRegisterNotFoundError(u"{:s}.by_index({!r}) : Unable to find a microregister for the specified index ({!r}).".format('.'.join([cls.__module__, cls.__name__]), index, index))
         byindex = utils.alias(by_index)
 
-        def by_indextype(self, index, dtype):
-            '''Return the (complete) microregister for the given `index` and `dtype`.'''
-            cls, name = self.__class__, self.__cache__.get((index, dtype), '')
-            if (index, dtype) in self.__cache__:
-                if hasattr(self.__register__, name):
-                    return getattr(self.__register__, name)
-                return self.by_name(name)
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({!r}, {:d}) : Unable to find a microregister for the specified index ({!r}) and dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, dtype))
-        byindextype = utils.alias(by_indextype)
-
         def by_indexsize(self, index, size):
             '''Return the (complete or partial) microregister for the given `index` and `size`.'''
             dtype_by_size = utils.fcompose(idaapi.get_dtyp_by_size, six.byte2int) if idaapi.__version__ < 7.0 else idaapi.get_dtype_by_size
             dtype = dtype_by_size(size)
 
-            # if the register exists in the cache, then we can return the whole thing.
-            if (index, dtype) in self.__cache__:
+            # if a whole register of the dtype exists, then return it. we
+            # consult the register tree to ensure we get the correct register.
+            if self.has_indextype(index, dtype):
                 return self.by_indextype(index, dtype)
 
             # otherwise, this is a part of a uregister and we need to return that.
