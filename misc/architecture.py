@@ -283,25 +283,6 @@ class architecture_t(object):
         self.__cache__[key, dtype] = name
         self.__cache__.setdefault(key, name)
 
-        # we also update the cache with any parent registers that are above us.
-        # if the parent is real, then update the cache with us being relative to
-        # it. we lean towards the lowest position by giving it priority.
-        if parent.realname is not None:
-            family = (parent.realname, dtype)
-            state = self.__register__.__state__
-            incumbent = self.__cache__.get(family)
-            if family not in self.__cache__:
-                register = name
-            elif position < state[incumbent].__position__:
-                register = name
-            else:
-                register = self.__cache__[family]
-            self.__cache__[family] = register
-
-        # otherwise our parent is a pseudo-register (and our current register isn't), so
-        # we need to update the cache so that the parent register is relative to us.
-        elif idaname is not None:
-            self.__cache__.setdefault((idaname, parent.dtype), parent.name)
         return res
 
     def pseudoregister(self, name, bits, pseudo_t, idaname=None, **kwargs):
@@ -391,15 +372,22 @@ class architecture_t(object):
     def by_indextype(self, index, dtype):
         """Return a register from the given architecture by its `index` and `dtype`.
 
-        Some examples of dtypes: idaapi.dt_byte, idaapi.dt_word, idaapi.dt_dword, idaapi.dt_qword
+        Some examples of dtypes: idaapi.dt_byte, idaapi.dt_word, idaapi.dt_dword, idaapi.dt_qword, idaapi.dt_bitfild
         """
-        cls, names = self.__class__, idaapi.ph.regnames
-        if 0 <= index < len(names) and (names[index], dtype) in self.__cache__:
-            name = self.__cache__[names[index], dtype]
-            return getattr(self.__register__, name)
-        elif 0 <= index < len(names):
-            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find the register \"{:s}\" for the specified dtype ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, utils.string.escape(names[index], '"'), dtype))
-        raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find a register for the specified index ({:d}) in the database ({!s}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, index, '..'.join(map("{:d}".format, [0, len(names)]))))
+        register, bits = self.by_index(index), 8 * idaapi.get_dtype_size(dtype)
+
+        # Reach for the register using the specified number of bits.
+        selected = self.__reach_for(register, bits)
+        if not selected and register.dtype in {dtype, idaapi.dt_bitfild}:
+            return register
+
+        # If we reached a valid register with the right bits, then return it.
+        elif selected:
+            return selected
+
+        # We couldn't find a matching register, so abort with an exception.
+        cls = self.__class__
+        raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indextype({:d}, {:d}) : Unable to find a register with the specified dtype ({:d}) for the given index ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, dtype, dtype, index))
     byindextype = utils.alias(by_indextype)
 
     def by_name(self, name):
@@ -427,12 +415,12 @@ class architecture_t(object):
 
     def by_indexsize(self, index, size):
         '''Return a register from the given architecture by its `index` and `size`.'''
+        cls = self.__class__
         register = self.by_index(index)
-        ptype = register.__ptype__
-        if size == register.size:
-            return self.by_indextype(index, register.dtype)
-        dtype = self.__get_dtype_by_size__(ptype, 8 * size)
-        return self.by_indextype(index, dtype)
+        selected = self.__reach_for(register, 8 * size)
+        if selected is None:
+            raise internal.exceptions.RegisterNotFoundError(u"{:s}.by_indexsize({:d}, {:d}) : Unable to find a register for the specified index ({:d}) with the specified size ({:d}).".format('.'.join([cls.__module__, cls.__name__]), index, size, index, size))
+        return selected
     byindexsize = utils.alias(by_indexsize)
 
     @utils.multicase(name=(types.string, types.integer), offset=types.integer, size=types.integer)
@@ -530,6 +518,24 @@ class architecture_t(object):
         ordered = sorted((value for _, value in filtered), key=operator.attrgetter('__position__'))
         return ordered
 
+    @classmethod
+    def __reach_for(cls, register, bits):
+        '''Return the register of exactly `bits` reachable from `register` by climbing or descending the register tree, or ``None`` if no such register exists.'''
+        selected = register
+
+        # reach for a parent.
+        if selected.bits < bits:
+            while selected and selected.bits < bits:
+                iterable = (parent for parent in cls.__climb_parent(selected))
+                selected = next(iterable, None)
+            return selected if selected and selected.bits == bits else None
+
+        # reach for a specific child.
+        while selected and selected.bits > bits:
+            iterable = (child for child in cls.__descend_children(selected))
+            selected = next(iterable, None)
+        return selected if selected and selected.bits == bits else None
+
     @utils.multicase(name=types.string)
     def has(self, name):
         '''Return true if a register with the given `name` exists within the architecture.'''
@@ -587,29 +593,16 @@ class architecture_t(object):
         else:
             selected = register
 
-        # Check if the selected register is the same size as the parameter.
-        if selected.bits == bits:
-            return True
-
-        # If the selected bits are less than requested, then climb the parents.
-        elif selected.bits < bits:
-            while selected and selected.bits < bits:
-                iterable = iter(self.__climb_parent(selected))
-                selected = next(iterable, None)
-            return True if selected and selected.bits == bits else False
-
-        # Otherwise descend through the children until we find one specifically.
-        while selected and selected.bits > bits:
-            iterable = iter(self.__descend_children(selected))
-            selected = next(iterable, None)
-        return True if selected and selected.bits == bits else False
+        # Determine whether a register of the requested size is reachable from the
+        # selected register by navigating the tree instead of the cache.
+        return self.__reach_for(selected, bits) is not None
 
     def has_indextype(self, index, dtype):
         '''Return true if the register for the given `index` and `dtype` exists within the architecture.'''
-        res = idaapi.ph.regnames[index] if 0 <= index < len(idaapi.ph.regnames) else ''
-        index_dtype = res, dtype
-        name = self.__cache__.get(index_dtype, '')
-        return hasattr(self.__register__, name)
+        if self.has(index):
+            res = self.__reach_for(self.by_index(index), 8 * idaapi.get_dtype_size(dtype))
+            return True if res else False
+        return False
 
     def promote(self, register, bits=None):
         '''Promote the specified `register` to its next larger size as specified by `bits`.'''
