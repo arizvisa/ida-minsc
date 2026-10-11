@@ -7057,10 +7057,20 @@ class entrymethods(object):
         """
         mapping = {}
 
+        # idaapi.__version__ >= 7.2
+        def populating_widget_popup(self, widget, popup_handle, ctx):
+            '''introduced by commit 701bb1b44e1fd9e716661bebd896b87086665cfd to patch_codegen/kernwin.py:16.'''
+
+        # idaapi.__version__ >= 7.2
+        def finish_populating_widget_popup(self, widget, popup_handle, ctx):
+            '''introduced by commit 701bb1b44e1fd9e716661bebd896b87086665cfd to patch_codegen/kernwin.py:24.'''
+
         # idaapi.__version__ >= 7.6
         def saved(self, path):
             '''introduced by commit c22e07185389adaef1698314071f2c6cd31dd08b to patch_codegen/kernwin.py:32.'''
 
+        idaapi.__version__ >= 7.2 and mapping.setdefault('populating_widget_popup', populating_widget_popup)
+        idaapi.__version__ >= 7.2 and mapping.setdefault('finish_populating_widget_popup', finish_populating_widget_popup)
         idaapi.__version__ >= 7.6 and mapping.setdefault('saved', saved)
 
 def make_ida_not_suck_cocks(nw_code):
