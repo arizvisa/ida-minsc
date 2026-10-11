@@ -7057,6 +7057,12 @@ class entrymethods(object):
         """
         mapping = {}
 
+        # idaapi.__version__ >= 7.6
+        def saved(self, path):
+            '''introduced by commit c22e07185389adaef1698314071f2c6cd31dd08b to patch_codegen/kernwin.py:32.'''
+
+        idaapi.__version__ >= 7.6 and mapping.setdefault('saved', saved)
+
 def make_ida_not_suck_cocks(nw_code):
     '''Start hooking all of IDA's API.'''
     import hook
