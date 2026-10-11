@@ -6200,7 +6200,7 @@ class decompilermonitor_state(object):
         # first make a copy of the old comment and variable caches so that we
         # can pass both the old and new ones to the implementor at the end.
         oldcomments = [(commentea, itp, comment) for (commentea, itp), comment in commentcache.items()]
-        oldvariables = [(locator, decompiler_monitor_types.variable_t(variable.name, variable.comment, variable.type)) for locator, variable in lvarcache.items()]
+        oldvariables = [(locator, decompilermonitor_types.variable_t(variable.name, variable.comment, variable.type)) for locator, variable in lvarcache.items()]
 
         # start by caching all the comments in the event.
         for commentea, itp, comment in comments:
