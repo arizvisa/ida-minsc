@@ -6888,31 +6888,50 @@ class supermethods(object):
         # idaapi.__version__ >= 7.5
         def ev_set_idp_options(self, keyword, value_type, value, idb_loaded):
             '''This patch is needed as the supermethod wants a vector type for its value.'''
-            cls = self.__class__
-            if value_type == idaapi.IDPOPT_STR:     # string constant (char*)
+            cls, hooks, base_type = self.__class__, idaapi.IDP_Hooks, value_type & 0x7
+
+            # mask and shift.
+            bits_mbroff     = 1, 18
+            bits_subtype    = 3, 24
+            bits_range      = 1, 26
+            bits_unsigned   = 1, 27
+            Fmask_and_shift = lambda bits, integer: (lambda integer, mask, shift: integer // 2 ** shift)(integer, *bits) & bits[0]
+            Fidaapi = lambda attribute, integer: getattr(idaapi, attribute, integer)
+
+            if base_type == idaapi.IDPOPT_STR:      # string constant (char*)
                 res = idaapi.uchar_array(1 + len(value))
                 for index, item in enumerate(bytearray(value + b'\0')):
                     res[index] = item
-                pvalue = res
-            elif value_type == idaapi.IDPOPT_NUM:   # number (uval_t*)
+                pvalue, subtype = res, Fmask_and_shift(bits_subtype, value_type)
+                qstring, long = (bit & subtype for bit in [1, 2])
+            elif base_type == idaapi.IDPOPT_NUM:    # number (uval_t*)
                 res = idaapi.uvalvec_t()
                 res.push_back(value)
                 pvalue = res
-            elif value_type == idaapi.IDPOPT_BIT:   # bit, yes/no (int*)
+                width, range, unsigned = (Fmask_and_shift(bits, value_type) for bits in [bits_subtype, bits_range, bits_unsigned])
+            elif base_type == idaapi.IDPOPT_BIT:    # bit, yes/no (int*)
                 res = idaapi.intvec_t()
                 res.push_back(value)
-                pvalue = res
-            elif value_type == idaapi.IDPOPT_FLT:   # float, yes/no (double*)
+                pvalue, kind = res, Fmask_and_shift(bits_subtype, value_type)
+            elif base_type == idaapi.IDPOPT_FLT:    # float, yes/no (double*)
                 # FIXME: is there a proper way to get a double* type?
                 res = idaapi.uint64vec_t()
                 res.push_back(internal.utils.float_to_integer(value, 52, 11, 1))
                 pvalue = res
-            elif value_type == idaapi.IDPOPT_I64:   # 64bit number (int64*)
+            elif base_type == idaapi.IDPOPT_I64:    # 64bit number (int64*)
                 res = idaapi.int64vec_t()
                 res.push_back(value)
-                pvalue = res
+                pvalue, subtype = res, Fmask_and_shift(bits_subtype, value_type)
+                range, unsigned = (bit & subtype for bit in [1, 2])
+            elif base_type == Fidaapi('IDPOPT_CST', 6):
+                pvalue, subtype = value, Fmask_and_shift(bits_subtype, value_type)
+                parameters, _ = (bit & subtype for bit in [1, 2])
+            elif base_type == Fidaapi('IDPOPT_JVL', 7):
+                pvalue, subtype = value, Fmask_and_shift(bits_subtype, value_type)
             else:
-                raise ValueError(u"ev_set_idp_options_hook({!r}, {:d}, {:d}, {!s}) : Unknown value_type ({:d}) passed to ev_set_idp_options hook".format(keyword, value_type, value, idb_loaded, value_type))
+                target = hooks.ev_set_idp_options_hook if hasattr(hooks, 'ev_set_idp_options_hook') else None
+                logging.warning(u"ev_set_idp_options_hook({!r}, {:d}, {:d}, {!s}) : An unsupported base_type ({:d}) from value_type ({:#x}) was passed to the `{:s}` hook.".format(keyword, value_type, value, idb_loaded, base_type, value_type, utils.pycompat.fullname(target) if target else '.'.join(['IDP_Hooks', 'ev_set_idp_options']), value_type))
+                pvalue = value
 
             # We need to figure out the original supermethod to call into
             # ourselves because we don't have the method name as a cellvar.
