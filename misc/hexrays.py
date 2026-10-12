@@ -10509,3 +10509,34 @@ class ctext(object):
         lines = (ctext[line].line for line in range(y1 + 1, y2))
         last = [ctext[y2].line[:x2]]
         return '\n'.join(itertools.chain(first, lines, last))
+
+class cache_module(object):
+    """
+    This module is a utility class that is responsible for maintaining a variety
+    of caches for information calculated and exposed by the decompiler. This
+    includes caches for looking up a microblock, identifying microinstructions,
+    or enumerating the microinstructions associated with a single address. The
+    module upgrades many types of queries to constant or logarithmic time
+    lookups.
+
+    Another aspect of the cache is that many coordinates, used for pinpointing
+    variables, globals, constants, loads/stores, and others are lazily cached
+    whenever a function is decompiled into microcode or CTREE. These coordinates
+    are intended to be used to bridge the disassembler, the microcode, and the
+    final CTREE decompilation. These capabilities are intended to improove the
+    performance of many of the intra-functional analyses provided by the plugin.
+
+    These same coordinates and locations are also cached as a graph that can be
+    used to support many of the inter-functional analyses that are provided by
+    the plugin.
+
+    As a result of being cache-centric there are also some methods exposed that
+    can be used to manage the lifecycle of the different items being cached.
+    """
+
+    def __init__(self, processor=None):
+        self.__processor__ = processor
+
+    @property
+    def processor(self):
+        return self.__processor__
