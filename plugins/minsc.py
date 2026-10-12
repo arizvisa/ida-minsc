@@ -943,6 +943,10 @@ def finders():
     catalog = internal_object('__catalog__', Fupdate_catalog_proxy, __name__='catalog', __doc__=documentation)
     yield catalog
 
+    # private (cache) api that is used to maintain cached information from the
+    # decompiler and to expose it internally to the plugin.
+    yield internal_object('__hexcache__', lambda: __import__('internal.hexrays').hexrays.cache_module(__import__('processors').hexrays), __name__='__hexrays_cache__')
+
     # public api
     yield internal_path(os.path.join(root, 'base'))
 
