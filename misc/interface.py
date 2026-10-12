@@ -4849,6 +4849,12 @@ class priorityeventfilter(prioritybase):
             count, packed = super(priorityeventfilter, self).attach(target)
             self.__scopes[target] = packed
 
+            # Create a closure that we will connect to the widget so that we can
+            # keep a reference when the widget is detached or when the whole
+            # host process is torn down.
+            destroyed = (lambda widget: lambda *ignored: self.__destroyed(widget))(widget)
+
+            # Grab the record containing the associated Qt event properties.
             record = self.__filters.get(widget)
             if record is None:
                 try:
@@ -4857,17 +4863,25 @@ class priorityeventfilter(prioritybase):
                     instance.setParent(widget)
 
                     # Dispatch to our destroy method if we actually receive the
-                    # event from Qt. Make sure we bind the `widget` first here.
-                    Fdestroy = lambda widget: lambda *_: self.__destroyed(widget)
-                    widget.destroyed.connect(Fdestroy(widget))
+                    # event from Qt.
+                    widget.destroyed.connect(destroyed)
 
                 except RuntimeError:
                     self.__stale.add(widget)
                     logging.warning(u"{:s}.attach({:s}) : Unable to install an event filter on a destroyed widget; the target's callables are preserved but detached.".format('.'.join([__name__, cls.__name__]), self.__formatter__(target)))
                     return False
-                record = {'instance': instance, 'types': {item for item in []}}
+
+                # Stash the event properties for the widget. We also preserve a
+                # reference to the closure for destruction so that when the host
+                # process is terminated it can still detach the widget.
+                record = {
+                    'instance': instance,
+                    'destroyed': destroyed,
+                    'types': {item for item in []}
+                }
                 self.__filters[widget] = record
                 self.__stale.discard(widget)
+
             record['types'].add(type)
             return True
 
@@ -4886,6 +4900,8 @@ class priorityeventfilter(prioritybase):
             logging.warning(u"{:s}.detach({:s}) : Unable to detach from the target {:s} as it is not currently attached.".format('.'.join([__name__, cls.__name__]), self.__formatter__(target), self.__formatter__(target)))
             return False
 
+        # Define a closure that we can execute synchronously that will properly
+        # remove the event filter from the widget we were given.
         def remove():
             record = self.__filters.get(widget)
             if record is None:
@@ -4894,11 +4910,17 @@ class priorityeventfilter(prioritybase):
                 record['types'].discard(type)
                 instance = None if record['types'] else record['instance']
 
+            # If we found an instance in the filters record, then destroy it.
             if instance is not None:
+                destroyed = record.get('destroyed')
+
+                # We need to remove the event filter, clear the parent, and then
+                # execute the closure for disconnecting the widget entirely.
                 try:
                     widget.removeEventFilter(instance)
                     instance.setParent(None)
-                except RuntimeError:
+                    widget.destroyed.disconnect(destroyed)
+                except (RuntimeError, TypeError):
                     pass
                 self.__filters.pop(widget, None)
 
