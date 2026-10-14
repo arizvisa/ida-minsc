@@ -9705,6 +9705,46 @@ class ctree(object):
         return -1 if item.ea == idaapi.BADADDR else item.ea
 
     @classmethod
+    def identity(cls, item):
+        '''Return a tuple containing the identity for the CTREE expression specified by `item`.'''
+        cexpr = item if isinstance(item, ida_hexrays.cexpr_t) else item.cexpr
+        op, tinfo, size = cexpr.op, cexpr.type, interface.tinfo.size(cexpr.type) if expr.type else 0
+
+        # if it's not an expression, then we don't need its identity.
+        if not cexpr:
+            return None
+
+        # a variable routes through the owner lvar identity.
+        elif op == ida_hexrays.cot_var:
+            locator = variable.get_locator(cexpr)
+            return op, variable.identity(locator)
+
+        # a global object is identified by its address.
+        elif op == ida_hexrays.cot_obj:
+            return op, cexpr.obj_ea
+
+        # a number is identified by its value and size
+        elif op == ida_hexrays.cot_num:
+            value = cexpr.n.value(tinfo)
+            return op, value, size
+
+        # a floating-point constant is identified by its value and size.
+        elif op == ida_hexrays.cot_fnum:
+            fnum = cexpr.fpc.fnum
+            return op, fnum.float, size
+
+        # a string literal is identified by its contents.
+        elif op == ida_hexrays.cot_str:
+            return op, utils.string.of(cexpr.string)
+
+        # a helper intrinsic is identified by its name.
+        elif op == ida_hexrays.cot_helper:
+            return op, utils.string.of(cexpr.helper)
+
+        # anything else is a compound node with no leaf identity.
+        return None
+
+    @classmethod
     def uses_variable(cls, locator, item):
         '''Return whether the specified CTREE `item` uses the variable `locator` as one of its operands.'''
         iterable = map(variable.get_locator, locator if isinstance(locator, types.unordered) else [locator])
