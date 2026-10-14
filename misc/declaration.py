@@ -21421,22 +21421,74 @@ class common(object):
     @property
     def components(self):
         '''Return a list of name and template pairs containing the name components for the qualified name of the current symbol.'''
-        return self.__components()
+        return components(self.__components())
 
     def __components(self, identifier=None):
         '''Return a list of name and template pairs for the qualified name using the specified `identifier`.'''
         string, tree = self.__name_source() if identifier is None else name.parse(identifier)
         if identifier is None and name.scheme(string) in {'itanium', 'microsoft'}:
-            components = [((0, len(string)), (0, 0))]
+            components, children = [((0, len(string)), (0, 0))], [unmangled.branch((0, len(string)), 'name-component', string, ())]
         else:
             components, branch = unmangled._name_(string, tree, (), self.scheme)
+            children = branch.children
 
-        # Each component splits into a bare name and the text of its template.
+        # Only the name of the symbol has the records that an integer template
+        # argument resolves through, so only its templates get the resolver.
+        resolver = [self.__literal_argument__] if identifier is None else []
+
+        # Any other name is only text, so nothing has been encoded for it.
+        if identifier is None and self.encoded:
+            described = self.__encoded_components(string, components, children)
+        else:
+            described = [([child for child in node.children if child.kind == 'template-argument'], ()) for node in children]
+
+        # Each component splits into its bare name and its template, which gets
+        # measured from the start of its own component when it does have one.
         result = []
-        for component in components:
+        for component, (arguments, position) in zip(components, described):
             (start, point), (left, right) = component
-            result.append((string[start : point], string[left : right]))
+            range = (left - start, right - start) if left < right else (0, 0)
+            parameters = unmangled.branch(range, 'template', string[left : right], tuple(arguments))
+            result.append((string[start : point], selection.of(parameters, position, *resolver)))
         return result
+
+    def __encoded_components(self, string, components, children):
+        '''Return a list with the text of the arguments and the position of the template for each of the `components` in the name of the current symbol, which are decomposed from the `string` into the given `children`.'''
+        demangled = [[child for child in node.children if child.kind == 'template-argument'] for node in children]
+        positions = [position._replace(branch=()) for position in mangled.components(self.encoded)][-len(components):] if components else []
+
+        # A structor is named after its class, and the demangler repeats the
+        # template of the class for it even if it has a template of its own.
+        kind, _ = name.operator(self.encoded) or ('', '')
+        templates = [string[left : right] for _, (left, right) in components[-2:]]
+        repeated = len(templates) > 1 and templates[-1] and templates[0] == templates[-1]
+        if kind in {'constructor', 'destructor'} and repeated and len(positions) > 1:
+            [scope, leaf] = positions[-2:]
+            positions[-1:] = [leaf if leaf.arguments else scope]
+            demangled[-1:] = [[]] if leaf.arguments else demangled[-1:]
+
+        # The leaf is last in both of them, and a component only gets described
+        # by its encoding when there are any arguments that are encoded for it.
+        missing = [()] * (len(components) - len(positions))
+        encoded = missing + [(self.encoded, position, False) if position.arguments else () for position in positions]
+        return [pair for pair in zip(demangled, encoded)]
+
+    def __literal_argument__(self, argument):
+        '''Resolve the template `argument` of the name to the integer constant that it demangles to, or else to a standalone declaration of its text.'''
+        text = argument.strip()
+
+        # An argument demangles a literal exactly as its cast form renders, so
+        # the first literal rendering as the argument is the demangled constant.
+        references = ((record.kind, record) for record in self.template_references())
+        filtered = (record for kind, record in references if kind == 'literal')
+        for record in filtered:
+            constant = self.reference(record)
+            if constant.cast == text:
+                return constant
+            continue
+
+        # Any other argument is a type that can stand on its own.
+        return self.__standalone__(argument, self.scheme) if argument else ()
 
     @classmethod
     def __standalone__(cls, text, scheme):
@@ -21450,6 +21502,13 @@ class common(object):
         if name.scheme(self.string) == 'unknown':
             return self.parsed
         return name.parse('')
+
+    def __encoding__(self, branch):
+        '''Return the encoding of the current symbol with the position at the specified `branch` of it, whose back-references are not followed.'''
+        if branch:
+            encoded, declarator = self.encoded, mangled.declarator(self.encoded, branch)
+            return encoded, declarator, False
+        return ()
 
     def scope_references(self):
         '''Return a list of local-scope references within the name of the current symbol.'''
@@ -21476,8 +21535,8 @@ class common(object):
         # The mangled host verdict steers whether the text selector runs.
         span = self.__guided(mangled.host, locate)
         if span:
-            return self.__components(span)
-        return []
+            return components(self.__components(span))
+        return components([])
 
     def host_reference(self):
         '''Return a reference to the host verdict of the current symbol.'''
@@ -21487,22 +21546,22 @@ class common(object):
     def guard(self):
         '''Return a list of name and template component pairs for the entity protected by a guard or initializer from the current symbol.'''
         if not self.encoded:
-            return []
+            return components()
         elif not mangled.guard(self.encoded):
-            return []
+            return components()
 
         # The mangled verdict confirms a guard, so locate the protected entity
         # in the demangled text and split it into its components.
         verdict = unmangled.guard(*self.parsed)
         if not verdict:
-            return []
+            return components()
 
         # The text verdict pairs the guard phrase with the entity's range.
         marker, entity = verdict
         span = self.__text__(entity)
         if span:
-            return self.__components(span)
-        return []
+            return components(self.__components(span))
+        return components()
 
     def guard_reference(self):
         '''Return a reference to the mangled guard from the current symbol.'''
@@ -21565,14 +21624,14 @@ class common(object):
         [name] = identifier if identifier else ['variable']
         target = self.__reference_instance(record, name)
 
-        # An integer literal resolves to the text of its constant, written
+        # An integer literal resolves to the selection of its constant, written
         # without a cast in the type that its recomposed instance declares.
         if isinstance(record, mangled.reference) and record.kind == 'literal' and record.args:
             [value] = record.args
             parameters = target.parameters if isinstance(target, function) else []
             declared = target.type if isinstance(target, symbol) else ''
             [kind] = parameters if len(parameters) == 1 else [declared]
-            return mangled.itanium.integer(kind, value)
+            return integer(value, kind)
         return target
 
     def __reference_instance(self, record, name):
@@ -21753,13 +21812,13 @@ class symbol(common):
         # text only has one when it is the declaration of a plain variable.
         encoded = mangled.type(self.encoded) if self.encoded else ()
         if self.encoded and not encoded:
-            return ''
+            return selection.of(empty)
         elif not self.encoded and self.label != 'data':
-            return ''
+            return selection.of(empty)
 
         # A failed demangle leaves the encoding as its text, which has no type.
         elif self.encoded and name.scheme(self.string) != 'unknown':
-            return ''
+            return selection.of(empty, self.__encoding__(encoded))
 
         # The access and storage specifiers precede the type without being any
         # part of it, so the declaration begins after the last one of these.
@@ -21775,7 +21834,7 @@ class symbol(common):
             declared = types[0]
         else:
             declared = empty
-        return declared.value
+        return selection.of(declared, self.__encoding__(encoded))
 
     @property
     def qualifiers(self):
@@ -21786,9 +21845,12 @@ class symbol(common):
     @property
     def rtti(self):
         '''Return the described type of an RTTI record for the current symbol.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
+        # Extract the RTTI subtype and reference from the encoded symbol.
         verdict = mangled.rtti(self.encoded)
         if not verdict:
-            return ''
+            return selection.of(empty)
 
         # A Microsoft type-descriptor names its type in the declaration. Every
         # other subtype and itanium typeinfo names its owning type as the host.
@@ -21799,11 +21861,21 @@ class symbol(common):
         else:
             kind, (_, branch) = 'host-type', unmangled._host_(string, tree, (), self.scheme)
 
+        # The type that is described by the record comes from the encoding.
+        _, record = mangled._rtti_(self.encoded)
+        if record:
+            children = ((child.kind, child) for child in record.children)
+            described = [child for kind, child in children if kind in {'type', 'described-type', 'qualified-name'}]
+        else:
+            described = []
+
         # The child is present exactly when the range is valid, so return it.
         children = [child for child in branch.children if child.kind == kind]
-        if children:
-            return children[0].value
-        return ''
+        if children and described:
+            return selection.of(children[0], self.__encoding__(described[0]))
+        elif children:
+            return selection.of(children[0], self.__encoding__(()))
+        return selection.of(empty)
 
     def rtti_reference(self):
         '''Return a reference for the mangled RTTI verdict of the data for the current symbol.'''
@@ -21836,9 +21908,9 @@ class symbol(common):
         if record:
             target = self.reference(record)
             if target and target.type:
-                return [target.type]
-            return []
-        return []
+                return exceptions([target.type])
+            return exceptions([])
+        return exceptions()
 
     @property
     def dimensions(self):
@@ -21849,16 +21921,14 @@ class symbol(common):
         # The demangled text of an array has each of its own bounds inside it.
         if spans:
             texts = self.__texts__(spans)
-            return [int(text) if text.isdigit() else Ellipsis for text in texts]
+            return dimensions([int(text) if text.isdigit() else Ellipsis for text in texts])
 
         # The encoding decides what is declared, while the demangled text only
         # has the declarator that the type of the data was decomposed into.
         elif self.encoded:
             position = mangled.declarator(self.encoded, mangled.type(self.encoded))
         else:
-            text, layers = name.parse(self.type)
-            _, branch = unmangled._type_(text, layers, (), self.scheme)
-            position = unmangled.declarator(branch)
+            position = unmangled.declarator(self.type.__branch__)
 
         # An array that is global is encoded as a pointer to its element, so an
         # array is found through any of the pointers and references to it.
@@ -21867,8 +21937,10 @@ class symbol(common):
 
         # If we got a position of the right kind, then return the dimensions.
         if position:
-            return [dimension for dimension in position.dimensions]
-        return []
+            dims = [dimension for dimension in position.dimensions]
+        else:
+            dims = []
+        return dimensions(dims)
 
     def __properties__(self):
         '''Return a list of the required properties for the current symbol and a list of the optional ones.'''
@@ -21999,11 +22071,11 @@ class function(common):
         encoded = mangled.result(self.encoded) if self.encoded else ()
         kind, _ = name.operator(self.encoded or self.string) or ('', '')
         if self.encoded and not encoded:
-            return ''
+            return selection.of(empty)
 
         # The result that a conversion has been encoded with is its own target.
         elif kind == 'cast':
-            return ''
+            return selection.of(empty)
 
         # The prototype has the result, even when the name is buried inside it.
         string, tree = self.__demangled__()
@@ -22012,11 +22084,12 @@ class function(common):
         results = [child for kind, child in children if kind == 'result']
         if results or encoded:
             result = results[0] if results else empty
-            return result.value
+            return selection.of(result, self.__encoding__(encoded))
 
         # A prototype with no result (a structor or conversion) yields none.
         left, right = unmangled.result(string, tree, (), self.scheme)
-        return string[left : right]
+        branch = unmangled.branch((left, right), 'type', string[left : right], ())
+        return selection.of(branch)
 
     @property
     def convention(self):
@@ -22074,10 +22147,12 @@ class function(common):
         encoded = self.__encoded_parameters(len(children))
 
         # The encoding decides how many of them there are, so if the text does
-        # not agree then none of them have any text that belongs to them.
+        # not agree then the text of each one comes from its own encoding.
         empty = unmangled.branch((0, 0), 'parameter', '', ())
         iterable = children if len(children) == len(encoded) else [empty] * len(encoded)
-        return [parameter.value for parameter in iterable]
+        zipped = ((parameter, item) for parameter, item in zip(iterable, encoded))
+        selected = (selection.of(parameter, self.__encoding__(item)) for parameter, item in zipped)
+        return parameters(selected)
 
     @property
     def qualifiers(self):
@@ -22119,7 +22194,7 @@ class function(common):
         # casting, then there is no target type for us to return.
         kind, _ = name.operator(self.encoded or self.string)
         if kind != 'cast':
-            return ''
+            return selection.of(empty)
 
         # The type is decomposed along with the operator that it belongs to.
         string, tree = self.__demangled__()
@@ -22128,9 +22203,16 @@ class function(common):
         # Get the children types from the branch.
         children = ((child.kind, child) for child in branch.children)
         types = [child for kind, child in children if kind == 'type']
-        if types:
-            return types[0].value
-        return empty.value
+
+        # The target is held along with the encoding that it was decoded from.
+        _, record = mangled._cast_(self.encoded)
+        if types and record and record.children:
+            return selection.of(types[0], self.__encoding__(record.children[0]))
+        elif types:
+            return selection.of(types[0], self.__encoding__(()))
+        elif record and record.children:
+            return selection.of(empty, self.__encoding__(record.children[0]))
+        return selection.of(empty, self.__encoding__(()))
 
     def target_reference(self):
         '''Return the conversion target type as a ``mangled.reference`` record.'''
