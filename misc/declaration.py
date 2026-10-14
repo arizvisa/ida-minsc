@@ -17977,6 +17977,10 @@ class common(object):
         parsed = self.__name_source() if identifier is None else name.parse(identifier)
         _, branch = unmangled._name_(*parsed)
 
+        # Only the name of the symbol has the records that an integer template
+        # argument resolves through, so only its templates get the resolver.
+        resolver = [self.__literal_argument] if identifier is None else []
+
         # Each component splits into its bare name and template text, which
         # stays literal until the navigation phase reparses it on demand.
         result, template_labels = [], {'template-arg', 'template-argument'}
@@ -17985,13 +17989,35 @@ class common(object):
             if arguments:
                 left, right = arguments[0].range
                 bare = component.value[:left].rstrip(' \t<')
-                template = component.value[len(bare):]
+                text = component.value[len(bare):]
+                branch = unmangled.branch((len(bare), len(component.value)), 'template', text, tuple(arguments))
+                template = selection.of(branch, None, *resolver)
 
-            # Otherwise the component is a bare name that carries no template.
+            # Otherwise the component is a selection that carries no template.
             else:
-                bare, template = component.value, ''
+                bare, template = component.value, selection.of(unmangled.branch((0, 0), 'template', '', ()))
             result.append((bare, template))
         return result
+
+    def __literal_argument(self, argument):
+        '''Resolve the template `argument` of the name to the integer constant that it spells, or else to a standalone declaration of its text.'''
+        text = argument.strip()
+
+        # An argument spells a literal exactly as its cast form renders, so the
+        # first literal rendering as the argument is the constant it spells.
+        references = ((record.kind, record) for record in self.template_references())
+        filtered = (record for kind, record in references if kind == 'literal')
+        for record in filtered:
+            constant = self.reference(record)
+            if constant.cast == text:
+                return constant
+            continue
+
+        # If we got an argument, then render to a string and demangle it.
+        if argument:
+            res = "{!s}".format(argument)
+            return demangle(res)
+        return ()
 
     def scope_references(self):
         '''Return a list of local-scope references within the name of the current symbol.'''
@@ -18107,14 +18133,14 @@ class common(object):
         [name] = identifier if identifier else ['variable']
         target = self.__reference_instance(record, name)
 
-        # An integer literal resolves to the text of its constant, written
+        # An integer literal resolves to the selection of its constant, written
         # without a cast in the type that its recomposed instance declares.
         if isinstance(record, mangled.reference) and record.kind == 'literal':
             [value] = record.args
             parameters = target.parameters if isinstance(target, function) else []
             declared = target.type if isinstance(target, symbol) else ''
             [kind] = parameters if len(parameters) == 1 else [declared]
-            return mangled.itanium.integer(kind, value)
+            return integer(value, kind)
         return target
 
     def __reference_instance(self, record, name):
@@ -18242,29 +18268,44 @@ class symbol(common):
 
     def __declaration(self):
         '''Return a tuple containing the data declaration that is composed of the type and its name.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
 
         # Only a plain data variable carries the data label; every special-name
         # has a different label and is excluded here.
         if self.label != 'data':
-            return '', ''
+            return selection.of(empty), ''
 
         # An itanium data mangling encodes only the name, so a type-less
         # encoding has nothing to split and its text is the name alone.
         encoded = self.encoded
         if encoded and not mangled.type(encoded):
-            return '', self.qualified
+            return selection.of(empty), self.qualified
 
         # A variable typed as a pointer or reference to a function buries its
         # name in the declarator, so prefer that structural split when it fits.
         buried = self.__buried_declaration()
         if buried:
-            return buried
+            type, name = buried
+            branch = unmangled.branch((0, len(type)), 'type', type, ())
+            return selection.of(branch), name
 
         # Otherwise split the demangled declaration into its type and name, then
         # trim any member access and storage specifier that leaked into the type.
-        declaration = unmangled.declaration(*self.parsed)
-        type, name = map(self.__text__, declaration)
-        return self.__strip_specifiers(type), name
+        # Grab the spans for the type and name from the demangled declaration.
+        string, tree = parsed = self.parsed
+        (start, stop), name = unmangled.declaration(*parsed)
+
+        # Then use the range for the type to extract the text and strip any
+        # storage specifiers that leaked into the type.
+        text = self.__text__((start, stop))
+        stripped = self.__strip_specifiers(text)
+
+        # The stripped type is a suffix of the declaration-type range. So, we
+        # recover the range and decompose it into a selection with children.
+        left, right = stop - len(stripped), stop
+        value, node = unmangled._type_(string, tree, (left, right)) if stripped else ('', ())
+        branch = unmangled.branch((left, right), 'type', stripped, node.children if node else node)
+        return selection.of(branch, mangled.type(self.encoded)), self.__text__(name)
 
     def __strip_specifiers(self, text):
         '''Return the specified `text` with any leading member access specifier and storage specifier removed.'''
@@ -18320,22 +18361,26 @@ class symbol(common):
     @property
     def rtti(self):
         '''Return the described type of an RTTI record for the current symbol.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
+        # Extract the RTTI subtype and reference from the encoded symbol.
         verdict = mangled.rtti(self.encoded)
         if not verdict:
-            return ''
+            return selection.of(empty)
 
         # A Microsoft type-descriptor names its type in the declaration. Every
         # other subtype and itanium typeinfo names its owning type as the host.
         domain, token = verdict.locator if verdict.locator else ('', '')
         if self.scheme == 'microsoft' and domain == 'type':
-            host, name = unmangled.declaration(*self.parsed)
+            kind, (_, branch) = 'declaration-type', unmangled._declaration_(*self.parsed)
         else:
-            host = unmangled.host(*self.parsed)
+            kind, (_, branch) = 'host-type', unmangled._host_(*self.parsed)
 
-        # Verify the range is valid and then return the corresponding text.
-        if host and operator.lt(*host):
-            return self.__text__(host)
-        return ''
+        # The child is present exactly when the range is valid, so return it.
+        children = [child for child in branch.children if child.kind == kind]
+        if children:
+            return selection.of(children[0])
+        return selection.of(empty)
 
     def rtti_reference(self):
         '''Return a reference for the mangled RTTI verdict of the data for the current symbol.'''
@@ -18458,18 +18503,28 @@ class function(common):
     @property
     def result(self):
         '''Return the result type of the current function prototype.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
         if self.__thunk():
-            return ''
+            return selection.of(empty)
 
         # A buried declarator supplies the result from the structural split.
         buried = self.__buried_prototype()
         if buried:
-            result_text, parameter_texts = buried
-            return result_text
+            result, parameters = buried
+            branch = unmangled.branch((0, len(result)), 'type', result, ())
+            return selection.of(branch)
 
-        # Otherwise the result comes from the demangled prototype text.
-        result = unmangled.result(*self.parsed)
-        return self.__text__(result)
+        # Otherwise the result comes from the demangled prototype.
+        _, branch = unmangled._prototype_(*self.parsed)
+        results = [child for child in branch.children if child.kind == 'result']
+        if results:
+            return selection.of(results[0], mangled.result(self.encoded))
+
+        # A prototype with no result (a structor or conversion) yields none.
+        (string, _), (left, right) = self.parsed, unmangled.result(*self.parsed)
+        branch = unmangled.branch((left, right), 'type', string[left : right], ())
+        return selection.of(branch)
 
     @property
     def convention(self):
@@ -18496,12 +18551,17 @@ class function(common):
         # A buried declarator supplies the parameters from the split.
         buried = self.__buried_prototype()
         if buried:
-            result_text, parameter_texts = buried
-            return parameter_texts
+            result, parameters = buried
+            iterable = (unmangled.branch((0, len(parameter)), 'type', parameter, ()) for parameter in parameters)
+            return [selection.of(branch) for branch in iterable]
 
         # Otherwise the parameters come from the demangled prototype text.
-        parameters = unmangled.parameters(*self.parsed)
-        return self.__texts__(parameters)
+        _, branch = unmangled._prototype_(*self.parsed)
+        parameters = [child for child in branch.children if child.kind == 'parameter']
+        encoded = mangled.parameters(self.encoded)
+        aligned = encoded if len(encoded) == len(parameters) else []
+        iterable = ((index, parameter, aligned[index] if 0 <= index < len(aligned) else ()) for index, parameter in enumerate(parameters))
+        return [selection.of(parameter, align) for index, parameter, align in iterable]
 
     @property
     def qualifiers(self):
@@ -18539,11 +18599,22 @@ class function(common):
     @property
     def target(self):
         '''Return the target type of a conversion operator.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
         kind, decoded_spelling = name.operator(self.encoded or self.string)
-        if kind == 'cast':
-            cast = unmangled.cast(*self.parsed)
-            return self.__text__(cast)
-        return ''
+        if kind != 'cast':
+            return selection.of(empty)
+
+        # The conversion target is a type at the cast range, so decompose it
+        # there and wrap it with the exact range text as a selection.
+        left, right = unmangled.cast(*self.parsed)
+        if left < right:
+            value, node = unmangled._type_(*itertools.chain(self.parsed, [(left, right)]))
+        else:
+            value, node = '', ()
+        (string, _), children = self.parsed, node.children if node else ()
+        branch = unmangled.branch((left, right), 'type', string[left : right], children)
+        return selection.of(branch)
 
     def target_reference(self):
         '''Return the conversion target type as a ``mangled.reference`` record.'''
