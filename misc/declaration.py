@@ -20,13 +20,33 @@ if hasattr(ida, 'demangle_name'):
     ida.demangle_name.argtypes = ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32, ctypes.c_int
 
 @utils.string.decorate_arguments('string')
-def demangle(string):
-    '''Given a mangled C++ `string`, demangle it back into a human-readable symbol.'''
-    if idaapi.__version__ < 7.0:
-        res = idaapi.demangle_name(utils.string.to(string), idaapi.cvar.inf.long_demnames)
+def demangle(string='', *flags):
+    '''Return the typed declaration for the specified mangled or demangled `string` rendered with the given `flags`.'''
+    if isinstance(string, internal.types.integer):
+        ea, encoded = string, internal.interface.name.get(string) or ''
     else:
-        res = idaapi.demangle_name(utils.string.to(string), idaapi.cvar.inf.long_demnames, idaapi.DQT_FULL)
-    return string if res is None else utils.string.of(res)
+        ea, encoded = idaapi.BADADDR, string
+
+    # First we need to figure out the encoding. If it is "unknown", then we need
+    # to probe and categorize it to figure out the right class to instantiate.
+    scheme = name.scheme(encoded)
+    if scheme == 'unknown':
+        probe = common(string, *flags)
+        scheme, ms_cls, label = probe.category()
+        if ms_cls == idaapi.FF_CODE:
+            return function(string, *flags)
+        elif ms_cls == idaapi.FF_DATA:
+            return symbol(string, *flags)
+        return probe
+
+    # Otherwise we can just classify the encoded string and use the class to
+    # figure out which of the classes we need to instantiate to decode it.
+    scheme, ms_cls, label = mangled.classify(ea, encoded)
+    if ms_cls == idaapi.FF_CODE:
+        return function(encoded, *flags)
+    elif ms_cls == idaapi.FF_DATA:
+        return symbol(encoded, *flags)
+    return common(encoded, *flags)
 
 def mangledQ(string):
     '''Return true if the provided `string` has been mangled.'''
