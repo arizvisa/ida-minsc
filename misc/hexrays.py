@@ -9558,6 +9558,169 @@ class ctree(object):
         return
 
     @classmethod
+    def requires(cls, func, *criteria):
+        '''Return the indices for the statements from the decompiled function specified by `func` that compute the given `criteria`.'''
+        cfunc = function(func)
+        discarded = cfunc.get_pseudocode()
+        mba, intervals = cfunc.mba, function.intervals(cfunc)
+
+        # Figure out what the caller has given us as their criteria.
+        [selection] = criteria if criteria else [()]
+        if isinstance(selection, (ida_hexrays_types.citem_t, interface.register_t, interface.location_t, interface.bounds_t, types.string, ida_hexrays_types.hexrays_func_types, ida_hexrays_types.hexrays_varloc_types)):
+            criteria = [selection]
+        elif isinstance(selection, (types.unordered, types.dictionary)):
+            criteria = [item for item in selection]
+        else:
+            criteria = selection
+
+        # Iterate through the criteria we were given and figure things out.
+        indices = {item for item in []}
+        for criterion in criteria:
+            if isinstance(criterion, (types.integer, ida_hexrays_types.vdui_t)):
+                selected = [criterion]
+            elif isinstance(criterion, ida_hexrays_types.hexrays_func_types):
+                ea = function.address(criterion)
+                iterable = (cfunc.treeitems[index] for index in range(cfunc.treeitems.size()))
+                iterable = (candidate for candidate in iterable if candidate.op == ida_hexrays.cot_call)
+                iterable = (candidate for candidate in iterable if candidate.cexpr.x.op == ida_hexrays.cot_obj)
+                selected = [candidate for candidate in iterable if candidate.cexpr.x.obj_ea == ea]
+            else:
+                selected = [criterion]
+
+            # Now we iterate through the selection and gather the locators.
+            for chosen in selected:
+                reference = cfunc.treeitems[chosen] if isinstance(chosen, types.integer) else chosen
+                if isinstance(reference, ida_hexrays_types.citem_t) and reference.op == ida_hexrays.cot_call:
+                    iterable = (cfunc.treeitems[index] for index in cls.down(cfunc, reference.index))
+                    iterable = (descendant for descendant in iterable if descendant.op == ida_hexrays.cot_var)
+                    locators = [variable.get_locator(descendant) for descendant in iterable]
+                elif isinstance(reference, ida_hexrays_types.citem_t) and reference.op == ida_hexrays.cot_var:
+                    locators = [variable.get_locator(reference)]
+                elif isinstance(reference, ida_hexrays_types.citem_t):
+                    raise exceptions.InvalidParameterError(u"{:s}.requires({:#x}, ...) : Unable to slice the ctree item of type ({:d}) because conditions and stores are not supported.".format('.'.join([__name__, cls.__name__]), function.address(cfunc), reference.op))
+                elif isinstance(chosen, interface.register_t):
+                    iterable = (mba.vars[index] for index in range(mba.vars.size()))
+                    iterable = (lvar for lvar in iterable if lvar.location.is_reg1())
+                    iterable = (lvar for lvar in iterable if lvar.location.reg1() == chosen.id)
+                    locators = [variable.get_locator(lvar) for lvar in iterable]
+                elif isinstance(chosen, interface.location_t):
+                    offset, size = chosen
+                    iterable = (mba.vars[index] for index in range(mba.vars.size()))
+                    iterable = (lvar for lvar in iterable if lvar.location.is_stkoff())
+                    iterable = (lvar for lvar in iterable if lvar.location.stkoff() == offset)
+                    locators = [variable.get_locator(lvar) for lvar in iterable]
+                elif isinstance(chosen, interface.bounds_t):
+                    locators = [chosen]
+                elif isinstance(chosen, ida_hexrays_types.hexrays_varloc_types):
+                    locators = [variable.get_locator(chosen)]
+                elif isinstance(chosen, types.string):
+                    locators = [variables.by_string(cfunc, chosen)]
+                else:
+                    raise exceptions.InvalidParameterError(u"{:s}.requires({:#x}, {!r}) : Unable to slice the specified item due to its type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), function.address(cfunc), chosen, chosen.__class__))
+
+                # Then we iterate through the locators looking for tree indices.
+                for locator in locators:
+                    blocks = snippet.slice.requires(mba, locator)
+                    selection = processors.hexrays.chain.requires(mba, blocks, locator)
+                    for serial, instructions in selection.items():
+                        for minsn in instructions:
+                            if minsn.ea != idaapi.BADADDR:
+                                indices |= {index for (left, right), index in intervals if left <= minsn.ea < right}
+                            continue
+                        continue
+                    continue
+                continue
+            continue
+        return sorted(indices)
+
+    @classmethod
+    def affects(cls, func, *criteria):
+        '''Return the indices for the statements from the decompiled function specified by `func` that are affected by the given `criteria`.'''
+        cfunc = function(func)
+        discarded = cfunc.get_pseudocode()
+        mba, intervals = cfunc.mba, function.intervals(cfunc)
+
+        # Figure out what the caller has given us as their criteria.
+        [selection] = criteria if criteria else [()]
+        if isinstance(selection, (ida_hexrays_types.citem_t, interface.register_t, interface.location_t, interface.bounds_t, types.string, ida_hexrays_types.hexrays_func_types, ida_hexrays_types.hexrays_varloc_types)):
+            criteria = [selection]
+        elif isinstance(selection, (types.unordered, types.dictionary)):
+            criteria = [item for item in selection]
+        else:
+            criteria = selection
+
+        # Iterate through the criteria we were given and figure things out.
+        indices = {item for item in []}
+        for criterion in criteria:
+            if isinstance(criterion, (types.integer, ida_hexrays_types.vdui_t)):
+                selected = [criterion]
+            elif isinstance(criterion, ida_hexrays_types.hexrays_func_types):
+                ea = function.address(criterion)
+                iterable = (cfunc.treeitems[index] for index in range(cfunc.treeitems.size()))
+                iterable = (candidate for candidate in iterable if candidate.op == ida_hexrays.cot_call)
+                iterable = (candidate for candidate in iterable if candidate.cexpr.x.op == ida_hexrays.cot_obj)
+                selected = [candidate for candidate in iterable if candidate.cexpr.x.obj_ea == ea]
+            else:
+                selected = [criterion]
+
+            # Now we iterate through the selection and gather the locators.
+            for chosen in selected:
+                reference = cfunc.treeitems[chosen] if isinstance(chosen, types.integer) else chosen
+                if isinstance(reference, ida_hexrays_types.citem_t) and reference.op == ida_hexrays.cot_call:
+                    candidates = []
+                    for ancestor in cls.up(cfunc, reference.index):
+                        if cfunc.treeitems[ancestor].op == ida_hexrays.cot_asg:
+                            lhs = cfunc.treeitems[ancestor].cexpr.x
+                            candidates = [variable.get_locator(lhs)] if lhs.op == ida_hexrays.cot_var else []
+                            break
+                        continue
+                    locators = candidates
+                elif isinstance(reference, ida_hexrays_types.citem_t) and reference.op == ida_hexrays.cot_var:
+                    locators = [variable.get_locator(reference)]
+                elif isinstance(reference, ida_hexrays_types.citem_t):
+                    raise exceptions.InvalidParameterError(u"{:s}.affects({:#x}, ...) : Unable to slice the ctree item of type ({:d}) because conditions and stores are not supported.".format('.'.join([__name__, cls.__name__]), function.address(cfunc), reference.op))
+                elif isinstance(chosen, interface.register_t):
+                    iterable = (mba.vars[index] for index in range(mba.vars.size()))
+                    iterable = (lvar for lvar in iterable if lvar.location.is_reg1())
+                    iterable = (lvar for lvar in iterable if lvar.location.reg1() == chosen.id)
+                    locators = [variable.get_locator(lvar) for lvar in iterable]
+                elif isinstance(chosen, interface.location_t):
+                    offset, size = chosen
+                    iterable = (mba.vars[index] for index in range(mba.vars.size()))
+                    iterable = (lvar for lvar in iterable if lvar.location.is_stkoff())
+                    iterable = (lvar for lvar in iterable if lvar.location.stkoff() == offset)
+                    locators = [variable.get_locator(lvar) for lvar in iterable]
+                elif isinstance(chosen, interface.bounds_t):
+                    locators = [chosen]
+                elif isinstance(chosen, ida_hexrays_types.hexrays_varloc_types):
+                    locators = [variable.get_locator(chosen)]
+                elif isinstance(chosen, types.string):
+                    locators = [variables.by_string(cfunc, chosen)]
+                else:
+                    raise exceptions.InvalidParameterError(u"{:s}.affects({:#x}, {!r}) : Unable to slice the specified item due to its type ({!s}) being unsupported.".format('.'.join([__name__, cls.__name__]), function.address(cfunc), chosen, chosen.__class__))
+
+                # Then we iterate through the locators looking for tree indices.
+                for locator in locators:
+                    blocks = snippet.slice.affects(mba, locator)
+                    selection = processors.hexrays.chain.affects(mba, blocks, locator)
+                    for serial, instructions in selection.items():
+                        for minsn in instructions:
+                            if minsn.ea != idaapi.BADADDR:
+                                indices |= {index for (left, right), index in intervals if left <= minsn.ea < right}
+                            continue
+                        continue
+                    continue
+                continue
+            continue
+        return sorted(indices)
+
+    @classmethod
+    def connects(cls, func, source, sink):
+        '''Return the sorted treeitems indices of the statements of the decompiled function `func` on the dataflow path between the `source` and `sink` items.'''
+        affected = {index for index in cls.affects(func, source)}
+        return sorted(index for index in cls.requires(func, sink) if index in affected)
+
+    @classmethod
     def repr(cls, *args):
         '''Return the canonical string representation for the specified CTREE item.'''
         func, item = itertools.chain([None] if len(args) < 2 else [], args)
