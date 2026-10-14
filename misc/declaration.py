@@ -18577,3 +18577,368 @@ class function(common):
     def signature_references(self):
         '''Return the local-scope references within the signature, the result and parameter types.'''
         return mangled.signature_references(self.encoded)
+
+class selection(str):
+    """
+    This class is the base of the navigable form of a single position within a
+    declaration -- a type, a qualified name, or one of their components. Its
+    value is the demangled text at that position, so it behaves as that text for
+    every string operation and for equality (two positions are equal exactly
+    when they render the same type), while also exposing the structure beneath
+    it.
+
+    Each navigation kind descends from this base as its own class that exposes
+    only the components meaningful for it: a `pointer` or `reference` refers to a
+    `target`, an `array` has an `element`, a `function_pointer` has a `result`
+    and `parameters`, and a `typename` has a `tag`, `arguments`, and a `name`.
+    Construct one through the `of` factory, which selects the class matching the
+    neutral kind of the branch. Resolving `reference` returns a standalone
+    declaration of the position so it can be queried on its own.
+    """
+
+    __type_kinds = frozenset({'pointer', 'reference', 'array', 'function-pointer', 'type'})
+    __role_kinds = frozenset({'pointer-target', 'result', 'parameter', 'template-argument', 'declaration-type', 'host-type', 'array-element'})
+    __indirection_kinds = frozenset({'pointer', 'pointer-target', 'reference', 'array', 'array-element', 'result', 'function-pointer'})
+
+    def __new__(cls, branch, mangled=None, *resolver):
+        '''Wrap the navigable `branch`, and the matching `mangled` branch when available, as the demangled text at its position that `resolver` can resolve.'''
+        self = str.__new__(cls, branch.value)
+        self.__branch__, self.__mangled__ = branch, mangled
+        if resolver:
+            [res] = resolver
+        else:
+            res = ()
+        self.__resolver__ = res
+        return self
+
+    @staticmethod
+    def __derive_kind(branch):
+        '''Return the kind of type implied by the components of the specified `branch`.'''
+        children = [(child.kind, child.value) for child in branch.children]
+        kinds = {kind for kind, value in children}
+        glyphs = {value for kind, value in children if kind == 'decoration'}
+        if kinds & {'array-element', 'dimension'}:
+            return 'array'
+        elif 'result' in kinds:
+            return 'function-pointer'
+        elif glyphs & {'&', '&&'}:
+            return 'reference'
+        elif glyphs & {'*'}:
+            return 'pointer'
+        return 'type'
+
+    @classmethod
+    def __kind_of(cls, branch):
+        '''Return the neutral kind for the specified `branch`.'''
+        kind = branch.kind
+        if kind in cls.__type_kinds:
+            if kind == 'type' and any(child.kind in cls.__indirection_kinds for child in branch.children):
+                return cls.__derive_kind(branch)
+            return kind
+        elif kind in cls.__role_kinds:
+            return cls.__derive_kind(branch)
+        return kind
+
+    @classmethod
+    def of(cls, branch, mangled=None, *resolver):
+        '''Return the selection of the class matching the neutral kind for the specified `branch`.'''
+        classes = {
+            'pointer': pointer,
+            'reference': reference,
+            'array': array,
+            'function-pointer': function_pointer,
+            'name-component': name_component
+        }
+        selected = classes.get(cls.__kind_of(branch), typename)
+        return selected(branch, mangled, *resolver)
+
+    @property
+    def kind(self):
+        '''Return the neutral kind of the current position.'''
+        return self.__kind_of(self.__branch__)
+
+    @property
+    def range(self):
+        '''Return the range spanned by the current position within its declaration.'''
+        return self.__branch__.range
+
+    @property
+    def encoded(self):
+        '''Return the raw encoded segment at the current position.'''
+        if self.__mangled__:
+            return self.__mangled__.value
+        return ''
+
+    @property
+    def children(self):
+        '''Return every immediate component of the current position as a navigable selection.'''
+        children = (child for child in self.__branch__.children)
+        return tuple(map(selection.of, children))
+
+    def reference(self):
+        '''Resolve the current position to a standalone declaration or the integer constant it represents.'''
+        if self.__resolver__:
+            return self.__resolver__(self)
+        elif self:
+            return demangle("{!s}".format(self))
+        return ()
+
+class indirection(selection):
+    """
+    This class is the navigable form of a pointer or a reference. It refers to
+    an inner type reached through `target`, and carries the cv-qualifiers
+    attached at this level through `qualifiers`; the pointer or reference glyph
+    is reflected in the kind rather than repeated among those qualifiers.
+    """
+    __inner_kinds = frozenset({'pointer-target', 'pointer', 'reference', 'type', 'array', 'function-pointer'})
+
+    @property
+    def target(self):
+        '''Return the target type that is referred to by the current pointer.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind in self.__inner_kinds)
+        inner = [child for child in filtered]
+        if inner:
+            return selection.of(inner[0])
+        return ()
+
+    @property
+    def qualifiers(self):
+        '''Return the cv-qualifiers for the current pointer or reference as a list.'''
+        decorations, glyphs = {'decoration', 'qualifier'}, {'*', '&', '&&'}
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        values = (value for kind, value in children if kind in decorations and value not in glyphs)
+        return [value for value in values]
+
+class pointer(indirection):
+    '''This class is the navigable form of a pointer type, whose `target` is the type that it points to.'''
+
+class reference(indirection):
+    '''This class is the navigable form of a reference type, whose `target` is the type that it refers to.'''
+
+class array(selection):
+    """
+    This class is the navigable form of an array type. Its `element` is the type
+    of each item it contains, and its `dimensions` are the bounds declared for
+    it.
+    """
+    @property
+    def element(self):
+        '''Return the type for the element declared by this array.'''
+        inner = [child for child in self.__branch__.children if child.kind == 'array-element']
+        return selection.of(inner[0]) if inner else ()
+
+    @property
+    def dimensions(self):
+        '''Return the declared bounds of this array as a list for each of its dimensions.'''
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        filtered = (value for kind, value in children if kind == 'dimension')
+        return [value for value in filtered]
+
+    @property
+    def qualifiers(self):
+        '''Return the cv-qualifiers attached to this array as a list.'''
+        decorations, glyphs = {'decoration', 'qualifier'}, {'*', '&', '&&'}
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        filtered = (value for kind, value in children if kind in decorations and value not in glyphs)
+        return [value for value in filtered]
+
+class function_pointer(selection):
+    """
+    This class is the navigable form of a pointer to a function. Its `result` is
+    the type the function returns, its `parameters` are the types it accepts,
+    its `convention` is the calling convention it uses, and its `qualifiers` are
+    the cv and reference qualifiers attached to it.
+    """
+    @property
+    def result(self):
+        '''Return the type of the result for this function pointer.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind == 'result')
+        inner = [child for child in filtered]
+        if inner:
+            return selection.of(inner[0])
+        return ()
+
+    @property
+    def parameters(self):
+        '''Return the parameter types of this function pointer as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind == 'parameter')
+        return [selected for selected in map(selection.of, filtered)]
+
+    @property
+    def convention(self):
+        '''Return the calling convention of this function pointer as a string.'''
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        values = (value for kind, value in children if kind == 'convention')
+        conventions = [value for value in values]
+        if conventions:
+            return conventions[-1]
+        return ''
+
+    @property
+    def qualifiers(self):
+        '''Return both the cv-qualifiers and reference qualifiers attached to this function pointer as a list.'''
+        glyphs = {'*'}
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        values = (value for kind, value in children if kind in {'decoration', 'qualifier'} and value not in glyphs)
+        return [value for value in values]
+
+    @property
+    def host(self):
+        '''Return the class that is responsible for hosting the current function pointer.'''
+        iterable = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in iterable if kind == 'name')
+        names = [child for child in filtered]
+        if not names:
+            return ()
+
+        # a pointer-to-member function declares its owning class with a "::"
+        # suffix, so to return the host we need to strip away that crap.
+        declarator = names[-1]
+        text = declarator.value.rstrip()
+        if text.endswith('::'):
+            stripped = text[:-2].rstrip()
+            left, _ = declarator.range
+            range = left, left + len(stripped)
+            return selection.of(declarator._replace(range=range, value=stripped))
+        return ()
+
+class typename(selection):
+    """
+    This class is the navigable form of a named or leaf type. Its `tag` is the
+    elaborated specifier (class, struct, union, or enum) when one leads it, its
+    `arguments` are the template arguments applied to it, and its `name` is the
+    type's own name text.
+    """
+    __tag_pattern = re.compile(r'\s*(class|struct|union|enum)\b')
+    __argument_kinds = frozenset({'template-argument', 'template-arg'})
+
+    @property
+    def tag(self):
+        '''Return the elaborated specifier for the current type.'''
+        matched = self.__tag_pattern.match(self)
+        return matched.group(1) if matched else ''
+
+    @property
+    def arguments(self):
+        '''Return the template arguments applied to the current type as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind in self.__argument_kinds)
+
+        # the template of a name component hands its resolver to its own
+        # arguments, so that an integer argument resolves to its constant.
+        direct = [child for child in filtered]
+        if direct:
+            resolver = [self.__resolver__] if self.__resolver__ and self.__branch__.kind == 'template' else []
+            return [selection.of(child, None, *resolver) for child in direct]
+
+        # a named type nests its template arguments under the last component of
+        # its qualified name, so descend into that component when present.
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind == 'name')
+        names = [child for child in filtered]
+        if names:
+            children = ((child.kind, child) for child in names[-1].children)
+            iterable = (child for kind, child in children if kind == 'name-component')
+        else:
+            iterable = []
+        components = [child for child in iterable]
+        source = components[-1].children if components else ()
+        return [selection.of(child) for child in source if child.kind in self.__argument_kinds]
+
+    @property
+    def name(self):
+        '''Return the name of the current type as a string.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind == 'name')
+        names = [child for child in filtered]
+        if names:
+            children = ((child.kind, child.value) for child in self.__branch__.children)
+            values = (value for kind, value in children if kind == 'keyword' and value in {'unsigned', 'signed'})
+            sign = next(values, '')
+            base = names[-1].value
+            return '{:s} {:s}'.format(sign, base) if sign else base
+        return "{!s}".format(self)
+
+    @property
+    def qualifiers(self):
+        '''Return the cv-qualifiers associated with the current type as a list.'''
+        decorations, glyphs = {'decoration', 'qualifier'}, {'*', '&', '&&'}
+        children = ((child.kind, child.value) for child in self.__branch__.children)
+        values = (value for kind, value in children if kind in decorations and value not in glyphs)
+        return [value for value in values]
+
+    @property
+    def components(self):
+        '''Return the components of the qualified name for the current type as a list.'''
+        names = [child for child in self.__branch__.children if child.kind == 'name']
+        source = names[-1].children if names else self.__branch__.children
+        children = ((child.kind, child) for child in source)
+        filtered = (child for kind, child in children if kind == 'name-component')
+        return [selected for selected in map(selection.of, filtered)]
+
+class name_component(selection):
+    """
+    This class is the navigable form of a single ``::``-delimited component of a
+    qualified name. Its `name` is the component's own identifier without any
+    template arguments, and its `arguments` are the template arguments applied
+    to this component in particular.
+    """
+    __argument_kinds = frozenset({'template-argument', 'template-arg'})
+
+    @property
+    def arguments(self):
+        '''Return the template arguments applied to this component as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind in self.__argument_kinds)
+        return [selected for selected in map(selection.of, filtered)]
+
+    @property
+    def name(self):
+        '''Return the identifier of this component without its template arguments.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind in self.__argument_kinds)
+        arguments = [child for child in filtered]
+        if arguments:
+            base, sep, rest = "{!s}".format(self).partition('<')
+            return base.rstrip()
+        return "{!s}".format(self)
+
+    @property
+    def parameters(self):
+        '''Return the parameters of this component as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        filtered = (child for kind, child in children if kind == 'parameter')
+        return [selected for selected in map(selection.of, filtered)]
+
+class integer(str):
+    """
+    This class is the navigable form of an integer constant that was passed as a
+    template argument within a mangled name. Its value is the constant as it is
+    written without a cast, which is the value with the suffix that spells its
+    type when it has one, so it behaves as that text. It also exposes the value,
+    the type that the constant is cast to, and the constant with its C cast.
+    """
+
+    def __new__(cls, value, kind):
+        '''Return the integer `value` whose type is the selection `kind`, or an empty string when it has no type.'''
+        self = str.__new__(cls, mangled.itanium.integer(kind, value))
+        self.__value__, self.__kind__ = value, kind
+        return self
+
+    @property
+    def value(self):
+        '''Return the value of the constant as an integer.'''
+        return self.__value__
+
+    @property
+    def target(self):
+        '''Return the type that the constant is cast to as a navigable selection, or an empty tuple when it has none.'''
+        return self.__kind__ if self.__kind__ else ()
+
+    @property
+    def cast(self):
+        '''Return the integer constant casted or suffixed with its held type applied.'''
+        return mangled.itanium.integer(self.__kind__, self.__value__, True)
