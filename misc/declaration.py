@@ -21202,3 +21202,944 @@ class unmangled(object):
         if isinstance(payload, (bytes, bytearray)):
             return payload.decode(codepage)
         return payload
+
+class common(object):
+    """
+    This class represents the declaration of a symbol and is the class that the
+    ``declaration.symbol``, ``declaration.function``, and ``declaration.thunk``
+    classes are built upon. It can be given either a mangled symbol or an
+    already-demangled declaration, and presents a single interface for asking
+    information about the symbol. This includes the name that it declares, the
+    namespace it belongs to, the scheme it was mangled with, and the structural
+    details that apply to it.
+
+    In the class, a mangled symbol is treated as authoritative. Most information
+    and text structure is extracted from the mangled name with the readable text
+    being extracted from the unmangled name. A name that matches no known
+    mangling scheme is assumed to have been already demangled and is described
+    by that text alone. In either case the qualified name is presented as its
+    individual components, each pairing a bare name with the template that was
+    applied to it.
+
+    The flags used to render a mangled symbol may be customized by passing
+    `flags` when constructing the instance. By default the verbose declaration
+    form is requested so that the calling convention, result, keywords, and
+    access specifier that the terse form discards are preserved.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    # Request the verbose full-declaration flags, which keep the convention,
+    # result, keywords, and access that the default lossy set would drop.
+    __flags_default = True
+
+    def __init__(self, string='', flags=None):
+        '''Hold the mangled or demangled `string` with the demangler `flags`.'''
+        self.__flags__ = self.__flags_default if flags is None else flags
+
+        # A string that matches a scheme is itself the encoding, while one that
+        # matches none is already demangled text that carries no encoding.
+        self.__encoded__ = '' if name.scheme(string) == 'unknown' else string
+
+        # Demangle the encoding once, degrading to the raw encoding when
+        # the demangler yields nothing. Demangled input is kept as it arrived.
+        if self.encoded:
+            demangled = name.demangle(self.__encoded__, self.__flags__)
+            self.__string__ = demangled or self.__encoded__
+        else:
+            self.__string__ = string or ''
+
+        # The parse tree and the resolved name source are both cached lazily on
+        # their first access rather than computed here.
+        self.__parsed__ = None
+        self.__name_cache__ = None
+
+        # A demangled-only child such as an enclosing scope inherits its scheme
+        # from the parent, since its text alone cannot reveal one.
+        self.__inherited_scheme = ''
+
+    @property
+    def encoded(self):
+        '''Return the raw mangled encoding of the symbol.'''
+        return self.__encoded__
+
+    @property
+    def string(self):
+        '''Return the demangled declaration text.'''
+        return self.__string__
+
+    @property
+    def flags(self):
+        '''Return the demangler flags used to render the string.'''
+        return self.__flags__
+
+    @property
+    def scheme(self):
+        '''Return the mangling scheme for the encoding.'''
+        scheme = name.scheme(self.encoded or self.string)
+        if scheme == 'unknown':
+            return self.__inherited_scheme or scheme
+        return scheme
+
+    @property
+    def parsed(self):
+        '''Return the cached pair of the string and the token tree parsed from it.'''
+        if not self.__parsed__:
+            self.__parsed__ = name.parse(self.string)
+        return self.__parsed__
+
+    def __name_source(self):
+        '''Return the cached string and tree pair the name family is parsed from.'''
+        if not self.__name_cache__:
+            self.__name_cache__ = self.__resolve_name_source()
+        return self.__name_cache__
+
+    def __resolve_name_source(self):
+        '''Return the string and tree the name family is actually parsed from.'''
+        string, tree = self.parsed
+        if not self.encoded:
+            return string, tree
+
+        # A verbose thunk prototype injects an adjustor or vtordisp annotation
+        # into the name. So, we prefer the name-only demangle which omits it.
+        if self.__adjustment__():
+            thunkonly = name.demangle(self.encoded)
+            if thunkonly and name.scheme(thunkonly) == 'unknown':
+                return name.parse(thunkonly)
+            return string, tree
+
+        # A name that is buried in a declarator is read through it, so only a
+        # failed demangle that left a recognised scheme is unusable for this.
+        elif name.scheme(string) == 'unknown':
+            return string, tree
+
+        # A name-only demangle can succeed where the declaration's has failed,
+        # so reparse with it only when it is itself some demangled text.
+        nameonly = name.demangle(self.encoded)
+        if nameonly and name.scheme(nameonly) == 'unknown':
+            return name.parse(nameonly)
+        return string, tree
+
+    def __text__(self, range=()):
+        '''Return the slice of the current string for the given `range`.'''
+        left, right = range if isinstance(range, tuple) and range else (0, len(self.string))
+        return self.string[left : right]
+
+    def __texts__(self, spans):
+        '''Return the slices of the current string from the given `spans`.'''
+        return [self.string[left : right] for left, right in spans]
+
+    def __adjustment__(self):
+        '''Return the thunk adjustment verdict for the encoding.'''
+        return mangled.thunk_adjustment(self.encoded)
+
+    def __guided(self, detect, locate):
+        '''Return the range `locate` selects from the parsed text steered by what `detect` reads from the encoding.'''
+        string, tree = self.parsed
+        if self.encoded:
+            return locate(string, tree, detect(self.encoded))
+        return locate(string, tree, None)
+
+    def category(self):
+        '''Return the scheme, item flavor, and label, from the encoding classifier when there is a detected encoding.'''
+        if self.encoded:
+            return mangled.classify(idaapi.BADADDR, self.encoded)
+        return self.__text_category()
+
+    def __text_category(self):
+        '''Return the scheme, item flavor, and label of a demangled-only symbol, classified statelessly from its text.'''
+        kind, target = name.operator(self.string)
+
+        # Map a structor, operator, or conversion through the shared operator
+        # table to its slug, using the cast key when it reports no target.
+        if kind in {'constructor', 'destructor', 'operator', 'cast'}:
+            key = 'operator<cast>' if kind == 'cast' else target
+            slug = name.__operators__.get(key) or kind
+            return self.scheme, idaapi.FF_CODE, slug
+
+        # Any other declaration carrying a prototype is a function, and
+        # everything that remains is data.
+        elif unmangled.has_prototype(*self.parsed):
+            return self.scheme, idaapi.FF_CODE, 'function'
+        return self.scheme, idaapi.FF_DATA, 'data'
+
+    @property
+    def label(self):
+        '''Return the descriptive label of the current symbol.'''
+        scheme, flavor, label = self.category()
+        return label
+
+    @property
+    def tag(self):
+        '''Return the elaborated-type keyword the demangler renders for a class, struct, union, or enum.'''
+        return mangled.tag(self.encoded)
+
+    @property
+    def qualified(self):
+        '''Return the fully qualified name of the current symbol.'''
+        string, tree = self.__name_source()
+        left, right = unmangled.qualified(string, tree, (), self.scheme)
+        return string[left : right]
+
+    @property
+    def name(self):
+        '''Return the untemplated leaf name of the entity, the bare half of the innermost component.'''
+        components = self.__components()
+        if components:
+            bare, template = components[-1]
+            return bare
+        return ''
+
+    @property
+    def namespace(self):
+        '''Return a list of name components for the enclosing scope of the current symbol.'''
+        components = self.__components()
+        return [bare for bare, template in components[:-1]]
+
+    @property
+    def components(self):
+        '''Return a list of name and template pairs containing the name components for the qualified name of the current symbol.'''
+        return self.__components()
+
+    def __components(self, identifier=None):
+        '''Return a list of name and template pairs for the qualified name using the specified `identifier`.'''
+        string, tree = self.__name_source() if identifier is None else name.parse(identifier)
+        if identifier is None and name.scheme(string) in {'itanium', 'microsoft'}:
+            components = [((0, len(string)), (0, 0))]
+        else:
+            components, branch = unmangled._name_(string, tree, (), self.scheme)
+
+        # Each component splits into a bare name and the text of its template.
+        result = []
+        for component in components:
+            (start, point), (left, right) = component
+            result.append((string[start : point], string[left : right]))
+        return result
+
+    def __demangled__(self):
+        '''Return the string and tree of the current demangled declaration.'''
+        if name.scheme(self.string) == 'unknown':
+            return self.parsed
+        return name.parse('')
+
+    def scope_references(self):
+        '''Return a list of local-scope references within the name of the current symbol.'''
+        return mangled.locals(self.encoded)
+
+    def template_references(self):
+        '''Return a list of template-argument type and integer references in the name of the current symbol.'''
+        return mangled.template_references(self.encoded)
+
+    @property
+    def host(self):
+        '''Return a list of the name and template component pairs for the owning type of a special-name entity.'''
+
+        # Define a closure that honors the mangled verdict and locates the host
+        # entity within the same tree.
+        def locate(string, tree, verdict):
+            '''Return the host text located within `string` and `tree` when the mangled `verdict` confirms a host.'''
+            range, branch = unmangled._host_(string, tree, (), self.scheme) if verdict else ((), ())
+            types = [child for child in branch.children if child.kind == 'host-type'] if branch else []
+            if types and unmangled.declarator(types[0]).kind == 'named':
+                return self.__text__(range)
+            return ''
+
+        # The mangled host verdict steers whether the text selector runs.
+        span = self.__guided(mangled.host, locate)
+        if span:
+            return self.__components(span)
+        return []
+
+    def host_reference(self):
+        '''Return a reference to the host verdict of the current symbol.'''
+        return mangled.host(self.encoded)
+
+    @property
+    def guard(self):
+        '''Return a list of name and template component pairs for the entity protected by a guard or initializer from the current symbol.'''
+        if not self.encoded:
+            return []
+        elif not mangled.guard(self.encoded):
+            return []
+
+        # The mangled verdict confirms a guard, so locate the protected entity
+        # in the demangled text and split it into its components.
+        verdict = unmangled.guard(*self.parsed)
+        if not verdict:
+            return []
+
+        # The text verdict pairs the guard phrase with the entity's range.
+        marker, entity = verdict
+        span = self.__text__(entity)
+        if span:
+            return self.__components(span)
+        return []
+
+    def guard_reference(self):
+        '''Return a reference to the mangled guard from the current symbol.'''
+        return mangled.guard(self.encoded)
+
+    def anonymous_reference(self):
+        '''Return a reference to the outermost anonymous-namespace of the current symbol.'''
+        return mangled.anonymous(self.encoded)
+
+    @property
+    def access(self):
+        '''Return the member access specifier for the current symbol as either "public", "private", or "protected".'''
+        access = unmangled.access(*self.parsed)
+        text = self.__text__(access)
+        if text.endswith(':'):
+            return text[:-1]
+        return text
+
+    @property
+    def storage(self):
+        '''Return the member storage for the current symbol as either "static" or "virtual".'''
+        storage = unmangled.storage(*self.parsed)
+        return self.__text__(storage)
+
+    @property
+    def specifiers(self):
+        '''Return a list of the declaration specifiers for the current symbol.'''
+        specifiers = unmangled.specifiers(*self.parsed)
+        return self.__texts__(specifiers)
+
+    def substitution_references(self):
+        '''Return a list of the back-reference and substitution compression tokens of the encoding of the current symbol.'''
+        return mangled.substitution_references(self.encoded)
+
+    @property
+    def abi(self):
+        '''Return a tuple containing the ABI-tags applied to the name of the current symbol.'''
+        return tuple(mangled.abi_tags(self.encoded))
+
+    @property
+    def displacements(self):
+        '''Return a tuple containing the member, vbtable, and vtable displacements of the current symbol.'''
+        raw = tuple(mangled.displacements(self.encoded))
+
+        # a base-class descriptor carries the full member, virtual-base table,
+        # and virtual function-table triple ahead of its attributes flag. we
+        # discard the attributes since that's accessible via "rtti" anyways.
+        if self.scheme == 'microsoft' and len(raw) == 4:
+            mdisp, pdisp, vdisp, attributes = raw
+            return mdisp, pdisp, vdisp
+
+        # a construction-vtable carries only the subobject member displacement.
+        elif self.scheme == 'itanium' and len(raw) == 1:
+            offset, = raw
+            return offset, None, None
+        return ()
+
+    def reference(self, record, *identifier):
+        '''Return the reference specified by `record` recomposed into a demangled name with the given `identifier`.'''
+        [name] = identifier if identifier else ['variable']
+        target = self.__reference_instance(record, name)
+
+        # An integer literal resolves to the text of its constant, written
+        # without a cast in the type that its recomposed instance declares.
+        if isinstance(record, mangled.reference) and record.kind == 'literal' and record.args:
+            [value] = record.args
+            parameters = target.parameters if isinstance(target, function) else []
+            declared = target.type if isinstance(target, symbol) else ''
+            [kind] = parameters if len(parameters) == 1 else [declared]
+            return mangled.itanium.integer(kind, value)
+        return target
+
+    def __reference_instance(self, record, name):
+        '''Return the reference specified by `record` recomposed into a demangled name with the given `name`.'''
+        if not record:
+            return ()
+        elif self.scheme not in {'itanium', 'microsoft'}:
+            return ()
+
+        # The content of a string literal cannot be recomposed into any symbol.
+        recomposed = mangled.recompose(self.scheme, record, name)
+        if not recomposed:
+            return ()
+
+        # Now we can try to recompose back into a trifecta-class. We join the
+        # parts, and if there is nothing left then return an empty reference.
+        prefix, core, suffix, sample = recomposed
+        joined = ''.join([prefix, core, suffix])
+        if not joined:
+            return ()
+
+        # Use the joined string to classify it into one of the available
+        # classes, and then we can instantiate and return it to the caller.
+        _, flags, _ = mangled.classify(idaapi.BADADDR, joined)
+        if flags == idaapi.FF_CODE and mangled.thunk_adjustment(joined):
+            result = thunk(joined)
+        elif flags == idaapi.FF_CODE:
+            result = function(joined)
+        elif flags == idaapi.FF_DATA:
+            result = symbol(joined)
+        else:
+            result = common(joined)
+        return () if result.string == result.encoded else result
+
+    @property
+    def references(self):
+        '''Return a list of references for each resolvable reference the current symbol participates in.'''
+        empty = {record for record in []}
+        return self.__nested_references(empty)
+
+    def __exposed_references(self):
+        '''Return the reference-family records that are directly exposed by this symbol across its available accessors.'''
+        records = []
+
+        # The singular accessors each contribute at most one record, and the
+        # accessor names stay ordered so the references list is deterministic.
+        singulars = ['host_reference', 'guard_reference', 'anonymous_reference', 'rtti_reference', 'literal_reference', 'throwable_reference', 'target_reference']
+        for accessor in singulars:
+            Faccessor = getattr(self, accessor, None)
+            record = Faccessor() if callable(Faccessor) else ()
+
+            # If we got a record, then append it to our list.
+            if record:
+                records.append(record)
+            continue
+
+        # The plural accessors each contribute a list of records.
+        plurals = ['scope_references', 'template_references', 'signature_references']
+        for accessor in plurals:
+            produce = getattr(self, accessor, None)
+            if callable(produce):
+                records.extend(produce())
+            continue
+
+        # A thunk forwards to a target that the reference method materializes.
+        thunk = mangled.thunk_target(self.encoded)
+        if thunk:
+            records.append(thunk)
+
+        # Two accessors can expose the same record, such as a host and an rtti
+        # verdict for an itanium typeinfo. So, keep the first of each kind and
+        # locator while preserving order.
+        unique, seen = [], {record for record in []}
+        for record in records:
+            value = record.args if record.kind == 'literal' else ()
+            key = record.kind, record.locator, value
+            if key in seen:
+                continue
+            seen.add(key)
+            unique.append(record)
+        return unique
+
+    def __nested_references(self, seen):
+        '''Return the reference records of the current symbol along with those of each target materialized by each reference.'''
+        result = []
+        for record in self.__exposed_references():
+            result.append(record)
+            locator = record.locator
+            if locator and locator not in seen:
+                seen.add(locator)
+
+                # An integer resolves to the text of its constant, so walk the
+                # instance of the type that the constant is cast to instead.
+                target = self.__reference_instance(record, 'variable')
+                if target:
+                    references = target.__nested_references(seen)
+                    result.extend(references)
+                continue
+            continue
+        return result
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current unmangling and a list of the optional ones.'''
+        required = []
+        required.append(('scheme', self.scheme))
+        required.append(('label', self.label))
+        return required, []
+
+    def __undisplayed(self, displayed):
+        '''Return the current string without the specifiers in front that have already been `displayed` as a property.'''
+        string, tree = self.parsed
+        leading = unmangled.leading(string, tree)
+
+        # The marker in front of a thunk is displayed by the kind of the thunk.
+        markers = [(left, right) for left, right in leading if string[left : right] == '[thunk]:']
+        spans = {
+            'kind': markers,
+            'specifiers': [span for span in leading if span not in markers],
+            'access': [unmangled.access(string, tree)],
+            'storage': [unmangled.storage(string, tree)],
+        }
+
+        # Remove the spans from last to first, so that the ones remaining still
+        # refer to the correct part of the string after each one is removed.
+        iterable = itertools.chain(*(spans[key] for key in spans if key in displayed))
+        filtered = sorted(span for span in iterable if operator.lt(*span))
+        for left, right in filtered[::-1]:
+            string = ''.join([string[:left], string[right:].lstrip()])
+        return string
+
+    @classmethod
+    def __represent__(cls, instance, properties, string):
+        '''Return the representation of the `instance` as its class and the given `properties` followed by the specified `string`.'''
+        iterable = (u" {:s}={:s}".format(key, utils.string.repr(value)) for key, value in properties)
+        described = u"<class '{:s}'{:s}>".format(instance.__class__.__name__, u''.join(iterable))
+        return u"{:s} {!s}".format(described, string) if string else described
+
+    def __str__(self):
+        return self.__string__
+
+    def __repr__(self):
+        required, optional = self.__properties__()
+        iterable = itertools.chain(required, [(key, value) for key, value in optional if value])
+        properties = [key_value for key_value in iterable]
+        string = self.__undisplayed({key for key, _ in properties})
+        return self.__represent__(self, properties, string)
+
+    def __eq__(self, other):
+        if isinstance(other, common):
+            this = self.__encoded__, self.__flags__
+            that = other.__encoded__, other.__flags__
+            return this == that
+        return False
+
+    def __ne__(self, other):
+        return not self.__eq__(other)
+
+    def __hash__(self):
+        return hash((self.__encoded__, self.__flags__))
+
+class symbol(common):
+    """
+    This class represents the declaration of a symbol that names data, such as
+    a global or local variable, a run-time type descriptor, or a string
+    literal. On top of the characteristics shared by every declaration it
+    describes the type that the symbol was declared as, the record referred to
+    by a run-time type descriptor, and the contents of a string literal.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def type(self):
+        '''Return the type of the data for the current symbol.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
+        # The encoding decides whether the data has a type, whereas demangled
+        # text only has one when it is the declaration of a plain variable.
+        encoded = mangled.type(self.encoded) if self.encoded else ()
+        if self.encoded and not encoded:
+            return ''
+        elif not self.encoded and self.label != 'data':
+            return ''
+
+        # A failed demangle leaves the encoding as its text, which has no type.
+        elif self.encoded and name.scheme(self.string) != 'unknown':
+            return ''
+
+        # The access and storage specifiers precede the type without being any
+        # part of it, so the declaration begins after the last one of these.
+        string, tree = self.parsed
+        specifiers = [unmangled.access(string, tree), unmangled.storage(string, tree)] + unmangled.leading(string, tree)
+        point = max(right if left < right else 0 for left, right in specifiers)
+
+        # The declarator is decomposed around the name that it declares, which
+        # includes a buried one, so that the type is exactly what remains.
+        _, branch = unmangled._declaration_(string, tree, (point, len(string)), self.scheme)
+        types = [child for child in branch.children if child.kind == 'declaration-type']
+        if types:
+            declared = types[0]
+        else:
+            declared = empty
+        return declared.value
+
+    @property
+    def qualifiers(self):
+        '''Return a list of the leading cv-qualifiers of a data special-name for the type of the current symbol.'''
+        qualifiers = mangled.qualifiers(self.encoded)
+        return [qualifier for qualifier in qualifiers]
+
+    @property
+    def rtti(self):
+        '''Return the described type of an RTTI record for the current symbol.'''
+        verdict = mangled.rtti(self.encoded)
+        if not verdict:
+            return ''
+
+        # A Microsoft type-descriptor names its type in the declaration. Every
+        # other subtype and itanium typeinfo names its owning type as the host.
+        string, tree = self.parsed
+        domain, token = verdict.locator if verdict.locator else ('', '')
+        if self.scheme == 'microsoft' and domain == 'type':
+            kind, (_, branch) = 'declaration-type', unmangled._declaration_(string, tree, (), self.scheme)
+        else:
+            kind, (_, branch) = 'host-type', unmangled._host_(string, tree, (), self.scheme)
+
+        # The child is present exactly when the range is valid, so return it.
+        children = [child for child in branch.children if child.kind == kind]
+        if children:
+            return children[0].value
+        return ''
+
+    def rtti_reference(self):
+        '''Return a reference for the mangled RTTI verdict of the data for the current symbol.'''
+        return mangled.rtti(self.encoded)
+
+    @property
+    def literal(self):
+        '''Return the decoded string-literal content for the data of the current symbol.'''
+        decoded = mangled.literal(self.encoded)
+        if decoded:
+            domain, content = decoded.locator
+            return unmangled.literal(content)
+        return ''
+
+    def literal_reference(self):
+        '''Return a reference to the mangled literal verdict for the data of the current symbol.'''
+        return mangled.literal(self.encoded)
+
+    def throwable_reference(self):
+        '''Return a reference to the mangled throwable verdict for the data of the current symbol.'''
+        return mangled.throwable(self.encoded)
+
+    @property
+    def exceptions(self):
+        '''Return a list composed of the thrown or catchable types for the data of the current symbol.'''
+        record = self.throwable_reference()
+
+        # the throwable record locates the described type in the encoding, so
+        # recompose it into a carrier whose type is that described type.
+        if record:
+            target = self.reference(record)
+            if target and target.type:
+                return [target.type]
+            return []
+        return []
+
+    @property
+    def dimensions(self):
+        '''Return a list of the elements containing the array dimensions for the data of the current symbol.'''
+        string, tree = self.parsed
+        spans = [] if self.encoded else unmangled.array(string, tree, (), self.scheme)
+
+        # The demangled text of an array has each of its own bounds inside it.
+        if spans:
+            texts = self.__texts__(spans)
+            return [int(text) if text.isdigit() else Ellipsis for text in texts]
+
+        # The encoding decides what is declared, while the demangled text only
+        # has the declarator that the type of the data was decomposed into.
+        elif self.encoded:
+            position = mangled.declarator(self.encoded, mangled.type(self.encoded))
+        else:
+            text, layers = name.parse(self.type)
+            _, branch = unmangled._type_(text, layers, (), self.scheme)
+            position = unmangled.declarator(branch)
+
+        # An array that is global is encoded as a pointer to its element, so an
+        # array is found through any of the pointers and references to it.
+        while position and position.kind in {'pointer', 'reference', 'rvalue-reference'}:
+            position = position.target
+
+        # If we got a position of the right kind, then return the dimensions.
+        if position:
+            return [dimension for dimension in position.dimensions]
+        return []
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current symbol and a list of the optional ones.'''
+        required, optional = super(symbol, self).__properties__()
+        optional.append(('specifiers', self.specifiers))
+        optional.append(('access', self.access))
+        optional.append(('storage', self.storage))
+
+        # Add any displacements to the list of optional fields.
+        optional.append(('displacements', self.displacements))
+
+        # The name of a type is also a literal, but it only repeats the symbol.
+        literal = self.literal if self.label == 'string' else ''
+        optional.append(('literal', literal))
+
+        # If there are any exceptions that are thrown, include that too.
+        thrown = [unmangled.untagged(type) for type in self.exceptions]
+        optional.append(('exceptions', thrown))
+        return required, optional
+
+class thunk(common):
+    """
+    This class represents the declaration of a symbol that names a thunk, which
+    is code that adjusts a pointer before forwarding to some other function. On
+    top of the characteristics shared by every declaration it describes the kind
+    of the thunk, the offsets that it adjusts by, and its calling convention.
+    The function that it forwards to is available as its target.
+
+    A thunk does not have a prototype that belongs to it. So its result, its
+    parameters, and its qualifiers are only available through the target.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def kind(self):
+        '''Return the kind of adjustment that is made by the current thunk.'''
+        adjustment = self.__adjustment__()
+        if adjustment:
+            kind, _, _ = adjustment
+        else:
+            kind = ''
+        return kind
+
+    @property
+    def offsets(self):
+        '''Return a tuple containing the offsets that the current thunk adjusts by.'''
+        adjustment = self.__adjustment__()
+        if adjustment:
+            _, offsets, _ = adjustment
+        else:
+            offsets = ()
+        return offsets
+
+    @property
+    def convention(self):
+        '''Return the calling convention of the current thunk.'''
+        adjustment = self.__adjustment__()
+        if adjustment:
+            _, _, convention = adjustment
+        else:
+            convention = ''
+        return convention
+
+    @property
+    def target(self):
+        '''Return the declaration of the function that the current thunk forwards to.'''
+        record = mangled.thunk_target(self.encoded)
+        if record:
+            return self.reference(record)
+        return ()
+
+    @property
+    def access(self):
+        '''Return the member access specifier of the function that the current thunk forwards to.'''
+        target = self.target
+        if target:
+            return target.access
+        return ''
+
+    @property
+    def storage(self):
+        '''Return the member storage of the function that the current thunk forwards to.'''
+        target = self.target
+        if target:
+            return target.storage
+        return ''
+
+    def signature_references(self):
+        '''Return the references within the signature that is encoded for the current thunk, including the type that a conversion targets.'''
+        conversion = mangled.cast(self.encoded)
+        references = [conversion] if conversion else []
+        references.extend(mangled.signature_references(self.encoded))
+        return references
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current thunk and a list of the optional ones.'''
+        required, _ = super(thunk, self).__properties__()
+        required.append(('convention', self.convention))
+
+        # The words of the thunk are displayed before what it adjusts.
+        optional = []
+        optional.append(('specifiers', self.specifiers))
+        optional.append(('access', self.access))
+        optional.append(('storage', self.storage))
+        optional.append(('kind', self.kind))
+        optional.append(('offsets', self.offsets))
+        return required, optional
+
+class function(common):
+    """
+    This class represents the declaration of a symbol that names code, such as
+    a member or free function, an overloaded operator, a type conversion, or a
+    constructorr destructor. On top of the characteristics shared by every
+    declaration it describes the components in the prototype of the function.
+    This includes its result, parameters, calling convention, and qualifiers.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def result(self):
+        '''Return the result type of the current function prototype.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
+        # The encoding decides whether there is a result, since the text of an
+        # entity within a function has the result of the function around it.
+        encoded = mangled.result(self.encoded) if self.encoded else ()
+        kind, _ = name.operator(self.encoded or self.string) or ('', '')
+        if self.encoded and not encoded:
+            return ''
+
+        # The result that a conversion has been encoded with is its own target.
+        elif kind == 'cast':
+            return ''
+
+        # The prototype has the result, even when the name is buried inside it.
+        string, tree = self.__demangled__()
+        _, branch = unmangled._prototype_(string, tree, (), self.scheme)
+        children = ((child.kind, child) for child in branch.children)
+        results = [child for kind, child in children if kind == 'result']
+        if results or encoded:
+            result = results[0] if results else empty
+            return result.value
+
+        # A prototype with no result (a structor or conversion) yields none.
+        left, right = unmangled.result(string, tree, (), self.scheme)
+        return string[left : right]
+
+    @property
+    def convention(self):
+        '''Return the calling convention of the current function prototype.'''
+        encoded = self.encoded
+
+        # The encoding is authoritative, since the demangled text omits a
+        # default or buried convention, so fall back to the text when missing.
+        if encoded:
+            return mangled.convention(encoded)
+
+        # Otherwise read the convention from the demangled prototype text.
+        string, tree = self.parsed
+        convention = unmangled.convention(string, tree, (), self.scheme)
+        return self.__text__(convention)
+
+    def __encoded_parameters(self, count):
+        '''Return a list of the encoded branch for each parameter of the current function, whose demangled prototype has `count` of them.'''
+        encoded, missing = mangled.parameters(self.encoded), [()]
+
+        # Nothing is encoded for demangled text, so its text is all there is.
+        if not encoded:
+            return missing * count
+
+        # A function that has no parameters encodes a single "void" for them.
+        if len(encoded) == 1 and (encoded[0].kind, encoded[0].value) in {('primitive', 'X'), ('builtin', 'v')}:
+            return []
+
+        # Without a pack, each position decodes exactly one of the parameters.
+        iterable = ((index, parameter, mangled.resolve(self.encoded, parameter.range)) for index, parameter in enumerate(encoded))
+        packs = [index for index, parameter, resolved in iterable if parameter.kind == 'pack-expansion' or resolved.startswith('Dp')]
+        if not packs:
+            return encoded
+
+        # A pack is a position that decodes any number of the parameters, so it
+        # has the ones that remain between the positions around the pack.
+        [first], [last] = packs[:1], packs[-1:]
+        leading, expansions, trailing = encoded[:first], encoded[first : last + 1], encoded[last + 1:]
+        remaining = count - len(leading) - len(trailing)
+        if remaining < 0:
+            return missing * count
+
+        # The parameters of more than one pack cannot be told from each other.
+        expanded = expansions if len(expansions) == 1 else missing
+        return leading + expanded * remaining + trailing
+
+    @property
+    def parameters(self):
+        '''Return a list of the parameter types from the current function prototype.'''
+        string, tree = self.__demangled__()
+
+        # The parameters come from the demangled prototype text.
+        _, branch = unmangled._prototype_(string, tree, (), self.scheme)
+        children = [child for child in branch.children if child.kind == 'parameter']
+        encoded = self.__encoded_parameters(len(children))
+
+        # The encoding decides how many of them there are, so if the text does
+        # not agree then none of them have any text that belongs to them.
+        empty = unmangled.branch((0, 0), 'parameter', '', ())
+        iterable = children if len(children) == len(encoded) else [empty] * len(encoded)
+        return [parameter.value for parameter in iterable]
+
+    @property
+    def qualifiers(self):
+        '''Return a list of the trailing cv, ref, and exception-specification qualifiers for the current function prototype.'''
+        string, tree = self.parsed
+
+        # The encoding is authoritative, and it never has an exception
+        # specification for the name of a function like the text can have.
+        if self.encoded:
+            return [qualifier for qualifier in mangled.qualifiers(self.encoded)]
+
+        # The exception specification shares the trailing qualifier region, so
+        # append whatever the text has there as though it is another qualifier.
+        qualifiers = self.__texts__(unmangled.qualifiers(string, tree, (), self.scheme))
+        _, _, _, _, _, specification = unmangled.prototype(string, tree, (), self.scheme)
+        exception = self.__text__(specification) if specification and operator.lt(*specification) else ''
+        if exception and exception not in qualifiers:
+            qualifiers.append(exception)
+        return qualifiers
+
+    @property
+    def operator(self):
+        '''Return the operator type as the overload, a constructor, or a destructor.'''
+        kind, _ = name.operator(self.encoded or self.string)
+        if kind in {'operator', 'template-operator'}:
+            string, tree = self.parsed
+            operator = unmangled.operator(string, tree, (), self.scheme)
+            return self.__text__(operator)
+        elif kind in {'constructor', 'destructor'}:
+            return kind
+        return ''
+
+    @property
+    def target(self):
+        '''Return the target type of a conversion operator.'''
+        empty = unmangled.branch((0, 0), 'type', '', ())
+
+        # Extract the operator kind from the encoded string. If we're not
+        # casting, then there is no target type for us to return.
+        kind, _ = name.operator(self.encoded or self.string)
+        if kind != 'cast':
+            return ''
+
+        # The type is decomposed along with the operator that it belongs to.
+        string, tree = self.__demangled__()
+        _, branch = unmangled._operator_(string, tree, (), self.scheme)
+
+        # Get the children types from the branch.
+        children = ((child.kind, child) for child in branch.children)
+        types = [child for kind, child in children if kind == 'type']
+        if types:
+            return types[0].value
+        return empty.value
+
+    def target_reference(self):
+        '''Return the conversion target type as a ``mangled.reference`` record.'''
+        return mangled.cast(self.encoded)
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current function and a list of the optional ones.'''
+        required, optional = super(function, self).__properties__()
+        required.append(('convention', self.convention))
+
+        # Add any of the optional properties to the list.
+        optional.append(('specifiers', self.specifiers))
+        optional.append(('access', self.access))
+        optional.append(('storage', self.storage))
+
+        # The label is what says whether it is a constructor or a destructor,
+        # so the only thing to display from the structor is its variation.
+        structor = self.structor
+        if structor:
+            _, variation = structor
+        else:
+            variation = ''
+        optional.append(('structor', variation))
+        return required, optional
+
+    def __getnewargs__(self):
+        '''Return the parameters that are needed to create a copy of the current integer.'''
+        return self.__value__, self.__kind__
+
+    @property
+    def structor(self):
+        '''Return the constructor or destructor identity as its label and variant.'''
+        decoded = name.structor(self.encoded or self.string)
+        if decoded:
+            label, variant = (string or '' for string in decoded)
+            return label, variant
+        return ()
+
+    def signature_references(self):
+        '''Return the local-scope references within the signature, the result and parameter types.'''
+        return mangled.signature_references(self.encoded)
