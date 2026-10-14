@@ -21438,6 +21438,13 @@ class common(object):
             result.append((string[start : point], string[left : right]))
         return result
 
+    @classmethod
+    def __standalone__(cls, text, scheme):
+        '''Return the declaration for the demangled `text` inheriting the specified `scheme`.'''
+        result = demangle("{!s}".format(text))
+        result.__inherited_scheme = scheme
+        return result
+
     def __demangled__(self):
         '''Return the string and tree of the current demangled declaration.'''
         if name.scheme(self.string) == 'unknown':
@@ -21975,7 +21982,7 @@ class function(common):
     """
     This class represents the declaration of a symbol that names code, such as
     a member or free function, an overloaded operator, a type conversion, or a
-    constructorr destructor. On top of the characteristics shared by every
+    constructor/destructor. On top of the characteristics shared by every
     declaration it describes the components in the prototype of the function.
     This includes its result, parameters, calling convention, and qualifiers.
 
@@ -22165,3 +22172,912 @@ class function(common):
     def signature_references(self):
         '''Return the local-scope references within the signature, the result and parameter types.'''
         return mangled.signature_references(self.encoded)
+
+class container(list):
+    """
+    This class is the base of the lists that are returned by a declaration or by
+    the selections that navigate it. It behaves exactly like a list, but displays
+    each selection that it contains as text rather than with its properties. The
+    list itself is displayed as its class, which is followed by those items.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __displayed__(self, item):
+        '''Return the `item` as the value that it should be displayed with.'''
+        if isinstance(item, types.tuple):
+            return tuple(self.__displayed__(member) for member in item)
+        return "{!s}".format(item) if isinstance(item, types.string) else item
+
+    def __str__(self):
+        return "{!s}".format([self.__displayed__(item) for item in self])
+
+    def __repr__(self):
+        return common.__represent__(self, [], "{!s}".format(self))
+
+class parameters(container):
+    """
+    This class is responsible for containing the list of the types that are
+    passed to a function as its parameters in parentheses.
+
+    This class was written with the help of Claude Opus.
+    """
+
+class template_parameters(container):
+    """
+    This class is responsible for containing the list of the types that are
+    given to a template as its parameters in angle-brackets.
+
+    This class was written with the help of Claude Opus.
+    """
+
+class components(container):
+    """
+    This class is responsible for containing the list of the string components
+    that a qualified name is composed of.
+
+    This class was written with the help of Claude Opus.
+    """
+
+class dimensions(container):
+    """
+    This class is responsible for containing the list of bounds for each
+    dimension that is associated with the declaration of an array.
+
+    This class was written with the help of Claude Opus.
+    """
+
+class exceptions(container):
+    """
+    This class is responsible for containing the list of the exception types
+    that can be thrown or caught.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __displayed__(self, item):
+        '''Return the `item` as the value that it should be displayed with.'''
+        return unmangled.untagged(super(exceptions, self).__displayed__(item))
+
+class selection(str):
+    """
+    This class is the base of the navigable form of a single position within a
+    declaration -- a type, a qualified name, or one of their components. Its
+    value is the demangled text at that position, so it behaves as that text for
+    every string operation and for equality, while also exposing the structure
+    that composes it.
+
+    A position that belongs to a mangled name is held along with the encoding of
+    it. The encoding decides what is at the position, which includes its class
+    and everything that can be navigated to.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    __type_kinds = frozenset({'type', 'result', 'parameter', 'template-argument', 'declaration-type', 'host-type', 'host', 'pointer-target', 'array-element'})
+    __declarator_kinds = frozenset({'pointer', 'reference', 'rvalue-reference', 'member-pointer', 'array', 'function-pointer', 'function'})
+    __plural_fields = frozenset({'parameters', 'arguments'})
+
+    def __new__(cls, branch, mangled=(), position=(), *resolver):
+        self = str.__new__(cls, branch.value)
+        self.__branch__, self.__mangled__ = branch, mangled
+        self.__position__ = position if position else ('', (), True)
+        [self.__resolver__] = resolver if resolver else [()]
+        return self
+
+    def __getnewargs__(self):
+        '''Return the parameters that are needed to create a copy of the current selection.'''
+        resolver, attributes = self.__resolver__, [self.__branch__, self.__mangled__, self.__position__]
+        if resolver:
+            iterable = itertools.chain(attributes, [resolver])
+        else:
+            iterable = attributes
+        return tuple(iterable)
+
+    @classmethod
+    def __agreed(cls, demangled, position):
+        '''Return whether the position that is `demangled` by the text has the same hierarchy as the encoded `position`.'''
+
+        # Anything that is missing from one has to be missing from the other.
+        if not demangled or not position:
+            return not demangled and not position
+
+        # The demangler drops the qualifiers of some pointers, so only the ones
+        # that it always prints for a named type are able to be compared.
+        printed, selected = [], {'const', 'volatile'}
+        for item in [demangled, position]:
+            qualifiers = []
+            for qualifier in item.qualifiers:
+                if qualifier in selected:
+                    qualifiers.append(qualifier)
+                continue
+            printed.append(qualifiers)
+
+        # Check if the printed qualifiers are similar in either kind or name.
+        demangling, encoding = printed
+        if demangled.kind != position.kind:
+            return False
+        elif position.kind == 'named' and sorted(demangling) != sorted(encoding):
+            return False
+
+        # Start collecting the pairs that we will be comparing. We start by
+        # grabbing the non-container fields for functions and non-functions.
+        fields = []
+        if position.kind == 'function':
+            fields.append('result')
+        else:
+            fields.append('host')
+            fields.append('target')
+
+        # Now we can use the fields to grab the actual values.
+        pairs = []
+        for field in fields:
+            this = getattr(demangled, field)
+            that = getattr(position, field)
+            pairs.append((this, that))
+
+        # Next we go ahead and grab the container fields from both instances.
+        fields = []
+        if position.kind in {'function', 'named'}:
+            fields.append('parameters')
+            fields.append('arguments')
+
+        # Now we can use the fields to compare the container types.
+        for field in fields:
+            this = getattr(demangled, field)
+            that = getattr(position, field)
+            if len(this) != len(that):
+                return False
+            pairs.extend(zip(this, that))
+
+        # Recurse through both structures to see if we are in agreement.
+        recurse = (cls.__agreed(*pair) for pair in pairs)
+        return all(recurse)
+
+    @classmethod
+    def __rendered(cls, string, position):
+        '''Return the branch for the text that the demangler renders from only the `position` of the mangled `string`.'''
+        carrier, _ = mangled.carrier(string, position)
+        text = name.demangle(carrier, True) if carrier else ''
+
+        # The demangler might not have any text, such as for a noexcept type.
+        if not text:
+            return ()
+        elif name.scheme(text) != 'unknown':
+            return ()
+
+        # The type is the only parameter of an itanium carrier, and the carrier
+        # of any other scheme is a variable that is declared with the type.
+        scheme, (rendered, tree) = name.scheme(carrier), name.parse(text)
+        if scheme == 'itanium':
+            Fcompanion, kind = (unmangled._prototype_, 'parameter')
+        else:
+            Fcompanion, kind = (unmangled._declaration_, 'declaration-type')
+
+        # Use the companion function with the scheme to grab the branch and
+        # collect the types from all of its children.
+        types, (_, branch) = [], Fcompanion(rendered, tree, (), scheme)
+        for child in branch.children:
+            if child.kind == kind:
+                replaced = child._replace(range=())
+                types.append(replaced)
+            continue
+
+        # If we got a type, then return it.
+        if len(types) == 1:
+            return types[0]
+        return ()
+
+    @classmethod
+    def __followed(cls, branch, string, position):
+        '''Return the mangled name and the position in it that describe the text at `branch` for the `position` of the mangled `string`.'''
+        node = position.branch
+
+        # A position that has a back-reference is described by its carrier.
+        contained = mangled.contained(string, node.range) if node else ''
+        if contained and contained != node.value:
+            carrier, position = mangled.carrier(string, position)
+            return carrier, position if carrier else (), True
+        elif contained:
+            return string, position, True
+
+        # If it's not described by its carrier, but its kind is the same and it
+        # is not expanded from a pack, then we return the name and position.
+        declarator = unmangled.declarator(branch)
+        if declarator.kind == position.kind and node and node.kind != 'pack-expansion':
+            return (string, position, False)
+        return ('', (), True)
+
+    @classmethod
+    def __component(cls, branch, position):
+        '''Return the class for the name component at the specified `branch` as decided by the encoded `position`.'''
+        printed = {child.kind for child in branch.children}
+
+        # If the component is encoded with parameters, then use the right class.
+        if position and position.parameters:
+            return component_with_function
+
+        # If the name component says it is declared with parameters then use it.
+        string, _ = name_component.__declared__(branch.value)
+        if string:
+            return component_with_function
+
+        # If it has any defined template arguments or one of the children has a
+        # kind that is a template-argument, then use the right class.
+        elif position and position.arguments or 'template-argument' in printed:
+            return component_with_parameters
+
+        elif 'template-argument' in printed:
+            return component_with_parameters
+
+        # Otherwise it's just a regular string component.
+        return component
+
+    @classmethod
+    def of(cls, branch, encoded=(), *resolver):
+        '''Return the selection for the text at the specified `branch` as the class matching the kind of its position and is decided by how it is `encoded`.'''
+        string, position, contained = encoded if encoded else ('', (), True)
+        node = position.branch if position else ()
+
+        # A component of a name is not a type, so its kind is already known.
+        if branch.kind == 'name-component':
+            selected = cls.__component(branch, position)
+            return selected(branch, node, (string, position, contained), *resolver)
+        elif branch.kind not in cls.__type_kinds:
+            return typename(branch, node, (string, position, contained), *resolver)
+
+        # Everything within a position that has been followed is also followed,
+        # so this only happens once before comparing the text against it.
+        if position and not contained:
+            string, position, contained = cls.__followed(branch, string, position)
+
+        declarator = unmangled.declarator(branch)
+        if position and not cls.__agreed(declarator, position):
+            rendered = cls.__rendered(string, position)
+            candidate = unmangled.declarator(rendered) if rendered else declarator
+
+            # The text of the encoding is only used if it is an improvement. If
+            # neither are the right kind, then the text has nothing beneath it.
+            if cls.__agreed(candidate, position):
+                res = rendered
+            elif candidate.kind == position.kind != declarator.kind:
+                res = rendered
+            elif declarator.kind != position.kind:
+                res = branch._replace(children=())
+            else:
+                res = branch
+            branch = res
+
+        # The kind is from the encoding, and is from the text without one.
+        classes = {
+            'pointer': pointer,
+            'reference': reference,
+            'rvalue-reference': reference,
+            'member-pointer': member_pointer,
+            'array': array,
+            'function-pointer': function_pointer,
+            'function': function_type,
+        }
+
+        # Use the kind to figure out which class we need to instantiate.
+        kind = position.kind if position else declarator.kind
+        selected = classes.get(kind, typename)
+        return selected(branch, node, (string, position, contained), *resolver)
+
+    def __describe__(self):
+        '''Return the position that describes the current selection or its text.'''
+        string, position, contained = self.__position__
+        return position if position else unmangled.declarator(self.__branch__)
+
+    def __select__(self, field, branches, *resolver):
+        '''Return a list of the selection for each position in `field` which the specified `branches`, that can be resolved by `resolver`.'''
+        string, position, contained = self.__position__
+
+        # Without any encoding, the text is all that there is to select from.
+        if not position:
+            return [selection.of(branch, (), *resolver) for branch in branches]
+
+        # The encoding decides how many there are, so if the text does not have
+        # the same number then the text of each one is from its own encoding.
+        encoded = getattr(position, field)
+        positions = [item for item in encoded] if field in self.__plural_fields else [encoded] if encoded else []
+        missing = unmangled.branch((), 'type', '', ())
+        demangled = branches if len(branches) == len(positions) else [missing] * len(positions)
+        return [selection.of(branch, (string, item, contained), *resolver) for branch, item in zip(demangled, positions)]
+
+    @property
+    def __scheme__(self):
+        '''Return the mangling scheme of the name that the current position belongs to.'''
+        string, position, contained = self.__position__
+        if string:
+            return name.scheme(string)
+        return ''
+
+    @property
+    def kind(self):
+        '''Return the neutral kind of the current position.'''
+        kind = self.__branch__.kind
+        if kind in self.__type_kinds:
+            described = self.__describe__()
+            if described.kind in self.__declarator_kinds:
+                return described.kind
+            return 'type'
+        return kind
+
+    @property
+    def range(self):
+        '''Return the range spanned by the current position within its declaration.'''
+        return self.__branch__.range
+
+    @property
+    def encoded(self):
+        '''Return the raw encoded segment at the current position.'''
+        if self.__mangled__:
+            return self.__mangled__.value
+        return ''
+
+    @property
+    def children(self):
+        '''Return every immediate component of the current position as a navigable selection.'''
+        grouped, fields = {}, {
+            'pointer-target': 'target',
+            'array-element': 'target',
+            'host': 'host',
+            'result': 'result',
+            'parameter': 'parameters',
+            'template-argument': 'arguments'
+        }
+
+        # Group each type that is in the text by the field that selects it.
+        for child in self.__branch__.children:
+            field = fields.get(child.kind, '')
+            group = grouped.setdefault(field, [])
+            group.append(child)
+
+        # If there is no text beneath the position, then the encoding is still
+        # able to describe each of the types that would have been a part of it.
+        if not grouped:
+            iterable = (self.__select__(field, []) for field in ['target', 'host', 'result', 'parameters', 'arguments'])
+            return tuple(itertools.chain(*iterable))
+
+        # The types of a field are next to each other, so they are all selected
+        # at the first one of them. Anything else is only a piece of the text.
+        result = []
+        for child in self.__branch__.children:
+            field = fields.get(child.kind, '')
+            if not field:
+                result.append(selection.of(child))
+            elif field in grouped:
+                result.extend(self.__select__(field, grouped.pop(field)))
+            continue
+        return tuple(result)
+
+    def reference(self):
+        '''Resolve the current position to a standalone declaration or the integer constant it represents.'''
+        if self.__resolver__:
+            return self.__resolver__(self)
+        elif self:
+            return common.__standalone__(self, self.__scheme__)
+        return ()
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current selection and a list of the optional ones.'''
+        return [], []
+
+    def __repr__(self):
+        required, optional = self.__properties__()
+        properties = required + [(key, value) for key, value in optional if value]
+        return common.__represent__(self, properties, self)
+
+class indirection(selection):
+    """
+    This class is the navigable form of a pointer or a reference. It refers to
+    an inner type reached through `target`, and carries the cv-qualifiers
+    attached at this level through `qualifiers`. The pointer or reference glyph
+    for the qualifiers is reflected in the kind.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def target(self):
+        '''Return the target type that is referred to by the current pointer.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'pointer-target']
+        targets = self.__select__('target', branches)
+        if targets:
+            return targets[0]
+        return ()
+
+    @property
+    def qualifiers(self):
+        '''Return the qualifiers for the current pointer or reference as a list.'''
+        described = self.__describe__()
+        qualifiers = described.qualifiers
+        filtered = filter(functools.partial(operator.ne, '__ptr64'), qualifiers)
+        return [qualifier for qualifier in filtered]
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current indirection and a list of the optional ones.'''
+        return [('qualifiers', self.qualifiers)], []
+
+class pointer(indirection):
+    """
+    This class contains the navigatable form of a pointer type. To access the
+    type that is being pointed to, you can use the `target` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current pointer and a list of the optional ones.'''
+        return super(pointer, self).__properties__()
+
+class reference(indirection):
+    """
+    This class contains the navigatable form of a reference type. To access the
+    type that is being referenced, you can use the `target` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current reference and a list of the optional ones.'''
+        return super(reference, self).__properties__()
+
+class member_pointer(indirection):
+    """
+    This class contains the navigatable form of a C++ pointer-to-member function
+    that shares similar semantics to a regular pointer. To access the type of
+    the target member, you can use the `target` property. To access the class
+    the member belongs to, you can use the `host` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current member-pointer and a list of the optional ones.'''
+        return super(member_pointer, self).__properties__()
+
+    @property
+    def host(self):
+        '''Return the class that hosts the member for the current pointer.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'host']
+        hosts = self.__select__('host', branches)
+        if hosts:
+            return hosts[0]
+        return ()
+
+class function_pointer(indirection):
+    """
+    This class contains the navigatable form of a pointer to a function. To
+    access the function being pointed to, you can use the `target` property. To
+    access the qualifiers of the function pointer, you can use the `qualifiers`
+    property. The `result`, `parameters`, and `convention` are helpers that can
+    be used to access information about the targeted function. If the function
+    is a member, then you can access its class with the `host` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def result(self):
+        '''Return the type of the result for the current function pointer.'''
+        return self.target.result
+
+    @property
+    def parameters(self):
+        '''Return the parameter types of the current function pointer as a list.'''
+        return self.target.parameters
+
+    @property
+    def convention(self):
+        '''Return the calling convention of the current function pointer as a string.'''
+        return self.target.convention
+
+    @property
+    def host(self):
+        '''Return the class that is responsible for hosting the current function pointer.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'host']
+        hosts = self.__select__('host', branches)
+        if hosts:
+            return hosts[0]
+        return ()
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current function pointer and a list of the optional ones.'''
+        required, _ = super(function_pointer, self).__properties__()
+        iterable = itertools.chain([('convention', self.convention)], required, [('parameters', len(self.parameters))])
+        return [(property, value) for property, value in iterable], []
+
+class function_type(selection):
+    """
+    This class contains the navigatable form of a function type. To access the
+    result type returned by the function, you can access the `result` property.
+    Similarly, to access the parameter types as accepted by the function, you
+    can use the `parameters` property which returns each as an element of a
+    list. The calling convention is stored in the `convention` property, with
+    the const-volatile, reference, and exception qualifiers stored in the
+    `qualifiers` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def result(self):
+        '''Return the type of the result for the current function type.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'result']
+        results = self.__select__('result', branches)
+        if results:
+            return results[0]
+        return ()
+
+    @property
+    def parameters(self):
+        '''Return the parameter types of the current function type as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'parameter']
+        selected = self.__select__('parameters', branches)
+        return parameters(selected)
+
+    @property
+    def convention(self):
+        '''Return the calling convention of the current function type as a string.'''
+        described = self.__describe__()
+        return described.convention
+
+    @property
+    def qualifiers(self):
+        '''Return the qualifiers attached to the current function type as a list.'''
+        described = self.__describe__()
+        return [qualifier for qualifier in described.qualifiers]
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current function type and a list of the optional ones.'''
+        required = []
+        required.append(('convention', self.convention))
+        required.append(('qualifiers', self.qualifiers))
+        required.append(('parameters', len(self.parameters)))
+        return required, []
+
+class array(selection):
+    """
+    This class contains the navigatable form of an array type declaration. To
+    access the type of each element it contains, you can use the `element`
+    property. The dimensions of the array can be accessed with `dimensions`.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def element(self):
+        '''Return the type for the element declared by the current array type.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'array-element']
+        elements = self.__select__('target', branches)
+        if elements:
+            return elements[0]
+        return ()
+
+    @property
+    def dimensions(self):
+        '''Return the declared bounds of the current array type as a list for each of its dimensions.'''
+        described = self.__describe__()
+        return dimensions(described.dimensions)
+
+    @property
+    def qualifiers(self):
+        '''Return the qualifiers attached to the current array type as a list.'''
+        described = self.__describe__()
+        return [qualifier for qualifier in described.qualifiers]
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current array type and a list of the optional ones.'''
+        required = []
+        required.append(('qualifiers', self.qualifiers))
+        required.append(('dimensions', self.dimensions))
+        return required, []
+
+class typename(selection):
+    """
+    This class is responsible for containing the navigatable form of a named
+    type or a leaf type. The elaborated specifier, which can be "class",
+    "struct", "union", or "enum", can be accessed via the `tag` property if it
+    is available. The `name` property will allow you to access the name of the
+    type. If the template parameters associated with the type are required, they
+    can be accessed using the `parameters` property.
+
+    This class was written with the help of Claude Opus.
+    """
+    __tag_pattern = re.compile(r'\s*(class|struct|union|enum)\b')
+
+    @property
+    def tag(self):
+        '''Return the elaborated specifier for the current type.'''
+        matched = self.__tag_pattern.match(self)
+        if matched:
+            return matched.group(1)
+        return ''
+
+    @property
+    def parameters(self):
+        '''Return the parameters of the template that was applied to the current type as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        direct = [child for kind, child in children if kind == 'template-argument']
+        if direct:
+            described = []
+        else:
+            described = unmangled.components(self.__branch__)
+
+        # Grab the trailing branch component and iterate through its arguments
+        # in order to collect all of the branches from each position.
+        branches = []
+        for item in described[-1:]:
+            for position in item.arguments:
+                branches.append(position.branch)
+            continue
+
+        # The template of a name component hands its resolver to its own
+        # arguments, so that an integer argument resolves to its constant.
+        kind = self.__branch__.kind
+        if kind == 'template' and self.__resolver__:
+            selected = self.__select__('arguments', direct if direct else branches, *[self.__resolver__])
+        else:
+            selected = self.__select__('arguments', direct if direct else branches)
+        return template_parameters(selected)
+
+    @property
+    def qualifiers(self):
+        '''Return the qualifiers associated with the current type as a list.'''
+        described = self.__describe__()
+        return [qualifier for qualifier in described.qualifiers]
+
+    @property
+    def name(self):
+        '''Return the name of the current type as a string.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        names = [child for kind, child in children if kind == 'name']
+        if names:
+            children = ((child.kind, child.value) for child in self.__branch__.children)
+            values = (value for kind, value in children if kind == 'keyword' and value in {'unsigned', 'signed'})
+            sign = next(values, '')
+            base = names[-1].value
+            return '{:s} {:s}'.format(sign, base) if sign else base
+        return "{!s}".format(self)
+
+    @property
+    def components(self):
+        '''Return the components of the qualified name for the current type as a list.'''
+        branches = [position.branch for position in unmangled.components(self.__branch__)]
+        string, position, contained = self.__position__
+
+        # The sign of a builtin type is a keyword that is in front of its name,
+        # but it is still a part of the only component that the type has.
+        children = ((child.kind, child) for child in self.__branch__.children)
+        signs = [child for kind, child in children if kind == 'keyword' and child.value in {'unsigned', 'signed'}]
+        if signs and len(branches) == 1:
+            [sign], [branch] = signs[:1], branches
+            range = (sign.range[0], branch.range[1]) if sign.range and branch.range else ()
+            branches = [branch._replace(range=range, value=self.name)]
+
+        # Only a position that has been followed can describe its components.
+        if position and position.branch and contained:
+            encoded = mangled.components(string, position.branch)
+        else:
+            encoded = []
+
+        # The leaf is the last component of both, and the text can have more of
+        # them than the encoding when the name is inside of a function.
+        distance = len(branches) - len(encoded)
+        missing = [()] * distance
+        if branches:
+            described = [(string, component, contained) for component in encoded]
+            positions = itertools.chain(missing, described[-len(branches):])
+        else:
+            positions = []
+
+        # Now we take a selection of the positions and return the components.
+        selected = [selection.of(branch, item) for branch, item in zip(branches, positions)]
+        return components(selected)
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current type and a list of the optional ones.'''
+        required = []
+        required.append(('qualifiers', self.qualifiers))
+        required.append(('kind', self.kind))
+        required.append(('tag', self.tag))
+        return required, []
+
+class name_component(selection):
+    """
+    This base class is responsible for providing the implementation for an
+    individual component of a qualified name. A qualified name is delimited by
+    the "::" separator and can contain its own parameters if the component
+    represents a part of a template. To access the identifier of the current
+    component, the `name` property may be used. If the component is associated
+    with a template, the template parameters are accessed with the `parameters`
+    property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @classmethod
+    def __declared__(cls, text):
+        '''Return the string and tree of the function that is declared by the `text` of a name component.'''
+        surrounded = text[:1] + text[-1:]
+
+        # A microsoft name quotes the function that encloses it, and the quotes
+        # contain the entire declaration of the function rather than its name.
+        if surrounded == "`'":
+            uncuddled = text[+1 : -1]
+        else:
+            uncuddled = text[:]
+
+        # Reparse the demangled text into a scope with a tree.
+        if '(' in uncuddled:
+            scope, tree = name.parse('{:s}::'.format(uncuddled))
+        else:
+            scope, tree = name.parse('')
+
+        # A component is a function when putting a "::" after it makes it the
+        # scope of a local entity, which needs it to end with some parameters.
+        scopes = extract.scopes(tree, scope, (), tree.get(None, []))
+        points = [right for _, _, (_, right) in scopes]
+        if len(scope) in points:
+            return name.parse(uncuddled)
+        return name.parse('')
+
+    @property
+    def parameters(self):
+        '''Return the parameters of the template that was applied to the current component as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'template-argument']
+        string, position, contained = self.__position__
+
+        # The encoding refers to these as the arguments of the template. If
+        # nothing is encoded, then the component has the ones that are printed.
+        if position and position.arguments:
+            selected = self.__select__('arguments', branches)
+        else:
+            selected = [selection.of(branch) for branch in branches]
+        return template_parameters(selected)
+
+    @property
+    def name(self):
+        '''Return the identifier of the current name component.'''
+        return "{!s}".format(self)
+
+class component(name_component):
+    """
+    This class contains the navigatable form of a component that is just a
+    regular name such as a component associated with a namespace or a class.
+
+    This class was written with the help of Claude Opus.
+    """
+
+class component_with_parameters(name_component):
+    """
+    This class contains the navigatable form of a component that is a template
+    with parameters that have been applied to it. To access the parameters
+    associated with the component, the `parameters` property can be used.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def name(self):
+        '''Return the identifier of the current component without its template.'''
+        string, tree = name.parse("{!s}".format(self))
+        groups = [left for left, right in tree.get(None, []) if string[left : left + 1] == '<']
+
+        # The template begins at the first group, as the brackets that belong
+        # to the name of an operator are never parsed as though they are one.
+        point = min(groups) if groups else len(string)
+        return string[:point].rstrip()
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current component and a list of the optional ones.'''
+        required = []
+        required.append(('parameters', len(self.parameters)))
+        return required, []
+
+class component_with_function(name_component):
+    """
+    This class is responsible for containing the navigatable form of a name
+    component that is a function and may or may not have template parameters
+    associated with it. To access the template parameters that may be associated
+    with the component, the `parameters` property may be used. If the types that
+    are accepted by the function are needed, they can be accessed by the
+    `arguments` property.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    @property
+    def arguments(self):
+        '''Return the types that are accepted by the function for the current component as a list.'''
+        children = ((child.kind, child) for child in self.__branch__.children)
+        branches = [child for kind, child in children if kind == 'parameter']
+        string, position, contained = self.__position__
+
+        # The address of a function is not the scope of anything, so what it
+        # accepts is only available from the declaration that is its text.
+        if not branches:
+            declared, tree = self.__declared__(self)
+            _, branch = unmangled._prototype_(declared, tree, (), self.__scheme__)
+            children = ((child.kind, child) for child in branch.children)
+            branches = [child._replace(range=()) for kind, child in children if kind == 'parameter']
+
+        # The encoding refers to these as the parameters of the function. If
+        # nothing is encoded, then the component has the ones that are printed.
+        if position and position.parameters:
+            selected = self.__select__('parameters', branches)
+        else:
+            selected = [selection.of(branch) for branch in branches]
+        return parameters(selected)
+
+    @property
+    def name(self):
+        '''Return the identifier of the function for the current component without its template or its arguments.'''
+        string, tree = self.__declared__(self)
+        components, _ = unmangled._name_(string, tree, (), self.__scheme__)
+        if components:
+            [((left, right), _)] = components[-1:]
+            return string[left : right]
+        return string
+
+    def __properties__(self):
+        '''Return a list of the required properties for the current component and a list of the optional ones.'''
+        required = []
+        required.append(('parameters', len(self.parameters)))
+        required.append(('arguments', len(self.arguments)))
+        return required, []
+
+class integer(str):
+    """
+    This class is responsible for containing the navigatable form of an integer
+    constant that was passed as a template argument. Its value is the constant
+    as it is written without a cast. If it has a cast type, the string of the
+    current constant will contain the suffix spelling out its type. If the
+    integer value is required, it may be accessed with the `value` property. To
+    access the target type of the integer, the `target` property can be used. If
+    the `cast` method is used, the integer value rendered with its cast will be
+    returned.
+
+    This class was written with the help of Claude Opus.
+    """
+
+    def __new__(cls, value, kind):
+        '''Return the integer `value` whose type is the selection `kind`.'''
+        self = str.__new__(cls, mangled.itanium.integer(kind, value))
+        self.__value__, self.__kind__ = value, kind
+        return self
+
+    def __getnewargs__(self):
+        '''Return the parameters that are needed to create a copy of the current integer.'''
+        return self.__value__, self.__kind__
+
+    @property
+    def value(self):
+        '''Return the value of the constant as an integer.'''
+        return self.__value__
+
+    @property
+    def target(self):
+        '''Return the type that the constant is casted to.'''
+        if self.__kind__:
+            return self.__kind__
+        return ()
+
+    @property
+    def cast(self):
+        '''Return the integer constant casted or suffixed with its held type.'''
+        return mangled.itanium.integer(self.__kind__, self.__value__, True)
+
+    def __repr__(self):
+        if self.target:
+            return common.__represent__(self, [('target', self.target)], self)
+        return common.__represent__(self, [], self)
