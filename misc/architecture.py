@@ -1089,9 +1089,32 @@ else:
                 continue
             # XXX: should we ensure these _all_ become part of the flags register on intel?
 
+            # we are about to scan the entire mregspace for all the registers
+            # that are available. unfortunately, `ida_hexrays.get_mreg_name` can
+            # SIGSEGV for register numbers depending on the architecture that is
+            # selected. so, we set some bounds to avoid hitting any landmines.
+            pnum = interface.database.processor_id()
+            if pnum in {idaapi.PLFM_386}:
+                Fselected = utils.fconstant(True)
+
+            # XXX: for some reason microregisters from 400 - 416 are poisonous.
+            #      in an attempt to be version-independent, we will use the
+            #      "count" from `is_kreg` to determine the number of available
+            #      registers so that we can assume the first 16 are reserved.
+            elif pnum in {idaapi.PLFM_ARM}:
+                Fselected = functools.partial(operator.gt, count - 16)
+
+            # assume that all the MIPS decompiler registers are safe too.
+            elif pnum in {idaapi.PLFM_MIPS}:
+                Fselected = utils.fconstant(True)
+
+            # assume that all the other decompiler registers are safe.
+            else:
+                Fselected = utils.fconstant(True)
+
             # now we'll scan the entire mregspace for all other variable-byte registers
             # that "we" know about, but hexrays doesn't. (heh)
-            iterable = ((ida_hexrays.get_mreg_name(midx, 1), midx) for midx in range(count) if midx < 400)
+            iterable = ((ida_hexrays.get_mreg_name(midx, 1), midx) for midx in filter(Fselected, range(count)))
             iterable = ((name, midx) for name, midx in iterable if ida_hexrays.get_mreg_name(midx, bytes).lower() == name.lower())
             iterable = ((owner.by_name(name), midx) for name, midx in iterable if owner.has(name))
             mregindex.update({reg : midx for reg, midx in iterable if idaapi.reg2mreg(reg.id) < 0})
@@ -1102,19 +1125,23 @@ else:
             # firstly, we iterate through all of the registers so we can use their
             # realname in an index. afterwards, we then build another index of all
             # of the concrete registers that are available for the architecture.
+            cls = self.__class__
             registers = {reg.name if reg.realname is None else reg.realname : reg for _, reg in architecture.register.__state__.items()}
             for idx, name in enumerate(idaapi.ph.regnames):
-                reg, midx = registers[name], ida_hexrays.reg2mreg(idx)
-                if 0 > midx:
-                    logging.debug(u"skipping register {:d} during collection : {!r}".format(idx, reg))
+                midx = ida_hexrays.reg2mreg(idx)
+                if name not in registers:
+                    logging.warning(u"{:s}.__init__({!s}) : Skipping collection of the specified register ({!r}) due to it not being registered in the catalog ({!r}).".format('.'.join([cls.__module__, cls.__name__]), architecture, name, __import__('__catalog__')))
+                elif 0 > midx:
+                    logging.info(u"{:s}.__init__({!s}) : Skipping collection of the specified register ({!r}) due to it not being available in the decompiler.".format('.'.join([cls.__module__, cls.__name__]), architecture, name))
                 else:
+                    reg = registers[name]
                     mregindex[reg] = midx
                 continue
 
             # go through the microregisters, and gather only the full ones.
             # build an index for all of the fullly named registers.
             fullindex = {}
-            for midx in range(count):
+            for midx in filter(Fselected, range(count)):
                 for width in map(pow2, powers):
                     name = ida_hexrays.get_mreg_name(midx, width)
                     fullindex.setdefault((name.lower(), width), midx) if name and '^' not in name else fullindex
