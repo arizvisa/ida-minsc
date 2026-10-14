@@ -5215,6 +5215,19 @@ class database(object):
         return internal.utils.string.of(result)
 
     @classmethod
+    def processor_id(cls):
+        '''Return the id of the processor used by the currently open database.'''
+        if hasattr(idaapi, 'ph_get_id'):
+            return idaapi.ph_get_id()
+        elif hasattr(idaapi, 'ph') and idaapi.ph:
+            ph = idaapi.ph
+        elif hasattr(idaapi, 'cvar') and hasattr(idaapi.cvar, 'ph') and idaapi.cvar.ph:
+            ph = idaapi.cvar.ph
+        else:
+            raise internal.exceptions.UnsupportedVersion(u"{:s}.processor_id(): Unable to determine the processor for the current database.".format('.'.join([__name__, cls.__name__])))
+        return ph.id
+
+    @classmethod
     def compiler(cls):
         '''Return the compiler that was configured for the current database.'''
         if idaapi.__version__ < 7.3:
