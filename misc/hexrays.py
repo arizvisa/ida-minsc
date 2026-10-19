@@ -6157,6 +6157,41 @@ class code(snippet):
             ea = cls.address(mba)
             raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}{!s}) : Unable to graft the microcode for {:#x} using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(target) if calls else '', ea, target.__class__))
 
+        # Now we can do the actual grafting of the callers, verify it, then
+        # return the decompilation. We wrap this in a try-finally so that we can
+        # clean up any registers that have been de-scoped due to a failure.
+        try:
+            with cls.flags(mba, flags2=ida_hexrays.MBA2_DONT_VERIFY) as mcode:
+                grafted = cls.__graft_calls(mcode, callers, target, candidates)
+
+            # We need to tweak some flags to get the verifier to decompile our
+            # grafted microcode. So, we first check if the grafted code carries
+            # any passthrough registers. We clear the check for lvar names since
+            # we haven't named any of them.
+            destinations = [] if grafted.has_passregs() else (minsn.d for _, _, minsn in cls.subcalls(grafted))
+            callinfos = (destination.f for destination in destinations if destination.t == ida_hexrays.mop_f and destination.f)
+            if any(not mcallinfo.pass_regs.empty() for mcallinfo in callinfos):
+                grafted.set_mba_flags(ida_hexrays.MBA_PASSREGS)
+            grafted.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
+
+            # Now we should be able to verify the microcode and be good to go.
+            grafted.verify(True)
+
+        # If we got some kind of exception, then we need to release any of the
+        # temporary microregisters that we allocated for the graph and reraise.
+        except Exception as exception:
+            reclaimed = processor.register.reclaim(mba)
+            raise exception
+        return grafted
+
+    @classmethod
+    def __graft_calls(cls, mba, callers, targets, candidates):
+        '''Splice the specified `callers` in the microcode `mba` onto the given `targets` and return the grafted microcode.'''
+        attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
+        flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
+        BTF_VOID = idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1)
+        processor, (nbytes, _) = processors.hexrays, divmod(interface.database.bits(), 8)
+
         # Now we will create a closure for mapping the call-target to the
         # function being grafted. If the target is true, then the original
         # target is grafted. If an address is returned, then that function
@@ -6177,9 +6212,9 @@ class code(snippet):
         # If we were given a dictionary, then we're free to use it for mapping
         # the selected callers to a target function address. Validate that each
         # callsite is mapped so that an unsupported value fails loudly here.
-        if isinstance(target, types.dictionary):
+        if isinstance(targets, types.dictionary):
             requests = {}
-            for callsite, calltarget in target.items():
+            for callsite, calltarget in targets.items():
                 if calltarget is object:
                     requests[callsite] = (None, calltarget)
                 elif isinstance(calltarget, (types.none, types.ellipsis)):
@@ -6187,7 +6222,7 @@ class code(snippet):
                 elif isinstance(calltarget, ida_hexrays_types.hexrays_func_types):
                     requests[callsite] = (None, calltarget)
                 else:
-                    logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because its target is an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(target) if calls else '', callsite, calltarget.__class__))
+                    logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because its target is an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, callsite, calltarget.__class__))
                 continue
 
             callsites = requests
@@ -6204,12 +6239,12 @@ class code(snippet):
         # Store whether the user specified an explicit callsite so that we can
         # determine whether we should abort a graft if we detect one that
         # crashes the decompiler, or if the user wants us to patch it anyways.
-        explicit = isinstance(target, types.dictionary)
+        explicit = isinstance(targets, types.dictionary) or callable(targets)
 
         # Gather the selected calls into a queue so that we can splice each
         # callee and its children without recursion. We save the registers from
         # splicing so we can anchor them while verifying.
-        anchors, queue = [], [(ea, pair, True, {address}) for ea, pair in callsites.items()]
+        anchors, queue = [], [(ea, pair, True, {cls.address(mba)}) for ea, pair in callsites.items()]
         while queue:
             ea, (caller, target), is_toplevel, path = queue.pop()
 
@@ -6239,7 +6274,7 @@ class code(snippet):
 
             # If it's neither a call nor a branch, then it's definitely an error.
             elif not call:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at the specified address ({:#x}) due to there being no call or branch micrinstruction in the microcode for {:#x}.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, cls.address(mba)))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at the specified address ({:#x}) due to there being no call or branch microinstruction in the microcode for {:#x}.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, cls.address(mba)))
                 continue
 
             # If its target is an object that carries an implicit meaning, then
@@ -6248,7 +6283,7 @@ class code(snippet):
                 iterable = (mop for mop in [call.d, call.r, call.l] if mop and mop.t == ida_hexrays.mop_b)
                 edge = next(iterable, None)
                 if edge is None:
-                    logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the rewrite ({!s}) for the site at {:#x} because it does not expose a block-reference edge.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', 'return' if target is None else 'loop', ea))
+                    logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the rewrite ({!s}) for the site at {:#x} because it does not expose a block-reference edge.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, 'return' if target is None else 'loop', ea))
                     continue
 
                 # If the target is `None`, then we need to return so we retarget
@@ -6319,13 +6354,13 @@ class code(snippet):
             # An unresolvable stub is a cyclic trampoline that loops back on
             # a region we already followed. So, we abort it with a warning.
             if cyclic:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch that forms a cycle and cannot be resolved to a region of code.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, callee))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because its callee ({:#x}) contains an external branch that forms a cycle and cannot be resolved to a region of code.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee))
                 continue
 
             # A callee with no interior microblocks has no body for inlining, so
             # we skip it so that `code.splice` doesn't abort the whole graft.
             elif target.qty < 3:
-                logging.warning(u"{:s}.graft_calls({:#x}{!s}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mba), ", {!r}".format(callsites) if calls else '', ea, callee, target.qty))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}) has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, target.qty))
                 continue
 
             # Now we can splice and save any scratch registers as anchors.
@@ -6373,7 +6408,9 @@ class code(snippet):
                 rebased.append(index)
             continue
 
-        # If we had something to rebase, then we can go ahead and rebuild.
+        # If we had something to rebase, then we can go ahead and rebuild. Once
+        # that's done, the microcode is fully grafted. So, we can hand it back
+        # to the caller which is responsible for verifying and decompiling it.
         rebased and cls.rebuild(mba)
 
         # Now we need to go ahead and fix all of the decompiler errors (INTERR)
@@ -6411,7 +6448,7 @@ class code(snippet):
             destination = minsn.d and minsn.d.t == ida_hexrays.mop_l and minsn.d.l
 
             if not all([source, destination]):
-                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to split an aggregate move of an unrepresentable width ({:d}) at {:#x} because its operands are not both variables.".format('.'.join([__name__, cls.__name__]), cls.address(mba), minsn.d.size, minsn.ea))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Unable to split an aggregate move of an unrepresentable width ({:d}) at {:#x} because its operands are not both variables.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, minsn.d.size, minsn.ea))
                 return
 
             # Clone a template of the move, resize the original to the first
@@ -6453,7 +6490,7 @@ class code(snippet):
                 reference.size = mop.size
                 reference.set_udt(), mop.assign(reference)
             else:
-                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to re-express an aggregate load or store operand of an unrepresentable width ({:d}) because it is not stack-based.".format('.'.join([__name__, cls.__name__]), cls.address(mba), mop.size))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Unable to re-express an aggregate load or store operand of an unrepresentable width ({:d}) because it is not stack-based.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, mop.size))
             return
 
         # Now we can iterate through all of the blocks for all of the
@@ -6499,19 +6536,7 @@ class code(snippet):
             else:
                 block = cls.anchor(mba, index)
             continue
-
-        # Verify the microcode before the caller does anything sketchy (heh).
-        mba.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
-        result = mba.verify(True)
-
-        # If it verified, then we can just decompile and return it.
-        if not result:
-            return mba
-
-        # Otherwise, throw up an exception... which probably makes the
-        # decompiler pretty mad and unstable.
-        error_description = result
-        raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(callsites) if calls else '', cls.address(mba), error_description))
+        return mba
 
 class ctree(object):
     """
