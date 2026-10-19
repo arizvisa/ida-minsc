@@ -6102,9 +6102,6 @@ class code(snippet):
         '''Graft the target for each address of a call instruction specified by `calls` onto the microcode for the function `func`.'''
         attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
         flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
-        register_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64}
-        compiler_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64, 16: idaapi.BT_INT128}
-        ctypes_types = (ctypes._SimpleCData, ctypes._Pointer, ctypes._CFuncPtr, ctypes.Array, ctypes.Structure, ctypes.Union)
         BTF_VOID = idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1)
         nbytes, _ = divmod(interface.database.bits(), 8)
 
@@ -6162,6 +6159,44 @@ class code(snippet):
             ea = cls.address(mba)
             raise exceptions.InvalidParameterError(u"{:s}.graft_calls({:#x}{!s}) : Unable to graft the microcode for {:#x} using an unsupported type {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(target) if calls else '', ea, target.__class__))
 
+        # Now we can do the actual grafting of the callers, verify it, then
+        # return the decompilation. We wrap this in a try-finally so that we can
+        # clean up any registers that have been de-scoped due to a failure.
+        try:
+            with cls.flags(mba, flags2=ida_hexrays.MBA2_DONT_VERIFY) as mcode:
+                grafted = cls.__graft_calls(mcode, callers, target, candidates)
+
+            # We need to tweak some flags to get the verifier to decompile our
+            # grafted microcode. So, we first check if the grafted code carries
+            # any passthrough registers. We clear the check for lvar names since
+            # we haven't named any of them.
+            destinations = [] if grafted.has_passregs() else (minsn.d for _, _, minsn in cls.subcalls(grafted))
+            callinfos = (destination.f for destination in destinations if destination.t == ida_hexrays.mop_f and destination.f)
+            if any(not mcallinfo.pass_regs.empty() for mcallinfo in callinfos):
+                grafted.set_mba_flags(ida_hexrays.MBA_PASSREGS)
+            grafted.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
+
+            # Now we should be able to verify the microcode and be good to go.
+            grafted.verify(True)
+
+        # If we got some kind of exception, then we need to release any of the
+        # temporary microregisters that we allocated for the graph and reraise.
+        except Exception as exception:
+            reclaimed = processor.register.reclaim(mba)
+            raise exception
+        return grafted
+
+    @classmethod
+    def __graft_calls(cls, mba, callers, targets, candidates):
+        '''Splice the specified `callers` in the microcode `mba` onto the given `targets` and return the grafted microcode.'''
+        attributes = ['DECOMP_NO_WAIT', 'DECOMP_NO_CACHE', 'DECOMP_ALL_BLKS']
+        flags = functools.reduce(operator.or_, (getattr(ida_hexrays, attribute, 0) for attribute in attributes), 0)
+        BTF_VOID = idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1)
+        register_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64}
+        compiler_types = {1: idaapi.BT_INT8, 2: idaapi.BT_INT16, 4: idaapi.BT_INT32, 8: idaapi.BT_INT64, 16: idaapi.BT_INT128}
+        ctypes_types = (ctypes._SimpleCData, ctypes._Pointer, ctypes._CFuncPtr, ctypes.Array, ctypes.Structure, ctypes.Union)
+        processor, (nbytes, _) = processors.hexrays, divmod(interface.database.bits(), 8)
+
         # Now we will create a closure for mapping the call-target to the
         # function being grafted. If the target is true, then the original
         # target is grafted. If an address is returned, then that function
@@ -6205,13 +6240,13 @@ class code(snippet):
             return "value ({!r})".format(value)
 
         # Every warning about a site of the request begins with the same text.
-        caller_format = u"{:s}.graft_calls({:#x}, {!r})".format('.'.join([__name__, cls.__name__]), cls.address(mba), target)
+        caller_format = u"{:s}.graft_calls({:#x}, {!r})".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets)
 
         # Resolve each key of the dictionary to the top-level instruction that
         # it claims, and to the call or the branch that is inside of it.
-        if isinstance(target, types.dictionary):
+        if isinstance(targets, types.dictionary):
             opcodes, claimed = {ida_hexrays.m_call, ida_hexrays.m_icall}, {}
-            explicits = [(key, value) for key, value in target.items() if not isinstance(key, (types.none, types.ellipsis))]
+            explicits = [(key, value) for key, value in targets.items() if not isinstance(key, (types.none, types.ellipsis))]
             for key, value in explicits:
                 description = "{:#x}".format(key) if isinstance(key, types.integer) else "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2]) if isinstance(key, types.tuple) and len(key) in {1, 2} else "{!r}".format(key)
 
@@ -6276,7 +6311,7 @@ class code(snippet):
 
             # Now we need to do our wilds. The none value is a reference to every
             # indirect call, and the ellipsis claims everything that is remaining.
-            quantifiers = [(key, target[key]) for key in [None, Ellipsis] if key in target]
+            quantifiers = [(key, targets[key]) for key in [None, Ellipsis] if key in targets]
             for key, value in quantifiers:
                 counts = {}
 
@@ -6305,7 +6340,7 @@ class code(snippet):
             # the coordinate for any nested calls that we will be grafting.
             queue, ordered = [], ((coordinate, claimed[coordinate]) for coordinate in sorted(claimed))
             for (block, index), (description, value, ordinal, ea) in ordered:
-                minsn = cls.block(mba, block, index)
+                address, minsn = cls.address(mba), cls.block(mba, block, index)
 
                 # Store all the information related to the claimed location. Then,
                 # we assign the current function (the origin) to the path. Each of
@@ -6317,9 +6352,6 @@ class code(snippet):
                 item = ea, pair, is_toplevel, path, location
                 queue.append(item)
 
-            # Assign the callsites before exiting the conditional.
-            callsites = target
-
         # Otherwise, we need to gather the callers ourselves while silently
         # filtering out any values that are not addresses or functions.
         else:
@@ -6328,7 +6360,7 @@ class code(snippet):
             addressed = ((ea, caller, target) for ea, (caller, target) in paired if isinstance(target, types.integer))
             calling = ((ea, (caller, target)) for ea, caller, target in addressed if interface.function.has(target))
             callsites = {ea : pair for ea, pair in calling}
-            queue = [(ea, pair, True, {address}, None) for ea, pair in callsites.items()]
+            queue = [(ea, pair, True, {cls.address(mba)}, None) for ea, pair in callsites.items()]
 
         # Now we process the queue. We preserve the registers from each splice
         # for anchoring or determining whether the branch was collapsed.
@@ -6583,7 +6615,7 @@ class code(snippet):
                 continue
 
             # If `frozenset` was specified as a target, then the user is asking
-            # us to drop any of the side effects for the grafted function.
+            # us to drop any of the side effects which is not yet implemented.
             elif target is types.frozenset:
                 if immature:
                     logging.warning(u"{:s} : Abandoning the {!s} for the call at {:#x} because changing the information of a call is only supported at a specific maturity ({:d}) and the microcode is at maturity {:d}.".format(caller_format, Fdescribe_target(target), call.ea, ida_hexrays.MMAT_LVARS, mba.maturity))
@@ -7089,7 +7121,7 @@ class code(snippet):
             destination = minsn.d and minsn.d.t == ida_hexrays.mop_l and minsn.d.l
 
             if not all([source, destination]):
-                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to split an aggregate move of an unrepresentable width ({:d}) at {:#x} because its operands are not both variables.".format('.'.join([__name__, cls.__name__]), cls.address(mba), minsn.d.size, minsn.ea))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Unable to split an aggregate move of an unrepresentable width ({:d}) at {:#x} because its operands are not both variables.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, minsn.d.size, minsn.ea))
                 return
 
             # Clone a template of the move, resize the original to the first
@@ -7131,7 +7163,7 @@ class code(snippet):
                 reference.size = mop.size
                 reference.set_udt(), mop.assign(reference)
             else:
-                logging.warning(u"{:s}.graft_calls({:#x}) : Unable to re-express an aggregate load or store operand of an unrepresentable width ({:d}) because it is not stack-based.".format('.'.join([__name__, cls.__name__]), cls.address(mba), mop.size))
+                logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Unable to re-express an aggregate load or store operand of an unrepresentable width ({:d}) because it is not stack-based.".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, mop.size))
             return
 
         # Now we can iterate through all of the blocks for all of the
@@ -7177,19 +7209,7 @@ class code(snippet):
             else:
                 block = cls.anchor(mba, index)
             continue
-
-        # Verify the microcode before the caller does anything sketchy (heh).
-        mba.clr_mba_flags2(ida_hexrays.MBA2_LVARNAMES_OK)
-        result = mba.verify(True)
-
-        # If it verified, then we can just decompile and return it.
-        if not result:
-            return mba
-
-        # Otherwise, throw up an exception... which probably makes the
-        # decompiler pretty mad and unstable.
-        error_description = result
-        raise exceptions.DecompilerError(u"{:s}.graft_calls({:#x}{!s}) : Failure verifying the grafted microcode for the function {:#x} due to error {!s}.".format('.'.join([__name__, cls.__name__]), address, ", {!r}".format(callsites) if calls else '', cls.address(mba), error_description))
+        return mba
 
 class ctree(object):
     """
