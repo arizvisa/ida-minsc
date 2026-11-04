@@ -980,7 +980,12 @@ class variables(object):
     @classmethod
     def get(cls, *args):
         '''Return an ``ida_hexrays.lvar_t`` for the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
 
         # Get the variable locator so that we can use it to find the function if
         # we weren't given one. We complain if its address is not in a function.
@@ -1004,11 +1009,12 @@ class variables(object):
     @classmethod
     def by_offset(cls, func, offset):
         '''Return an ``ida_hexrays.lvar_locator_t`` for the variable at the given `offset` in the frame for the function `func`.'''
-        cfunc, bounds = function(func), offset.bounds if isinstance(offset, interface.location_t) else offset
+        bounds = offset.bounds if isinstance(offset, interface.location_t) else offset
+        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
 
         # grab the storage location for each variable and filter them for only
         # locations which implies that it is being stored within the frame.
-        iterable = ((item, cls.storage(func, item)) for item in cls.iterate(cfunc))
+        iterable = ((item, cls.storage(owner, item)) for item in cls.iterate(owner))
         filtered = ((item, storage) for item, storage in iterable if isinstance(storage, interface.location_t))
 
         # now we will search for any variables that overlap the bounds that we
@@ -1017,7 +1023,7 @@ class variables(object):
 
         res = next(matched, None)
         if res is None:
-            ea, description = cfunc.entry_ea, "{:#x}".format(offset) if isinstance(offset, types.integer) else bounds
+            ea, description = owner.entry_ea, "{:#x}".format(offset) if isinstance(offset, types.integer) else bounds
             raise exceptions.MemberNotFoundError(u"{:s}.by_offset({:#x}, {:s}) : Unable to find a variable in the frame for the given function ({:#x}) at the specified offset {:s}.".format('.'.join([__name__, cls.__name__]), ea, description, ea, description))
         return res
 
@@ -1039,19 +1045,22 @@ class variables(object):
     @classmethod
     def by_string(cls, func, name):
         '''Return an ``ida_hexrays.lvar_locator_t`` for the variable with the given `name` in the function `func`.'''
-        ea, locator = function.address(func), ida_hexrays.lvar_locator_t()
+        ea = func.entry_ea if isinstance(func, ida_hexrays_types.mba_t) else function.address(func)
+
+        # if we were given a locator, then we can just return it.
+        locator = ida_hexrays.lvar_locator_t()
         if hasattr(ida_hexrays, 'locate_lvar') and ida_hexrays.locate_lvar(locator, ea, name):
             return locator
 
         # otherwise we have to do the search linearly.
-        cfunc = function(func)
-        lvars = cls(cfunc)
-        for locator in cls.iterate(cfunc):
+        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
+        lvars = cls(owner)
+        for locator in cls.iterate(owner):
             lvar = lvars.find(locator)
             if utils.string.of(lvar.name) == name:
                 return locator
             continue
-        ea = cfunc.entry_ea
+        ea = owner.entry_ea
         raise exceptions.ItemNotFoundError(u"{:s}.by_string({:#x}, {!r}) : Unable to find a variable with the given name in the variables for the chosen function ({:#x}).".format('.'.join([__name__, cls.__name__]), ea, name, ea))
 
     ### Wildcard argument functions...
@@ -1122,7 +1131,7 @@ class variables(object):
                 if not mptr:
                     raise exceptions.MemberNotFoundError(u"{:s}.has({:#x}, {!r}) : Unable to locate a member at the given offset ({:+#x}) of the frame for the specified function ({:#x}).".format('.'.join([__name__, cls.__name__]), fn, locator, stkoff, fn))
                 msize = internal.structure.member.size(mptr)
-                locator = mba.vars.find_stkvar(locator.off, msize)
+                locator = lvars.find_stkvar(locator.off, msize)
             elif isinstance(locator, (idaapi.member_t, internal.structure.member_t)):
                 mid = locator.id if isinstance(locator, idaapi.member_t) else locator.ptr.id
                 mptr, _, sptr = idaapi.get_member_by_id(mid)
@@ -1212,11 +1221,16 @@ class variables(object):
         if fn is None and not variable.has_location(locator):
             description = variable.repr_locator(locator)
             raise exceptions.DecompilerError(u"{:s}.storage({!s}{:s}) : Unable to determine the function for the variable `{!s}` due to its usage of an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), description, ", {:d}".format(size) if count > 0 else '', variable.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
+        elif fn is None:
+            owner = function(locator.defea)
+        elif isinstance(fn, (ida_hexrays.cfuncptr_t, ida_hexrays.cfunc_t, ida_hexrays_types.mba_t)):
+            owner = fn
+        else:
+            owner = function(fn)
 
         # Now we can use the locator to grab the function, or use the parameter
         # if we were actually given one. With that, we can grab its variables.
-        cfunc = function(locator.defea) if fn is None else fn if isinstance(fn, (ida_hexrays.cfuncptr_t, ida_hexrays.cfunc_t)) else function(fn)
-        ea, lvars = cfunc.entry_ea, cls(cfunc)
+        ea, lvars = owner.entry_ea, cls(owner)
         iterable = itertools.chain(["{:#x}".format(ea), variable.repr_locator(locator)], ["{:d}".format(size)] if count > 0 else [])
         descriptions = [description for description in iterable]
 
@@ -1231,7 +1245,7 @@ class variables(object):
         # that our vantage point is from the perspective of the function
         # entrypoint. Essentially, offset 0 should be pointing directly at our
         # return address which requires us to translate it by this stacksize.
-        mba = cfunc.mba
+        mba = owner if isinstance(owner, ida_hexrays_types.mba_t) else owner.mba
         tmpstk_size = mba.tmpstk_size
         stacksize = mba.stacksize
         delta = -stacksize
@@ -1245,7 +1259,7 @@ class variables(object):
     @classmethod
     def address(cls, *args):
         '''Attempt to return the address for the variable identified by the given `args`.'''
-        cfunc, locator = itertools.chain([None] if len(args) < 2 else [], args)
+        owner, locator = itertools.chain([None] if len(args) < 2 else [], args)
 
         # If it's a variable reference, then we can get an `lvar_locator_t`
         # without needing the function. we can just hand it off here.
@@ -1260,10 +1274,10 @@ class variables(object):
         elif isinstance(locator, ida_hexrays_types.stkvar_ref_t):
             mptr = locator.get_stkvar()
 
-        # If we were given a `cfunc_t` and the class allows us to use it for
-        # finding an `lvar_locator_t`, then use both of them to get it.
-        elif cfunc and cls.has(cfunc, locator):
-            return variable.address(cls.by(cfunc, locator))
+        # If we were given a `cfunc_t` or `mba_t` and the class allows us to use
+        # it for finding an `lvar_locator_t`, then use both of them to get it.
+        elif owner and cls.has(owner, locator):
+            return variable.address(cls.by(owner, locator))
 
         # If it was anything else, such as a string, `location_t`, or even a
         # `bounds_t`, then we don't support it and can't do anything.
@@ -1286,7 +1300,7 @@ class variables(object):
 
             # Now we can grab its variables, and figure out what index
             # represents the `idaapi.member_t` that we have.
-            lvars = cls(fn if cfunc is None else cfunc)
+            lvars = cls(fn if owner is None else owner)
             index = lvars.find_stkvar(mptr.soff, internal.structure.member.size(mptr))
 
             # We now have an index we can use. If we don't, then we need to
@@ -1322,14 +1336,14 @@ class variables(object):
         # If we were given a valid variable type, then we're good to go and only
         # need to grab the `cfunc_t` and the `lvar_locator_t` for the variable.
         elif isinstance(arg, ida_hexrays_types.hexrays_funcvar_types):
-            cfunc = function(func)
-            locator = cls.by(cfunc, arg)
+            owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
+            locator = cls.by(owner, arg)
 
             # Now we just need to grab the properties for the variable.
-            ti = variable.get_type(cfunc, locator)
-            name = variable.get_name(cfunc, locator)
-            location = cls.storage(cfunc, locator)
-            comment = variable.get_comment(cfunc, locator)
+            ti = variable.get_type(owner, locator)
+            name = variable.get_name(owner, locator)
+            location = cls.storage(owner, locator)
+            comment = variable.get_comment(owner, locator)
             state = internal.comment.decode(comment)
 
             #flags = "notarg({:d}),regvar({:d}),argvar({:d})".format(lvar.is_notarg(), lvar.is_reg_var(), lvar.is_arg_var)
@@ -1342,25 +1356,25 @@ class variables(object):
     @classmethod
     def index(cls, func, locator):
         '''Return the index of the specified `variable` into the vector of variables from the function `func`.'''
-        cfunc = function(func)
-        locator = cls.by(cfunc, locator)
-        lvar = cls.get(cfunc, locator)
+        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
+        locator = cls.by(owner, locator)
+        lvar = cls.get(owner, locator)
         type = variable.get_type(lvar)
         width = interface.tinfo.size(type)
-        return cls(cfunc).find_lvar(locator.location, width)
+        return cls(owner).find_lvar(locator.location, width)
 
     # XXX: the following function might not actually be necessary at all...
     @classmethod
-    def same(cls, func, variables):
+    def same(cls, func, locators):
         '''Return whether the specified `variables` belonging to the function `func` are the exact same.'''
-        cfunc = function(func)
+        owner = func if isinstance(func, ida_hexrays_types.mba_t) else function(func)
 
         # Gather all of the data for each variable and store it in a dictionary.
         res = {}
-        for locator in variables:
+        for locator in locators:
             id = variable.identity(locator)
             items = res.setdefault(id, [])
-            lvar = locator if isinstance(locator, ida_hexrays_types.lvar) else variable.get(cfunc, locator)
+            lvar = locator if isinstance(locator, ida_hexrays_types.lvar_t) else variables.get(owner, locator)
             name, type = variable.get_name(lvar), variable.get_type(lvar)
             items.append((name, type))
 
@@ -1460,7 +1474,7 @@ class variable(object):
     @classmethod
     def get_locator(cls, reference):
         '''Return the ``ida_hexrays.lvar_locator_t`` for the variable described by the specified `reference`.'''
-        types = ida_hexrays_types.lvar_ref_t, ida_hexrays_types.var_ref_t, ida_hexrays_types.lvar_t, ida_hexrays_types.lvar_locator_t
+        types = ida_hexrays_types.hexrays_varloc_types
 
         # first check if we were given an expression of the correct op type.
         if isinstance(reference, ida_hexrays_types.citem_t) and reference.op in {ida_hexrays.cot_var}:
@@ -1480,6 +1494,14 @@ class variable(object):
 
         elif isinstance(reference, ida_hexrays_types.lvar_locator_t):
             return cls.new_locator(reference.defea, reference.location)
+
+        # a stack-variable reference points into a microcode frame, so resolve
+        # it to the local variable allocated at its offset.
+        elif isinstance(reference, ida_hexrays_types.stkvar_ref_t):
+            index = reference.mba.vars.find_stkvar(reference.off, 1)
+            if not (0 <= index < reference.mba.vars.size()):
+                raise exceptions.ItemNotFoundError(u"{:s}.get_locator({!r}) : Unable to fetch the variable locator from the requested reference ({!r}) because there is no local variable allocated at the stack offset ({:#x}).".format('.'.join([__name__, cls.__name__]), reference, reference, reference.off))
+            reference = reference.mba.vars[index]
 
         # extract the lvar_t from the reference, and use it to create a
         # completely new (and hopefully safe) instance of lvar_locator_t.
@@ -1650,12 +1672,19 @@ class variable(object):
     @classmethod
     def member_name(cls, *args):
         '''Return the matching or default name (disassembler) for the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
+
+        # use the function to get the variable from the remaining parameters.
         lvar = variables.get(*itertools.chain(args if fn is None else [fn], args[1:]))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(lvar.defea) if fn is None else fn
 
         # grab all information about the function containing the variable.
-        ea, locator = cfunc.entry_ea, cls.get_locator(lvar)
+        ea, locator = owner.entry_ea, cls.get_locator(lvar)
         fn, frame = (F(ea) for F in [interface.function.by, interface.function.frame])
 
         # get the frame type and use it to get the correct namespaces.
@@ -1667,7 +1696,7 @@ class variable(object):
 
         # grab the storage location for the variable. if it's a register, figure
         # out whether its an arg or var and suffix its name with the register.
-        store = variables.storage(cfunc, locator, lvar.width)
+        store = variables.storage(owner, locator, lvar.width)
         if not isinstance(store, interface.location_t):
             res = 'arg' if lvar.is_arg_var else 'var', store.name
             return interface.tuplename(*res)
@@ -1724,30 +1753,49 @@ class variable(object):
     @classmethod
     def default_name(cls, *args):
         '''Return the default name (decompiler) for the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
+
+        # use the function to get the variable from the remaining parameters.
         lvar = variables.get(*itertools.chain(args if fn is None else [fn], args[1:]))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(lvar.defea) if fn is None else fn
 
         # fetch all of the details from the function owning our variable, and
         # then grab the variables for it so that we can figure out the variable
         # index so that we can distinguish the correct prefix for us to use.
-        ea, locator = cfunc.entry_ea, cls.get_locator(lvar)
+        ea, locator = owner.entry_ea, cls.get_locator(lvar)
         fn = interface.function.by(ea)
         specials = saved, returned = [' s', ' r'] if idaapi.__version__ < 8.5 else ['__saved_registers', '__return_address']
-        lvars = variables(cfunc)
+        lvars = variables(owner)
 
         # if it's not an argument, then we just need the index of the variable
-        # FIXME: we are determining the index here in O(n) time... terrible.
         if not lvar.is_arg_var:
-            iterable = (index for index in range(lvars.size()) if (lvars[index].defea, lvars[index].location) == (lvar.defea, lvar.location))
-            prefix, suffix = 'v', next(iterable, -1)
+            index = lvars.find_lvar(lvar.location, lvar.width)
+            prefix, suffix = 'v', index
+
+        # if we are using microcode, then we try to verify there is no prototype
+        # at its address. if there is we can fall through, otherwise we guess.
+        elif isinstance(owner, ida_hexrays_types.mba_t) and interface.function.has_typeinfo(owner.entry_ea):
+            indices = {owner.argidx[index] : index for index in range(owner.argidx.size())}
+            argindex = lvars.find_input_lvar(lvar.location, lvar.width)
+            if argindex < 0:
+                iterable = (index for index in range(lvars.size()) if (lvars[index].defea, lvars[index].location) == (lvar.defea, lvar.location))
+                prefix, index = 'v', next(iterable, -1)
+            else:
+                prefix, index = 'a', argindex
+            prefix, suffix = 'v', index
 
         # if it's an argument, then we need to figure it out from the prototype.
         # then build an index for the storage of all of the argument variables.
         else:
-            iterable = enumerate(interface.tinfo.function(cfunc.type))
+            ti = interface.function.typeinfo(owner.entry_ea) if isinstance(owner, ida_hexrays_types.mba_t) else owner.type
+            iterable = enumerate(interface.tinfo.function(ti))
             iterable = ((index, isinstance(storage, interface.register_t), storage) for index, (_, _, storage) in iterable if storage is not None)
-            arguments = {}
+            cfunc, arguments = owner, {}
             for index, register, storage in iterable:
                 if not storage:
                     continue
@@ -1784,33 +1832,61 @@ class variable(object):
     @classmethod
     def remove_name(cls, *args):
         '''Remove the name from the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
-        lvar = variables.get(*itertools.chain(args if fn is None else [fn], args[1:]))
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
 
-        # check that the locator actually belongs to a function.
+        # use the function to get the variable from the remaining parameters,
+        # and check that the locator actually belongs to it.
+        lvar = variables.get(*itertools.chain(args if fn is None else [fn], args[1:]))
         if fn is None and not cls.has_location(lvar):
             description = cls.repr_locator(lvar)
             raise exceptions.DecompilerError(u"{:s}.remove_name({!s}{!s}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), description if fn is None else "{:#x}".format(fn.entry_ea), '' if fn is None else ", {:s}".format(description), idaapi.as_signed(lvar.defea, interface.database.bits())))
 
         # grab the function and then use everything to get the default name so
         # that we can apply it and return the old one back to the caller.
-        cfunc = function(lvar.defea) if fn is None else fn
-        #default = cls.member_name(cfunc, lvar) or cls.default_name(cfunc, lvar)
-        default = cls.default_name(cfunc, lvar)
-        return cls.set_name(cfunc, lvar, default)
+        owner = function(lvar.defea) if fn is None else fn
+        #default = cls.member_name(owner, lvar) or cls.default_name(owner, lvar)
+        default = cls.default_name(owner, lvar)
+        return cls.set_name(owner, lvar, default)
 
     @classmethod
-    def set_name(cls, func, variable, string):
-        '''Modify the name of the given `variable` in the function `func` to the specified `string`.'''
-        fn = None if func is None else function(func)
+    def set_name(cls, *args):
+        '''Modify the name of the `variable` from the specified function to the given `string`.'''
+        if len(args) not in {2, 3}:
+            raise exceptions.InvalidParameterError(u"{:s}.set_name({:s}) : Unable to modify the name of the specified variable due to being called with an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), ', '.join("{!r}".format(item) for item in args), len(args)))
+
+        # unpack the head and tail (name) from the parameters we were given.
+        head, string = args[:-1], args[-1]
         packed = interface.tuplename(*itertools.chain([string] if isinstance(string, types.string) else string))
+
+        # figure out whether we take the function as-is or we need to decompile.
+        if len(head) > 1 and isinstance(head[0], ida_hexrays_types.mba_t):
+            fn = head[0]
+        elif len(head) > 1 and head[0] is not None:
+            fn = function(*head[:1])
+        else:
+            fn = None
+        variable = head[-1]
 
         # grab the variable locator and use it to determine the function if we
         # weren't given one. after verifying, we can then get the decompilation.
-        locator = variables.by(*filter(None, [fn, variable]))
+        locator = variables.by(*([fn, variable] if fn is not None else [variable]))
         if fn is None and not cls.has_location(locator):
-            raise exceptions.DecompilerError(u"{:s}.set_name({!s}, {!s}, {!r}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x})".format('.'.join([__name__, cls.__name__]), func, cls.repr_locator(locator), packed, idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
+            raise exceptions.DecompilerError(u"{:s}.set_name({!s}, {!s}, {!r}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x})".format('.'.join([__name__, cls.__name__]), fn, cls.repr_locator(locator), packed, idaapi.as_signed(locator.defea, interface.database.bits())))
+
+        # if we were given microcode, then we need to use a different api to
+        # update the name for the given variable.
+        elif isinstance(fn, ida_hexrays_types.mba_t):
+            lvar = variables.get(fn, locator)
+            res, ok = lvar.name, fn.set_lvar_name(lvar, utils.string.to(packed), 0x00000004 | 0x00000020)
+            if not ok:
+                raise exceptions.DecompilerError(u"{:s}.set_name({!s}, {!s}, {!r}) : Unable to apply the specified name to the variable from the specified microcode ({:#x})".format('.'.join([__name__, cls.__name__]), fn, cls.repr_locator(locator), packed, fn.entry_ea))
+            return utils.string.of(res)
+        owner = function(locator.defea) if fn is None else fn
 
         # use everything to build the lvar_saved_info_t that we pass to the api.
         lvarinfo = ida_hexrays.lvar_saved_info_t()
@@ -1818,7 +1894,7 @@ class variable(object):
         lvarinfo.name = utils.string.to(packed)
 
         # now we just need to apply the name to the variable, and return the old one.
-        ea, lvar = cfunc.entry_ea, variables.get(cfunc, locator)
+        ea, lvar = owner.entry_ea, variables.get(owner, locator)
         res = utils.string.of(lvar.name)
         if res != packed and not ida_hexrays.modify_user_lvar_info(ea, ida_hexrays.MLI_NAME, lvarinfo):
             raise exceptions.DecompilerError(u"{:s}.set_name({:#x}, {:s}, {!r}) : Unable to call `{:s}({:#x}, {:d}, {!r})` for variable \"{:s}\" defined at {:#x} ({:d}) with size {:+#x}.".format('.'.join([__name__, cls.__name__]), ea, cls.repr_locator(locator), packed, utils.pycompat.fullname(ida_hexrays.modify_user_lvar_info), ea, ida_hexrays.MLI_NAME, utils.string.of(lvarinfo.name), utils.string.escape(res, '"'), lvar.defea, lvar.defblk, lvar.width))
@@ -1827,9 +1903,9 @@ class variable(object):
         # need to stimulate the decompilermonitor state directly.
         import hook
         try:
-            hook.decompilermonitor.lvar_name_changed(cfunc, locator, packed, True)
+            hook.decompilermonitor.lvar_name_changed(owner, locator, packed, True)
         finally:
-            hook.decompilermonitor.consume(cfunc)
+            hook.decompilermonitor.consume(owner)
         return res
 
     @classmethod
@@ -1841,23 +1917,41 @@ class variable(object):
     @classmethod
     def remove_comment(cls, *args):
         '''Remove the comment from the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
+
+        # now we can use the function to get the variable and clear its comment.
         locator = variables.by(*itertools.chain(args if fn is None else [fn], args[1:]))
         if fn is None and not cls.has_location(locator):
             raise exceptions.DecompilerError(u"{:s}.remove_comment({!s}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), cls.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
-        return cls.set_comment(cfunc, locator, '')
+        owner = function(locator.defea) if fn is None else fn
+        return cls.set_comment(owner, locator, '')
 
     @classmethod
-    def set_comment(cls, func, variable, string):
-        '''Modify the comment for the given `variable` in the function `func` to the specified `string`.'''
-        fn = func if func is None else function(func)
+    def set_comment(cls, *args):
+        '''Modify the comment of the `variable` from the specified function to the given `string`.'''
+        if len(args) not in {2, 3}:
+            raise exceptions.InvalidParameterError(u"{:s}.set_comment({:s}) : Unable to modify the comment of the specified variable due to being called with an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), ', '.join("{!r}".format(item) for item in args), len(args)))
+
+        # unpack the head and tail (comment) from the parameters we were given.
+        head, string = args[:-1], args[-1]
+        if len(head) > 1 and isinstance(head[0], ida_hexrays_types.mba_t):
+            fn = head[0]
+        elif len(head) > 1 and head[0] is not None:
+            fn = function(*head[:1])
+        else:
+            fn = None
+        variable = head[-1]
 
         # grab the variable locator and the function information if available.
-        locator = variables.by(*filter(None, [fn, variable]))
+        locator = variables.by(*[variable] if fn is None else [fn, variable])
         if fn is None and not cls.has_location(locator):
             raise exceptions.DecompilerError(u"{:s}.set_comment({!s}, {!s}, {!r}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), fn, cls.repr_locator(locator), string, idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(locator.defea) if fn is None else fn
 
         # use everything to build the lvar_saved_info_t that we pass to the api.
         lvarinfo = ida_hexrays.lvar_saved_info_t()
@@ -1865,9 +1959,14 @@ class variable(object):
         lvarinfo.cmt = utils.string.to(string)
 
         # now we just need to apply the comment to the variable, and return the old one.
-        ea, lvar = cfunc.entry_ea, variables.get(cfunc, locator)
+        ea, lvar = owner.entry_ea, variables.get(owner, locator)
         res = utils.string.of(lvar.cmt)
         if res == string:
+            return res
+
+        # if we were given microcode, then we just update the comment.
+        elif isinstance(owner, ida_hexrays_types.mba_t):
+            lvar.cmt = lvarinfo.cmt
             return res
 
         # XXX: sometimes ida_hexrays.modify_user_lvar_info fails when modifying
@@ -1882,9 +1981,9 @@ class variable(object):
         # need to stimulate the decompilermonitor state directly.
         import hook
         try:
-            hook.decompilermonitor.lvar_cmt_changed(cfunc, locator, string)
+            hook.decompilermonitor.lvar_cmt_changed(owner, locator, string)
         finally:
-            hook.decompilermonitor.consume(cfunc)
+            hook.decompilermonitor.consume(owner)
         return res
 
     @classmethod
@@ -1898,31 +1997,49 @@ class variable(object):
     @classmethod
     def remove_type(cls, *args):
         '''Remove the type from the variable identified by the given `args`.'''
-        fn = function(*args[:1]) if len(args) > 1 else None
+        if len(args) > 1 and isinstance(args[0], ida_hexrays_types.mba_t):
+            fn = args[0]
+        elif len(args) > 1:
+            fn = function(*args[:1])
+        else:
+            fn = None
+
+        # use the function or microcode to get the variable locator.
         locator = variables.by(*itertools.chain(args if fn is None else [fn], args[1:]))
         if fn is None and not cls.has_location(locator):
             raise exceptions.DecompilerError(u"{:s}.remove_type({!s}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), cls.repr_locator(locator), idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(locator.defea) if fn is None else fn
 
         # you really can't remove a type from a variable using the decompiler,
         # so instead we decomplexify the type into a similar primitive that
         # matches the original type size to avoid damaging any other variables.
-        lvar = variables.get(cfunc, locator)
+        lvar = variables.get(owner, locator)
         reduced = interface.tinfo.reduce(lvar.tif, lvar.width)
-        return cls.set_type(cfunc, locator, reduced)
+        return cls.set_type(owner, locator, reduced)
 
     @classmethod
-    def set_type(cls, func, variable, type):
-        '''Apply the given `type` to the `variable` belonging to the function `func`.'''
+    def set_type(cls, *args):
+        '''Apply the given type to the `variable` from the specified `function`.'''
+        if len(args) not in {2, 3}:
+            raise exceptions.InvalidParameterError(u"{:s}.set_type({:s}) : Unable to modify the type of the specified variable due to being called with an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), ', '.join("{!r}".format(item) for item in args), len(args)))
+
+        # unpack the head and tail (type) from the parameters we were given.
+        head, type = args[:-1], args[-1]
         ti = interface.tinfo.parse(None, type, idaapi.PT_SIL) if isinstance(type, types.string) else type
-        fn = func if func is None else function(func)
+        if len(head) > 1 and isinstance(head[0], ida_hexrays_types.mba_t):
+            fn = head[0]
+        elif len(head) > 1 and head[0] is not None:
+            fn = function(*head[:1])
+        else:
+            fn = None
+        variable = head[-1]
 
         # grab the variable locator and entrypoint for the function owning it.
-        locator = variables.by(*filter(None, [fn, variable]))
+        locator = variables.by(*[variable] if fn is None else [fn, variable])
         if fn is None and not cls.has_location(locator):
             description = "{!s}".format(ti)
             raise exceptions.DecompilerError(u"{:s}.set_type({!s}, {!s}, {!r}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), fn, cls.repr_locator(locator), description, idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(locator.defea) if fn is None else fn
 
         # use everything to build the lvar_saved_info_t that we pass to the api.
         lvarinfo = ida_hexrays.lvar_saved_info_t()
@@ -1930,9 +2047,15 @@ class variable(object):
         lvarinfo.type = ti
 
         # now we just need to apply the name to the variable, and return the old one.
-        ea, lvar = cfunc.entry_ea, variables.get(cfunc, locator)
+        ea, lvar = owner.entry_ea, variables.get(owner, locator)
         res = interface.tinfo.copy(lvar.tif)
-        if not ida_hexrays.modify_user_lvar_info(ea, ida_hexrays.MLI_TYPE, lvarinfo):
+
+        if isinstance(owner, ida_hexrays_types.mba_t) and not lvar.set_lvar_type(lvarinfo.type):
+            name, description = utils.string.of(lvar.name), "{!s}".format(ti)
+            raise exceptions.DecompilerError(u"{:s}.set_type({:#x}, {:s}, {!r}) : Unable to call `{:s}({:#x}, {:d}, {!r})` for variable \"{:s}\" defined at {:#x} ({:d}) with size {:+#x}.".format('.'.join([__name__, cls.__name__]), ea, cls.repr_locator(locator), description, utils.pycompat.fullname(lvar.set_lvar_type), ea, ida_hexrays.MLI_TYPE, description, utils.string.escape(name, '"'), lvar.defea, lvar.defblk, lvar.width))
+        elif isinstance(owner, ida_hexrays_types.mba_t):
+            return res
+        elif not ida_hexrays.modify_user_lvar_info(ea, ida_hexrays.MLI_TYPE, lvarinfo):
             name, description = utils.string.of(lvar.name), "{!s}".format(ti)
             raise exceptions.DecompilerError(u"{:s}.set_type({:#x}, {:s}, {!r}) : Unable to call `{:s}({:#x}, {:d}, {!r})` for variable \"{:s}\" defined at {:#x} ({:d}) with size {:+#x}.".format('.'.join([__name__, cls.__name__]), ea, cls.repr_locator(locator), description, utils.pycompat.fullname(ida_hexrays.modify_user_lvar_info), ea, ida_hexrays.MLI_TYPE, description, utils.string.escape(name, '"'), lvar.defea, lvar.defblk, lvar.width))
 
@@ -1940,9 +2063,9 @@ class variable(object):
         # need to stimulate the decompilermonitor state directly.
         import hook
         try:
-            hook.decompilermonitor.lvar_type_changed(cfunc, locator, ti)
+            hook.decompilermonitor.lvar_type_changed(owner, locator, ti)
         finally:
-            hook.decompilermonitor.consume(cfunc)
+            hook.decompilermonitor.consume(owner)
         return res
 
     @classmethod
@@ -1952,18 +2075,29 @@ class variable(object):
         return lvar.width
 
     @classmethod
-    def set_size(cls, func, variable, size):
-        '''Apply the given `size` to the specified `variable` belonging to the function `func`.'''
-        fn = func if func is None else function(func)
+    def set_size(cls, *args):
+        '''Apply the given size to the given `variable` from the specified `function`.'''
+        if len(args) not in {2, 3}:
+            raise exceptions.InvalidParameterError(u"{:s}.set_size({:s}) : Unable to modify the size of the specified variable due to being called with an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), ', '.join("{!r}".format(item) for item in args), len(args)))
+
+        # unpack the head and tail (size) from the parameters we were given.
+        head, size = args[:-1], args[-1]
+        if len(head) > 1 and isinstance(head[0], ida_hexrays_types.mba_t):
+            fn = head[0]
+        elif len(head) > 1 and head[0] is not None:
+            fn = function(*head[:1])
+        else:
+            fn = None
+        variable = head[-1]
 
         # grab the variable locator and the function information if available.
-        locator = variables.by(*filter(None, [fn, variable]))
+        locator = variables.by(*[variable] if fn is None else [fn, variable])
         if fn is None and not cls.has_location(locator):
             raise exceptions.DecompilerError(u"{:s}.set_size({!s}, {!s}, {:d}) : Unable to access the location for the specified variable due to it using an invalid address ({:#x}).".format('.'.join([__name__, cls.__name__]), fn, cls.repr_locator(locator), size, idaapi.as_signed(locator.defea, interface.database.bits())))
-        cfunc = function(locator.defea) if fn is None else fn
+        owner = function(locator.defea) if fn is None else fn
 
         # only thing to do is to hand everything off to the set_width method.
-        ea, lvar = cfunc.entry_ea, variables.get(cfunc, locator)
+        ea, lvar = owner.entry_ea, variables.get(owner, locator)
         result, ti = lvar.width, lvar.tif
         svw_flags = ida_hexrays.SVW_FLOAT if ti.is_float() else ida_hexrays.SVW_SOFT if not ti.is_well_defined() else ida_hexrays.SVW_INT
         if not lvar.set_width(size, svw_flags):
