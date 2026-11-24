@@ -4481,8 +4481,13 @@ class name(object):
             path, tag, version = cls.precompiled(string)
             return path
 
+        # The Microsoft throwinfo data symbols are not demangled by the regular
+        # API, so we synthesize their rendering from embedded type.
+        elif undecorated.startswith(('__TI', '__CT')) and mangled.microsoft.throwable(string):
+            return mangled.microsoft.throwable_declaration(string, flags)
+
         # Figure out whether we're using one of the default flags.
-        if isinstance(flags, types.bool):
+        elif isinstance(flags, types.bool):
             flag = functools.reduce(operator.or_, cls.__flags_declaration if flags else cls.__flags_name, 0)
 
         # Or if we were given explicit flags that we need to use.
@@ -4491,8 +4496,15 @@ class name(object):
 
         # Now we can actually demangle the undecorated string.
         Fdemangle_name = idaapi.demangle_name2 if hasattr(idaapi, 'demangle_name2') else idaapi.demangle_name
-        res = Fdemangle_name(utils.string.to(undecorated), flag)
-        return utils.string.of(res) or ''
+        if string.startswith(('__imp_', '_imp_')):
+            res = Fdemangle_name(utils.string.to(string), flag)
+        else:
+            res = ''
+
+        # If we have a demangled name, then go and return the undecorated one.
+        if res:
+            return utils.string.of(res) or ''
+        return Fdemangle_name(utils.string.to(undecorated), flag) or ''
 
     # now we need to define the mappings and related things that we will use to
     # neutralize the glyphs that make unmangled strings hard to parse. we also
@@ -4552,11 +4564,22 @@ class name(object):
     @classmethod
     def __is_bare_function(cls, string):
         '''Return whether the name specified by `string` is a bare calling-convention decoration.'''
-        MANGLED_UNKNOWN = getattr(idaapi, 'MANGLED_UNKNOWN', 2)
         if string and cls.__regex_bare_function__.match(string):
-            res = idaapi.get_mangled_name_type(utils.string.to(string))
-            return res != MANGLED_UNKNOWN
-        return False
+            res = cls.compiler(string)
+        else:
+            res = 0
+        return True if res else False
+
+    @classmethod
+    def compiler(cls, string):
+        '''Return the `idaapi.MT_` compiler constant for the mangling of the specified `string`.'''
+        stripped = cls.stripped(string)
+        if stripped and hasattr(ida, 'demangle_name'):
+            signed = ida.demangle_name(None, stripped.encode('utf-8'), 0, idaapi.DQT_NAME_TYPE)
+        else:
+            signed = idaapi.ME_NOCOMP
+        result = idaapi.as_uint32(signed)
+        return 0 if result & 0x80000000 else result & idaapi.M_COMPILER
 
     @classmethod
     def scheme(cls, string):
@@ -4564,18 +4587,28 @@ class name(object):
         undecorated = cls.stripped(string)
         if not undecorated:
             return 'unknown'
-        elif undecorated[0] == '?':
+        elif undecorated.startswith('__@@_PchSym_@'):
+            return 'precompiled'
+        elif undecorated.startswith(('__TI', '__CT')) and mangled.microsoft.throwable(string):
             return 'microsoft'
-        elif undecorated.startswith('_Z') or undecorated.startswith('__Z'):
-            return 'itanium'
         elif undecorated.startswith('_R'):
             return 'rust'
         elif undecorated.startswith('_$s') or undecorated.startswith('$s') or undecorated.startswith('$S'):
             return 'swift'
-        elif undecorated.startswith('__@@_PchSym_@'):
-            return 'precompiled'
+        elif undecorated.startswith('?'):
+            return 'microsoft'
         elif cls.__is_bare_function(undecorated):
             return 'bare'
+        else:
+            compiler = cls.compiler(undecorated)
+
+        # Otherwise we fall back to the compiler detection from the demangler.
+        if compiler in {idaapi.MT_MSCOMP, idaapi.MT_BORLAN, idaapi.MT_WATCOM}:
+            return 'microsoft'
+        elif compiler in {idaapi.MT_GNU, idaapi.MT_GCC3, idaapi.MT_VISAGE}:
+            return 'itanium'
+        elif undecorated.startswith('_Z') or undecorated.startswith('__Z'):
+            return 'itanium'
         return 'unknown'
 
     @classmethod
