@@ -2885,6 +2885,95 @@ class snippet(object):
             return result
 
         @classmethod
+        def trampoline(cls, block, destination, *ea):
+            '''Insert a new microblock after the specified `block` that transfers execution to the given `destination` and returns it.'''
+            mcode, description = block.mba, ''.join(", {!r}".format(item) for item in ea)
+            [address] = ea if len(ea) == 1 else [block.tail.ea if block.tail else block.start]
+
+            # Refuse any block but the one before the exit, as the new block is
+            # always inserted in front of the exit and would not be after it.
+            if block.serial != mcode.qty - 2:
+                raise exceptions.InvalidParameterError(u"{:s}.trampoline({:d}, {!r}{:s}) : Unable to insert a trampoline after the given microblock ({:d}) as it is not the last block ({:d}) before returning.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, mcode.qty - 2))
+
+            # Refuse more than one address for the new block.
+            elif len(ea) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.trampoline({:d}, {!r}{:s}) : Unable to insert a trampoline after the given microblock ({:d}) with more than one address ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, len(ea)))
+
+            # Refuse a destination that is neither a block nor a serial.
+            elif not isinstance(destination, (types.integer, ida_hexrays_types.mblock_t)):
+                raise exceptions.InvalidParameterError(u"{:s}.trampoline({:d}, {!r}{:s}) : Unable to insert a trampoline after the given microblock ({:d}) to a destination that is an unsupported type ({!s}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, destination.__class__))
+
+            # Refuse a serial that is not one of the blocks of the microcode.
+            elif isinstance(destination, types.integer) and not 0 <= destination < mcode.qty:
+                raise exceptions.InvalidParameterError(u"{:s}.trampoline({:d}, {!r}{:s}) : Unable to insert a trampoline after the given microblock ({:d}) to a destination ({:d}) that is not one of the blocks from the microcode.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, destination))
+
+            # Resolve the destination before the insert renumbers the exit, and
+            # give the new block the range of the instruction address. Then we
+            # can connect it to the destination with a goto instruction.
+            target = mcode.get_mblock(destination) if isinstance(destination, types.integer) else destination
+            trampoline = cls.new(mcode)
+            trampoline.start, trampoline.end = address, address + 1
+            cls.connect(trampoline, target)
+            return trampoline
+
+        @classmethod
+        def fallthrough(cls, block, destination, *ea):
+            '''Make the specified `block` fall through to the `destination` and return the block that is holding the destination.'''
+            processor, mcode = processors.hexrays, block.mba
+            description = ''.join(", {!r}".format(item) for item in ea)
+
+            # Refuse more than one address for a trampoline.
+            if len(ea) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.fallthrough({:d}, {!r}{:s}) : Unable to make the given microblock ({:d}) fall-through with more than one address ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, len(ea)))
+
+            # Refuse a destination that is neither a block nor a serial.
+            elif not isinstance(destination, (types.integer, ida_hexrays_types.mblock_t)):
+                raise exceptions.InvalidParameterError(u"{:s}.fallthrough({:d}, {!r}{:s}) : Unable to make the given microblock ({:d}) fall-through to a destination of an unsupported type ({!s}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, destination.__class__))
+
+            # Refuse a serial that is not one of the blocks of the microcode.
+            elif isinstance(destination, types.integer) and not 0 <= destination < mcode.qty:
+                raise exceptions.InvalidParameterError(u"{:s}.fallthrough({:d}, {!r}{:s}) : Unable to make the given microblock ({:d}) fall-through to a destination ({:d}) that is not one of the blocks from the microcode.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, destination, description, block.serial, destination))
+
+            # A block that does not branch, which includes an empty block, gets
+            # a goto to the destination appended to it.
+            elif not processor.instruction.branches(block.tail):
+                return cls.connect(block, destination)
+
+            # A goto never falls through, so there is nothing to return.
+            elif block.tail.opcode == ida_hexrays.m_goto:
+                return None
+
+            # Anything else falls through when it is not take, so the edge gets
+            # a block that goes to the specified destination.
+            return cls.trampoline(block, destination, *ea)
+
+        @classmethod
+        def sever(cls, block, instruction):
+            '''Split the specified `block` after the given `instruction` into a new tail that has the same range and continues to the block that follows returning the tail.'''
+            minsn = block.head
+
+            # Find the instruction in the block, as splitting a block after an
+            # instruction from another block would corrupt both of the blocks.
+            while minsn and int(minsn.this) != int(instruction.this):
+                minsn = minsn.next
+
+            # Refuse an instruction that does not belong to the block.
+            if not minsn:
+                raise exceptions.InvalidParameterError(u"{:s}.sever({:d}, {:#x}) : Unable to sever the given microblock ({:d}) after an instruction ({:#x}) that does not belong to it.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, block.serial, instruction.ea))
+
+            # Remember the block that followed before the split moves the exit,
+            # and then move the instructions afterwards into a tail.
+            continuation = block.mba.get_mblock(block.serial + 1)
+            tail = cls.split(block, instruction)
+
+            # Merging a tail without a range can add a branch with no address
+            # (INTERR 50795). So, we give it the range of the instruction and
+            # then make it continue to the block following the original block.
+            tail.start, tail.end = instruction.ea, instruction.ea + 1
+            cls.fallthrough(tail, continuation, instruction.ea)
+            return tail
+
+        @classmethod
         def connect(cls, block, id):
             '''Append a microinstruction to the specified `block` that transfers execution to the block specified by `id`.'''
             processor, target = processors.hexrays, id.serial if isinstance(id, ida_hexrays.mblock_t) else id
@@ -2895,12 +2984,28 @@ class snippet(object):
 
         @classmethod
         def insert(cls, block, instruction, *destination):
-            """Insert the specified `instruction` before the `destination` microinstruction in the specified `block`.
+            """Insert the specified `instruction` before the `destination` instruction in the specified `block`.
 
             If no `destination` is specified, then insert it at the beginning of the block.
             """
             [anchor] = destination if destination else [None]
-            block.insert_into_block(instruction, anchor.prev if anchor else anchor)
+            previous = anchor.prev if anchor else anchor
+
+            # A single instruction is inserted before the destination.
+            if not isinstance(instruction, types.ordered):
+                block.insert_into_block(instruction, previous)
+                return block
+
+            # Refuse a list holding anything but an instruction, before any of
+            # the instructions from the list have been inserted into the block.
+            elif not all(isinstance(minsn, ida_hexrays_types.minsn_t) for minsn in instruction):
+                raise exceptions.InvalidParameterError(u"{:s}.insert({:d}, {!r}{:s}) : Unable to insert the provided list of instructions into the specified microblock ({:d}) as the list contains items that are of an unsupported type.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction, ", {:#x}".format(anchor.ea) if anchor else '', block.serial))
+
+            # Each instruction of the list is inserted after the one before it,
+            # which keeps the order of the list in front of the destination.
+            for minsn in instruction:
+                block.insert_into_block(minsn, previous)
+                previous = minsn
             return block
 
         @classmethod
@@ -2911,6 +3016,59 @@ class snippet(object):
             """
             block.insert_into_block(instruction, *destination if destination else [block.tail])
             return block
+
+        @classmethod
+        def replace_result(cls, block, instruction, value):
+            '''Keep the call assigned by the `instruction` from the specified `block` as a bare call, assigning `value` to its destination after it, and returning that new assignment.'''
+            processor = processors.hexrays
+            minsn = processor.instruction.copy(instruction, left=value, iprops=instruction.iprops & ida_hexrays.IPROP_FPINSN)
+            bare = processor.instruction.bare(instruction, instruction)
+            cls.append(block, minsn, bare)
+            return minsn
+
+        @classmethod
+        def divide(cls, block, instruction, sizes):
+            '''Split the move `instruction` from the specified `block` in place into consecutive moves of the given `sizes` and return them in order.'''
+            processor, selected = processors.hexrays, [size for size in sizes]
+
+            # Refuse an instruction that is not a move.
+            if instruction.opcode != ida_hexrays.m_mov:
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the given microinstruction ({:d}) as it is not a move ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.opcode, ida_hexrays.m_mov))
+
+            # Refuse to divide the move into nothing.
+            elif not selected:
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the move at {:#x} without any selected sizes.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.ea))
+
+            # Refuse any size that is not a positive integer.
+            elif not all(isinstance(size, types.integer) and size > 0 for size in selected):
+                invalid = [size for size in selected if not isinstance(size, types.integer) or size <= 0]
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the move at {:#x} using a size that is of an unsupported type ({!r}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.ea, invalid[0]))
+
+            # Refuse sizes that do not add up to the size of the destination.
+            elif sum(selected) != instruction.d.size:
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the move at {:#x} into sizes whose total ({:d}) is not the size of its destination ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.ea, sum(selected), instruction.d.size))
+
+            # A move with no scalar or vector representation, such as a large
+            # value for an expression (INTERR 50708) or an invalid operand
+            # (INTERR 50757) will cause the verifier to fail. So, each piece of
+            # is taken from a copy of the move before any of them is changed.
+            template, pieces, offset = ida_hexrays.minsn_t(instruction), [], 0
+            for size in selected:
+                l = processor.operand.piece(template.l, offset, size)
+                d = processor.operand.piece(template.d, offset, size)
+                pieces.append((l, d))
+                offset += size
+
+            # The first piece reuses the instruction, and each one after it is
+            # a copy of the move that is inserted after the piece before it.
+            result = []
+            for index, (left, destination) in enumerate(pieces):
+                minsn = ida_hexrays.minsn_t(template) if index else instruction
+                minsn.l, minsn.d = left, destination
+                if index:
+                    block.insert_into_block(minsn, result[-1])
+                result.append(minsn)
+            return result
 
         @classmethod
         def nop(cls, block, instruction):
@@ -2932,6 +3090,15 @@ class snippet(object):
             '''Update the address of every instruction in the specified `block` to the address `ea`.'''
             processor = processors.hexrays
             minsn = block.head
+
+            # A callable gives each instruction an address and keeps the range.
+            if callable(ea):
+                while minsn:
+                    processor.instruction.retarget(minsn, ea(minsn))
+                    minsn = minsn.next
+                return block
+
+            # Otherwise every instruction and the range of the block get `ea`.
             while minsn:
                 processor.instruction.retarget(minsn, ea)
                 minsn = minsn.next
@@ -2971,18 +3138,10 @@ class snippet(object):
         def references(cls, block):
             '''Collect the explicit block-reference targets in the specified `block`.'''
             seen, result = {target for target in []}, []
-
-            # define a closure that will iterate through all of the
-            # block-reference microoperands.
-            def collect(mop):
-                '''Collect the target of the microoperand specified by `mop`.'''
-                if mop and mop.t == ida_hexrays.mop_b and mop.b not in seen:
+            for mop in snippet.operands(block, lambda mop: mop and mop.t == ida_hexrays.mop_b):
+                if mop.b not in seen:
                     result.append(mop.b), seen.add(mop.b)
-                return
-
-            # collect the block-reference targets from the microoperands
-            # belonging to all the instructions in the provided block.
-            cls.apply_operands(block, collect)
+                continue
             return result
 
         @classmethod
@@ -3155,7 +3314,11 @@ class snippet(object):
                     encoded = list.encode(storage)
 
                     # Figure out whether we are seeding a block or criteria.
-                    iterable = [block] if isinstance(block, (types.integer, ida_hexrays.mblock_t)) else (id for id, _ in block)
+                    if isinstance(block, (types.integer, ida_hexrays.mblock_t)):
+                        iterable = [block]
+                    else:
+                        coordinates = (processors.hexrays.chain.coordinate(mcode, item) for item in block)
+                        iterable = (coordinate[0] for coordinate in coordinates)
                     seeds = ((encoded, block) for block in map(Fblock, iterable))
                     result.extend(seeds)
                 continue
@@ -3406,13 +3569,7 @@ class snippet(object):
             mcode, [storage] = snippet(mba), locations if locations else [()]
 
             # First we will normalize the anchor we are reaching for.
-            if isinstance(anchor, types.integer):
-                block, index = anchor, -1
-            elif isinstance(anchor, ida_hexrays.mblock_t):
-                block, index = anchor.serial, -1
-            else:
-                mblock, index = anchor
-                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            block, index = processors.hexrays.chain.coordinate(mcode, anchor)
             region = mcode.get_lvars_region()
 
             # Resolve the single storage or collection argument into a flat
@@ -3471,13 +3628,7 @@ class snippet(object):
             mcode, [storage] = snippet(mba), locations if locations else [()]
 
             # First we need to normalize the anchor we're trying to reach.
-            if isinstance(anchor, types.integer):
-                block, index = anchor, -1
-            elif isinstance(anchor, ida_hexrays.mblock_t):
-                block, index = anchor.serial, -1
-            else:
-                mblock, index = anchor
-                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            block, index = processors.hexrays.chain.coordinate(mcode, anchor)
             region = mcode.get_lvars_region()
 
             # Resolve the single storage or collection argument into a flat
@@ -3528,12 +3679,16 @@ class snippet(object):
 
     @classmethod
     def apply_operands(cls, target, callable, *args, **kwds):
-        '''Apply the specified `callable` to every operand of the instruction or block `target`, in place.'''
+        '''Apply the specified `callable` to every operand of the instruction, block, or microcode `target`, in place.'''
         processor = processors.hexrays
         if isinstance(target, ida_hexrays_types.mblock_t):
             return cls.block.apply_operands(target, callable, *args, **kwds)
         elif isinstance(target, ida_hexrays_types.minsn_t):
             return processor.instruction.apply_operands(target, callable, *args, **kwds)
+        elif isinstance(target, ida_hexrays_types.mba_t):
+            for mblock in map(target.get_mblock, range(target.qty)):
+                cls.block.apply_operands(mblock, callable, *args, **kwds)
+            return target
         raise exceptions.InvalidParameterError(u"{:s}.apply_operands({!s}, {:s}) : Unable to apply the provided callable ({!s}) to the operands from the unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), target, utils.pycompat.fullname(callable), callable, target.__class__))
 
     @classmethod
@@ -3566,11 +3721,12 @@ class snippet(object):
             lvar.location.set_stkoff(0 - interface.function.frame_offset(fn, -offset))
         elif isinstance(locator, internal.types.tuple):
             defea, atype, alocinfo = locator
-            lvar.location = variable.new_locator(defea, variable.copy_vdloc(atype, alocinfo))
+            lvar.location = variable.copy_vdloc(atype, alocinfo)
             width = -1
         elif isinstance(locator, ida_hexrays_types.lvar_locator_t):
             defea, width = locator.defea, -1
             atype, alocinfo = interface.tinfo.location_raw(locator.location)
+            lvar.location = variable.copy_vdloc(atype, alocinfo)
         elif isinstance(locator, interface.register_t):
             selected = microarchitecture.select(locator, *[8 * attributes['width']] if 'width' in attributes else [])
             defea, width = idaapi.BADADDR, selected.size
@@ -3634,22 +3790,65 @@ class snippet(object):
 
     @classmethod
     def anchor(cls, mba, index):
-        '''Update the variable at the given `index` of the microcode specified by `mba` to the microblock that defines it.'''
+        '''Update the variable at the given `index` or each variable of a container of indices, of the microcode specified by `mba` to the microblock that defines it.'''
         mcode = cls(mba)
         lvars = variables(mcode)
+
+        # Anchor a variable to its definition to avoid a situation where the
+        # `defblk` of the variable is refused by the decompiler (INTERR 50895).
+        if isinstance(index, types.unordered):
+            result, found = {}, {item for item in []}
+
+            # Keep the indices in their order of first appearance, each of them
+            # anchored to the entry block until the walk finds its definition.
+            for item in index:
+                if not isinstance(item, types.integer):
+                    raise exceptions.InvalidParameterError(u"{:s}.anchor({:#x}, {!r}) : Unable to anchor the variable at the given index ({!r}) within the microcode ({:#x}) due to it being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), index, item, cls.address(mcode), item.__class__))
+
+                # Every index starts out anchored to the entry block.
+                result.setdefault(item, 0)
+
+            # Walk the instructions once, keeping the first block that defines
+            # each variable, and stop as soon as every variable has been found.
+            for mblock, _, minsn in cls.instructions(mcode):
+                destination = minsn.d and minsn.d.t == ida_hexrays.mop_l and minsn.d.l
+
+                # Only the first definition of each variable is kept.
+                if destination and destination.idx in result and destination.idx not in found:
+                    result[destination.idx] = mblock.serial
+                    found.add(destination.idx)
+
+                # Every variable has its definition, so there is nothing left.
+                if len(found) == len(result):
+                    break
+                continue
+
+            # Update each variable to its block, and return them by index.
+            for item, block in result.items():
+                lvars[item].defblk = block
+            return result
+
+        # Refuse anything that is neither an index nor a container of them.
+        elif not isinstance(index, types.integer):
+            raise exceptions.InvalidParameterError(u"{:s}.anchor({:#x}, {!r}) : Unable to anchor the variables within the microcode ({:#x}) using the specified index due to being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), index, cls.address(mcode), index.__class__))
+
+        # An index is anchored to the first block defining it, or to the entry.
         for mblock, _, minsn in cls.instructions(mba):
             destination = minsn.d and minsn.d.t == ida_hexrays.mop_l and minsn.d.l
             if destination and destination.idx == index:
                 lvars[index].defblk = mblock.serial
                 return mblock.serial
             continue
+
+        # Otherwise it starts at the entrypoint.
         lvars[index].defblk = 0
         return 0
 
     @classmethod
     def arguments(cls, mba):
         '''Return the indices of the argument local variables of the microcode `mba`, in declaration order.'''
-        mcode, result, args = cls(mba), [], mcode.argidx
+        mcode, result = cls(mba), []
+        args = mcode.argidx
         for index in range(args.size()):
             result.append(args[index])
         return result
@@ -3972,8 +4171,7 @@ class snippet(object):
             return
 
         # visit every operand in the blocks to collect the referenced locals.
-        for mblock in map(mcode.get_mblock, range(mcode.qty)):
-            cls.apply_operands(mblock, collect)
+        cls.apply_operands(mcode, collect)
         return result
 
     @classmethod
@@ -4187,8 +4385,7 @@ class snippet(object):
 
         # visit every operand in every block to count the number of
         # microoperands of each type.
-        for mblock in map(mcode.get_mblock, range(mcode.qty)):
-            cls.apply_operands(mblock, collect)
+        cls.apply_operands(mcode, collect)
         return counts
 
     @classmethod
@@ -4245,6 +4442,30 @@ class snippet(object):
         mcode.stacksize += extent
         mcode.inargoff += extent
         mcode.fullsize += extent
+
+        # now that we've adjusted the regions, we need to shift the variables so
+        # that they're at the same point in the same regions (INTERR 51053).
+        for index in range(mcode.vars.size()):
+            location = mcode.vars[index].location
+            if location.is_stkoff() and location.stkoff() < base:
+                continue
+            elif location.is_stkoff():
+                location.set_stkoff(location.stkoff() + extent)
+            continue
+
+        # define a closure that translates the stack operands that are pointing
+        # into the old frame so that they point at the same spot in the new one.
+        def relocate(mop):
+            '''Move the stack-variable microoperand specified by `mop` up by the reserved extent if it is above the old frame.'''
+            if mop.t == ida_hexrays.mop_S and mop.s.mba.this == mcode.this:
+                if mop.s.off < base:
+                    return
+                mop.s.off += extent
+            return
+
+        # now we can adjust all the blocks in the microcode translating each
+        # microoperand so that they point at the right spot in the new frame.
+        cls.apply_operands(mcode, relocate)
         return base
 
     @classmethod
@@ -4328,13 +4549,27 @@ class snippet(object):
             indices.append(index)
 
         # Removing the blocks renumbers the ones that remain, so the caller can
-        # not hold onto any of the coordinates from before the pruning.
+        # not hold onto any of the coordinates from before the pruning. If any
+        # are unreachable from a collapse avoid complaints (INTERR 51813).
         ok = mcode.remove_empty_and_unreachable_blocks()
         mcode = cls.rebuild(mcode)
 
-        # Update each of the variables to the block that now defines it.
-        for index in indices:
-            cls.anchor(mcode, index)
+        # FIXME
+        # A `goto` whose target became the next block is left behind as a lone
+        # `m_nop`, which ctree generation refuses (INTERR 50409). So we remove
+        # each of them, and rebuild the graph again if we found any.
+        stripped = 0
+        for mblock in map(mcode.get_mblock, range(mcode.qty)):
+            minsn = mblock.head
+            if minsn and minsn.next is None and minsn.opcode == ida_hexrays.m_nop:
+                mblock.remove_from_block(minsn)
+                stripped += 1
+            continue
+        mcode = cls.rebuild(mcode) if stripped else mcode
+
+        # Update each of the variables to the block that defines it. If we spill
+        # but do not anchor, then the decompiler refuses it (INTERR 50895).
+        cls.anchor(mcode, indices)
         return mcode
 
     @classmethod
@@ -4354,6 +4589,157 @@ class snippet(object):
         for mblock in map(mcode.get_mblock, range(mcode.qty)):
             mblock.build_lists(False)
         return mcode
+
+    @classmethod
+    def widths(cls, mba, callable):
+        '''Return a dictionary mapping each key returned from the given `callable` returns for an operand of the microcode `mba` to its widest access.'''
+        mcode, result = cls(mba), {}
+        nbytes, _ = divmod(interface.database.bits(), 8)
+
+        # Define a closure that keeps the widest access of each operand.
+        def collect(mop):
+            '''Keep the widest access for the operand specified by `mop`.'''
+            item = callable(mop)
+            if item is not None:
+                size = result.get(item, 0)
+                result[item] = max(size, nbytes if mop.size <= 0 else mop.size)
+            return
+
+        # Visit every operand of the microcode to collect each key's width.
+        cls.apply_operands(mcode, collect)
+        return result
+
+    @classmethod
+    def operands(cls, target, *predicate):
+        '''Yield every nested microoperand from the instruction, block, or microcode `target` that satisfies the given `predicate`.'''
+        mops, [predicate] = [], predicate if predicate else [None]
+
+        # Define a closure that collects each operand satisfying the predicate.
+        def collect(mop):
+            '''Collect the microoperand specified by `mop` if it satisfies the given `predicate`.'''
+            if predicate and predicate(mop):
+                mops.append(mop)
+            elif not predicate:
+                mops.append(mop)
+            return
+
+        # Collect all of the nested operands from the specified target so that
+        # we can yield each collected operand at the exact same time.
+        applied = cls.apply_operands(target, collect)
+        for mop in mops:
+            yield mop
+        return
+
+    @classmethod
+    def origin(cls, mba, ea):
+        '''Return the mapped address that the fictitious address `ea` of the microcode `mba` was allocated for.'''
+        mcode, origin = cls(mba), ea
+
+        # Follow each fictitious address to the address it was allocated for,
+        # until it is a mapped address or it is an address that maps to itself.
+        while not idaapi.is_mapped(origin):
+            following = mcode.map_fict_ea(origin)
+
+            # An address that maps to itself has no other address to follow.
+            if following == origin:
+                break
+
+            # Otherwise, continue with the address that it was allocated for.
+            origin = following
+        return origin
+
+    @classmethod
+    def contract(cls, mba, keep):
+        '''Redirect each edge leaving the blocks in `keep` from the microcode `mba` to the block that it contracts to and return the rewritten microcode.'''
+        mcode = cls(mba)
+        exit = mcode.qty - 1
+
+        # Walk every block, rerouting each edge that leaves a block in `keep`
+        # to the block that it contracts to without rebuilding the graph.
+        for block in range(mcode.qty):
+            mblock = mcode.get_mblock(block)
+
+            # The exit block does not have any edges that can be contracted.
+            if block == exit:
+                continue
+
+            # A block that is not kept is dropped along with each of its edges.
+            elif block not in keep:
+                continue
+
+            # Reroute each edge leaving the kept block to the block that it
+            # contracts to, which is the next kept block or the exit block.
+            for target in mblock.succset:
+                if target not in keep:
+                    destination = cls.contraction(mcode, target, keep)
+                    cls.reroute(mcode, block, {target}, destination)
+                continue
+            continue
+        return mcode
+
+    @classmethod
+    def opaque(cls, mba, block, size, type=None, *hint, **attributes):
+        '''Return an opaque microoperand of the given `size` and `type` owned by the specified `block` of the microcode `mba`.'''
+        mcode, processor = cls(mba), processors.hexrays
+        if len(hint) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.opaque({:#x}, {!r}, {!r}, {!r}{:s}) : Unable to create an opaque value within the specified microcode ({:#x}) with more than one value for the hint ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), block, size, type, ''.join(", {!r}".format(item) for item in hint), cls.address(mcode), len(hint)))
+
+        # The value is a fresh register before variables are allocated, and a
+        # variable owned by the `block` is never assigned after that.
+        fresh = processor.operand.opaque(mcode, block, size, type, *hint, **attributes)
+
+        # A never-defined scratch register is live at the entry, and allocating
+        # variables turns it into a register argument (INTERR 52368, 51049), so
+        # we paird with an undefined instruction that is placed before its use.
+        if cls.immature(mcode):
+            address = attributes.get('ea', cls.address(mcode))
+            undefined = processor.instruction.undefine(address, processor.operand.copy(fresh))
+            return fresh, undefined
+
+        # Otherwise we avoid assigning the variable since you can't have an
+        # undefined instruction with mature code (INTERR 50409).
+        mcode.vars[fresh.l.idx].set_user_name()
+        return fresh, None
+
+    @classmethod
+    def storage(cls, mba, width):
+        '''Return a location for a temporary of `width` bytes in the microcode `mba` by allocating a temporary register or reserving a spot in the frame.'''
+        mcode = cls(mba)
+
+        # If it is a valid width, then return a temporary register.
+        if width <= 16:
+            return processors.hexrays.register.allocate(mcode, width)
+
+        # If the temporary register is wider than 16 bytes (INTERR 50421), then
+        # we reserve a slot for it in the frame.
+        fn = interface.function.by(cls.address(mcode))
+        reserved = cls.frame_reserve(mcode, width)
+        location = interface.location_t(reserved, width)
+        return interface.function.frame_offset(fn, location)
+
+    @classmethod
+    def frame_rehome(cls, mba, variables):
+        '''Move each of the specified `variables from the microcode `mba` onto a new slot of its frame and return the ones that were moved.'''
+        mcode, selected = cls(mba), [index for index in variables]
+        nbytes, _ = divmod(interface.database.bits(), 8)
+
+        # Check every index before any of the variables have been moved.
+        for index in selected:
+            if not isinstance(index, types.integer):
+                raise exceptions.InvalidParameterError(u"{:s}.frame_rehome({:#x}, {!r}) : Unable to move the variable at the given index ({!r}) within the microcode ({:#x}) due to it being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), selected, index, cls.address(mcode), index.__class__))
+            elif not 0 <= index < mcode.vars.size():
+                raise exceptions.InvalidParameterError(u"{:s}.frame_rehome({:#x}, {!r}) : Unable to move the variable at the given index ({:d}) as it is not within the available range for the variables in the microcode ({:#x}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), selected, index, cls.address(mcode)))
+            continue
+
+        # Each variable gets a slot of its width that is reserved in the frame,
+        # and `minstkref` is lowered here since `frame_reserve` does not (B9).
+        for index in selected:
+            variable = mcode.vars[index]
+            width = variable.width if variable.width > 0 else nbytes
+            stkoff = cls.frame_reserve(mcode, width)
+            variable.location.set_stkoff(stkoff)
+            mcode.minstkref = min(mcode.minstkref, stkoff)
+        return selected
 
     @classmethod
     def materialize_variable(cls, mba, block, instruction, expression, **attributes):
@@ -4387,11 +4773,14 @@ class snippet(object):
         if ti and ti.is_well_defined() and interface.tinfo.size(ti) != width:
             ti = None
 
-        # reserve space for a frame variable or allocate a register so that we
-        # can create an instruction containing the expression result.
+        # there is no such thing as a register wider than 16 (INTERR 50421), so
+        # we avoid that by reserving space for the variable in the frame so that
+        # we can create an instruction to contain the expression result.
         if width > 16:
             reserved = cls.frame_reserve(mcode, width)
             location = interface.function.frame_offset(fn, interface.location_t(reserved, width))
+
+        # otherwise, we can allocate space for the variable using a register.
         else:
             location = processor.register.allocate(mcode, width)
         attributes.setdefault('ea', ea)
@@ -4513,7 +4902,19 @@ class snippet(object):
         mcode = cls(mba)
         selection, exit = cls.keep(mcode, blocks), mcode.qty - 1
         keep = {id for id in cls.slice.closed(mcode, sorted(selection))}
-        for block in range(mcode.qty):
+
+        # if we're supposed to preserve the microcode structure, then
+        # a block whose edges all stay in the kept set is left untouched.
+        if preserve:
+            mcode = cls.contract(mcode, keep)
+            collapsible = ()
+
+        # if we don't need to preserve the structure, then collapse it.
+        else:
+            collapsible = range(mcode.qty)
+
+        # If we were given blocks to collapse, then go ahead and do it.
+        for block in collapsible:
             if block == exit:
                 continue
             elif block not in keep:
@@ -4521,22 +4922,15 @@ class snippet(object):
             else:
                 mblock = mcode.get_mblock(block)
 
-            # get the successors of the current microblock, and use them to get
-            # all the blocks that we will be contracting and discarding.
+            # get the successors of the current microblock so that we can
+            # find the first kept block after it that it collapses into.
             successors = sorted(mblock.succset)
-            discarding = [target for target in successors if target not in keep]
 
-            # if we're supposed to preserve the microcode structure, then
-            # reroute each edge to contract the kept set to the retained block.
-            leaving = discarding if preserve else []
-            if leaving:
-                [cls.reroute(mcode, block, {target}, cls.contraction(mcode, target, keep)) for target in leaving]
-
-            # if there aren't any successors, then we don't need to do anything.
-            elif not successors:
+            # if there aren't any successors, then there is nothing to do.
+            if not successors:
                 continue
 
-            # if we don't need to preserve the structure, then collapse it.
+            # otherwise, collapse it into the first kept block after it.
             else:
                 forward = (target for target in successors if target in keep and target > block)
                 connected = cls.block.collapse(mblock, next(forward, exit))
