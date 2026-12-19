@@ -5032,20 +5032,22 @@ class snippet(object):
                 return True
 
             # define some closures that can be used to check the storage type.
+            # the splice can only move a value between a single register, an
+            # ordered pair of registers, or a stack location for an argument.
             def register_based_storage(name, type, storage):
                 '''Return whether the specified `storage` is a register or a pair of registers.'''
                 if isinstance(storage, interface.register_t):
                     return True
                 elif not isinstance(storage, internal.types.list):
                     return False
-                elif not storage:
+                elif len(storage) != 2:
                     return False
                 return all(isinstance(item, interface.register_t) for item in storage)
 
             def argument_storage(name, type, storage):
                 '''Return whether the specified `storage` is register-based or frame-based.'''
                 if storage is None:
-                    return True
+                    return False
                 elif register_based_storage(name, type, storage):
                     return True
                 elif isinstance(storage, interface.location_t):
@@ -5126,6 +5128,13 @@ class snippet(object):
                 continuation, tail = edgeblock, None
 
             # FIXME:
+            # 50795 means an instruction's address is BADADDR (➕ verify.cpp:467). In every failing request, exactly two gotos at BADADDR appear during the final immature.advance.
+            # - Running mba.combine_blocks() by hand on the microcode just before that advance adds the same two gotos. The INTERR comes from that pass merging blocks.
+            # - One of the merged blocks is a tail that the splice split off after a call. When the tail already ends in a goto, the splice never gives it an address range, so it keeps start = end = BADADDR. The other two tail cases do get
+            #   the call's range.
+            # - Giving those blocks a range before the advance removes the bad gotos, and the grafts succeed.
+            # - Four other variants (changing the clones' ranges or addresses) did not help, because none of them touches that tail.
+
             # give the tail the range of the call even if it has a goto, as
             # merging it can add a goto that has no address (INTERR 50795).
             else:
@@ -6530,8 +6539,11 @@ class snippet(object):
         attributes.setdefault('ea', ea)
 
         # if the microcode is immature then the decompiler has not allocated
-        # its variables. so when we spill large values, they need to go into a
-        # stackvar to avoid the optmimizer complaining about it. (INTERR 50291).
+        # its variables which means the optimizer will need to renumber its
+        # `lvar_t.defblk` (INTERR 51231), the `ida_hexrays.MBA2_LVARNAMES_OK`
+        # flag will remain during the advance (INTERR 51504), and an unknown
+        # cause will error (INTERR 50322). so, when we spill large values they
+        # need a stackvar to avoid the optimizer complaining (INTERR 50291).
         if cls.immature(mcode) and width > 16:
             res = interface.location_t(reserved, width)
             target = processor.operand.stackvar(mcode, reserved, width)
@@ -6542,7 +6554,7 @@ class snippet(object):
             res = location
             target = processor.operand.register(location.id, width)
 
-        # if the microcode is mature, then we just shovel it into a variable.
+        # if the microcode is mature, then we can shovel it into a variable.
         else:
             res = cls.new_variable(mcode, location, ti, **attributes)
             target = processor.operand.variable(mcode, res, 0, width)
@@ -6700,7 +6712,7 @@ class snippet(object):
         # subcalls can actually be nested inside a larger expression as a
         # subinstruction. so we pair each one with the operand for the call.
         pairs = []
-        for minsn in cls.block(mcode, mblock):
+        for minsn in cls.block(mcode, mblockcall):
             iterable = processor.instruction.operands(minsn, lambda mop: processor.operand.references(mop, call))
             mops = [] if minsn.this == call.this else iterable
             pairs.extend((minsn, mop) for mop in mops)
@@ -6712,12 +6724,12 @@ class snippet(object):
         elif not branching and calling and processor.instruction.is_assignment(container) and processor.operand.references(container.l, call):
             call = container
         elif not branching and calling:
-            temporary, call = cls.materialize_variable(mcode, mblock, container, slot)
+            temporary, call = cls.materialize_variable(mcode, mblockcall, container, slot)
             hoisted.append(temporary)
 
         # dispatch to the immature splice once the call is a proper statement.
         if cls.immature(mcode):
-            scratch, callmap = cls.immature.splice(mcode, mblock, call, target)
+            scratch, callmap = cls.immature.splice(mcode, mblockcall, call, target)
             registers = itertools.chain(scratch, hoisted)
             return [register for register in registers], callmap
 
@@ -8828,6 +8840,24 @@ class code(snippet):
                     logging.warning(u"{:s}.graft_calls({:#x}, {!r}) : Abandoning the graft for the call at {:#x} because the callee microcode for ({:#x}/{:d}) cannot be grafted into the caller at its maturity ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mba), targets, ea, callee, target.maturity, mba.maturity))
                     continue
 
+                # FIXME
+                # The control-flow guard pass of the decompiler skips only the
+                # guard calls whose addresses it holds, and generating any
+                # microcode replaces these addresses. As the callee microcode
+                # might not be the last one generated (such as when the caller
+                # had to be decompiled), we regenerate the microcode for the
+                # function that the callee belongs to far enough for that pass
+                # to run (preoptimized), and discard it. Otherwise advancing it
+                # turns its resolved guard calls again, which then call through
+                # a register that nothing assigns.
+                origin = cls.address(target)
+                if interface.function.has(origin):
+                    res, regenerated, failure = cls.get(interface.function.by(origin), flags, ida_hexrays.MMAT_PREOPTIMIZED)
+                    if failure:
+                        description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                        logging.warning(u"{:s} : Advancing the callee microcode for ({:#x}/{:d}) without regenerating the microcode for its function at {:#x} due to {:s}.".format(caller_format, callee, target.maturity, origin, description))
+                    del regenerated
+
                 # If the decompiler refuses to advance the callee, then there is
                 # no body at the maturity of the caller that is graftable.
                 res, code = cls.immature.attempt(target, mba.maturity)
@@ -8856,6 +8886,18 @@ class code(snippet):
         if branched and not cls.immature(mba):
             cls.prune(mba, spilled)
 
+            # FIXME
+            # Remove each lone `m_nop` that pruning left where we collapsed a
+            # branch, because ctree generation refuses it (INTERR 50409).
+            stripped = 0
+            for mblock in map(mba.get_mblock, range(mba.qty)):
+                minsn = mblock.head
+                if minsn and minsn.next is None and minsn.opcode == ida_hexrays.m_nop and minsn.ea in collapsed:
+                    mblock.remove_from_block(minsn)
+                    stripped += 1
+                continue
+            cls.rebuild(mba) if stripped else mba
+
         # If the code is immature, then spills are not anchored variables.
         elif branched:
             cls.prune(mba)
@@ -8865,6 +8907,96 @@ class code(snippet):
             if not cls.immature(mba):
                 cls.anchor(mba, local)
             continue
+
+        # FIXME
+        #misc/hexrays.py, `code.__graft_calls`: the splice already marks each `m_ext`
+        #instruction that it copies from the callee with IPROP_DONT_PROP. But it was the
+        #callee's addresses for those instructions that kept the callee's optimizer from
+        #folding the values that they use into their operands. The caller does not have
+        #them, so after the immature splice its optimizer folds those values into the
+        #`m_ext` and the verifier rejects the result (INTERR 50808, and 50807 for one
+        #request). Before the final `immature.advance`, every definition that reaches
+        #the inputs of a marked `m_ext` is now marked with IPROP_DONT_PROP as well. The
+        #walk is transitive, because the optimizer can see through a copy. It goes
+        #backward from the instruction before each `m_ext` (or from the end of each
+        #predecessor when the `m_ext` opens its block) with
+        #`processors.hexrays.chain.reaching`, and keeps a visited set.
+
+        # When processing immature microcode, external instructions have address
+        # information that we can't extract from the caller. So, we figure out
+        # what reaches them and mark them to not propagate (INTERR 50808).
+        if cls.immature(mba):
+            mcode, coordinates, pending, opcode = cls(mba), {}, [], ida_hexrays.m_ext
+            for block in range(mcode.qty):
+                for _, index, minsn in cls.blocks.iterate(mcode, block):
+                    identity = int(minsn.this)
+                    coordinates[identity] = block, index
+                    if minsn.iprops & ida_hexrays.IPROP_DONT_PROP and minsn.contains_opcode(opcode):
+                        pending.append((block, index, minsn))
+                    continue
+                continue
+
+            # FIXME
+            # Walk transitively, because the optimizer can see through a copy
+            # and fold the value into the operand (INTERR 50808 or 50807).
+            protected = {int(minsn.this) for _, _, minsn in pending}
+            while pending:
+                block, index, minsn = pending.pop()
+                uses, mblock = ida_hexrays.mlist_t(), mcode.get_mblock(block)
+                used = snippet.block.uses(mblock, minsn)
+                uses.add(used)
+
+                if uses.empty():
+                    continue
+                elif index > 0:
+                    origins = [(block, index - 1)]
+                else:
+                    origins = [predecessor for predecessor in snippet.blocks.predecessors(mcode, block)]
+
+                # Walk from each origin to every definition that reaches it.
+                for origin in origins:
+                    chains = processor.chain.reaching(mcode, snippet.chain.reaching, origin, uses)
+                    for _, definitions in chains.items():
+                        for definition in definitions:
+                            identity = int(definition.this)
+                            if identity in protected:
+                                continue
+
+                            # FIXME
+                            definition.iprops |= ida_hexrays.IPROP_DONT_PROP
+                            container, place = coordinates[identity]
+                            pending.append((container, place, definition))
+                            protected.add(identity)
+                        continue
+                    continue
+                continue
+            # FIXME: meh
+
+        ## Generating the microcode for a target discards the state that the
+        ## decompiler kept for the caller, and advancing without it undoes the
+        ## values that it propagated into calls (an import that is called
+        ## through a register). So we restore it by generating the microcode of
+        ## the caller at the same maturity, and then discarding it.
+        # The control-flow guard pass of the decompiler turns each call to a
+        # guard dispatch into an indirect call, and keeps the address of each
+        # call that it turned so that it skips them later. Generating the
+        # microcode for any function (such as a target) clears these addresses,
+        # so advancing the caller afterwards turns its calls again after they
+        # were resolved, and an import is then called through a register that
+        # nothing assigns. So we restore the addresses by generating the
+        # microcode of the caller far enough for that pass to run
+        # (preoptimized), and then discarding it.
+        # FIXME: this needs research, and it doesn't seem right. I want to see
+        #        proof of how this affects accuracy and more importantly I want
+        #        proof that it affects the decompiler state more than passively.
+        ea = cls.address(mba)
+        if cls.immature(mba) and interface.function.has(ea):
+            #res, regenerated, failure = cls.get(interface.function.by(ea), flags, mba.maturity)
+            res, regenerated, failure = cls.get(interface.function.by(ea), flags, ida_hexrays.MMAT_PREOPTIMIZED)
+            if failure:
+                description = "error {:#x} at address {!s}".format(res, "{:#x} ({:s})".format(*failure) if failure[-1] else "{:#x}".format(*failure[:-1]))
+                logging.warning(u"{:s} : Advancing the grafted microcode without regenerating the microcode for the caller at {:#x} due to {:s}.".format(caller_format, ea, description))
+            del regenerated
 
         # Advance the microcode maturity so it is a little more responsible.
         cls.immature.advance(mba) if cls.immature(mba) else mba
