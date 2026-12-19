@@ -5086,7 +5086,7 @@ class snippet(object):
         arguments, or variables that were needed while performing the splice.
         """
         mcode, processor, align = cls(mba), processors.hexrays, 0
-        mblock = mcode.get_mblock(block) if isinstance(block, types.integer) else block
+        mblockcall = mcode.get_mblock(block) if isinstance(block, types.integer) else block
         lvars, targetvars = map(variables, [mcode, target])
         nbytes, _ = divmod(interface.database.bits(), 8)
         fn = interface.function.by(cls.address(mcode))
@@ -5107,16 +5107,16 @@ class snippet(object):
 
         # distinguish if we're at a branch site or a call site.
         branching = True if edge else False
-        edgeblock = mblock.mba.get_mblock(edge.b) if branching else None
+        edgeblock = mblockcall.mba.get_mblock(edge.b) if branching else None
 
         # first we validate the target block to make sure we can splice it.
         if target.qty < 3:
-            raise internal.exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {:d}, {:#x}, {:#x}) : Unable to splice the microcode for {:#x} as it has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), mblock.serial, call.ea, cls.address(target), cls.address(target), target.qty))
+            raise internal.exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {:d}, {:#x}, {:#x}) : Unable to splice the microcode for {:#x} as it has no interior microblocks ({:d}) that can be grafted.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), mblockcall.serial, call.ea, cls.address(target), cls.address(target), target.qty))
 
         # the hint is a single optional flag, so we bail if we got more.
         elif len(hint) > 1:
             description = ''.join(", {!r}".format(item) for item in hint)
-            raise internal.exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {:d}, {:#x}, {:#x}{:s}) : Unable to splice the microcode for {:#x} due to an invalid number of parameters ({:d}) for the hint.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), mblock.serial, call.ea, cls.address(target), description, cls.address(target), len(hint)))
+            raise internal.exceptions.InvalidParameterError(u"{:s}.splice({:#x}, {:d}, {:#x}, {:#x}{:s}) : Unable to splice the microcode for {:#x} due to an invalid number of parameters ({:d}) for the hint.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), mblockcall.serial, call.ea, cls.address(target), description, cls.address(target), len(hint)))
 
         # figure if the callee has a result and figure out where to place it.
         lvar_map = {}
@@ -5249,34 +5249,49 @@ class snippet(object):
             localscratch[index] = lvar
             lvar_map[index] = processor.operand.variable(mcode, lvar, 0, width)
 
+        # FIXME
         # the blocks we add all land just before the exit, so a block that
         # only falls through to it loses that edge unless we make it explicit.
+        # splitting the block of a call moves its edge into the tail, but the
+        # block of a branch keeps its own edge, so it needs one too.
         stop = mcode.get_mblock(mcode.qty - 1)
         predecessor = mcode.get_mblock(max(0, mcode.qty - 2))
         closing = cls.block.terminator(predecessor)
         external = predecessor.type == ida_hexrays.BLT_XTRN
-        if predecessor.serial != mblock.serial and not any([closing, external, not predecessor.tail]):
+        unsplit = branching or predecessor.serial != mblockcall.serial
+        if unsplit and not any([closing, external, not predecessor.tail]):
             minsn = cls.block.connect(predecessor, stop.serial)
+
+        # FIXME
+        # a conditional branch also falls through to the exit when it is not
+        # taken, so that edge gets a block of its own that goes there.
+        elif unsplit and closing and ida_hexrays.is_mcode_jcond(closing.opcode):
+            trampoline = cls.block.new(mcode)
+            trampoline.start, trampoline.end = closing.ea, closing.ea + 1
+            minsn = cls.block.connect(trampoline, mcode.qty - 1)
 
         # work out where control resumes after the graft, and for a call split
         # the original block so what comes after it becomes its own tail.
         ea = call.ea
         if branching:
             continuation, tail = edgeblock, None
+
+        # FIXME
+        # give the tail the range of the call even if it has a goto, as
+        # merging it can add a goto that has no address (INTERR 50795).
         else:
-            continuation = mblock.mba.get_mblock(mblock.serial + 1)
-            tail = cls.block.split(mblock, call)
+            continuation = mblockcall.mba.get_mblock(mblockcall.serial + 1)
+            tail = cls.block.split(mblockcall, call)
+            tail.start, tail.end = ea, ea + 1
 
         # if that tail does not already branch somewhere, wire it to fall
         # through into the block where control resumes.
         if tail and not processor.instruction.branches(tail.tail):
-            tail.start, tail.end = ea, ea + 1
             minsn = cls.block.connect(tail, continuation.serial)
 
         # if the tail instead ends in a conditional branch, route it onward
         # through a small intermediate block into where control resumes.
         elif tail and tail.tail.opcode != ida_hexrays.m_goto:
-            tail.start, tail.end = ea, ea + 1
             trampoline = cls.block.new(mcode)
             trampoline.start, trampoline.end = ea, ea + 1
             minsn = cls.block.connect(trampoline, continuation.serial)
@@ -5296,9 +5311,10 @@ class snippet(object):
         blockrefs[0], entry = blockrefs.get(1), blockrefs[1]
 
         # now we can clone the blocks and then collect each of the callsites.
-        callsites, iterable = [], ((target.get_mblock(id), mblock) for id, mblock in cloned)
-        for copied in itertools.starmap(cls.block.copy, iterable):
-            for minsn in filter(processor.instruction.is_call, cls.block(mcode, copied)):
+        [cls.block.copy(target.get_mblock(id), mblock) for id, mblock in cloned]
+        callsites, blocks = [], {clone.serial for _, clone in cloned}
+        for mblock, _, minsn in cls.subcalls(mcode):
+            if mblock.serial in blocks:
                 callee = processor.instruction.callee(minsn)
                 callsites.append((minsn, callee))
             continue
@@ -5335,6 +5351,18 @@ class snippet(object):
             if len(successors) == 1:
                 cls.block.connect(clone, blockrefs[successors[0]])
             continue
+
+        # FIXME
+        # the last clone is the block before the exit of the caller, so a
+        # conditional branch closing it falls through to that exit instead of
+        # to where the exit of the callee was mapped. so that edge gets a block
+        # of its own that goes there.
+        _, last = cloned[-1]
+        closing = cls.block.terminator(last)
+        if closing and ida_hexrays.is_mcode_jcond(closing.opcode):
+            trampoline = cls.block.new(mcode)
+            trampoline.start, trampoline.end = ea, ea + 1
+            cls.block.connect(trampoline, continuation if branching else tail)
 
         # coerce each argument into the variable that we allocated for it.
         entry_block = builtins.next(clone for id, clone in cloned if id in {1})
@@ -5373,10 +5401,19 @@ class snippet(object):
         callmap = {minsn.ea : callee for minsn, callee in callsites}
 
         # now reclassify the control-flow type of every microblock we grafted.
-        blocks = [mblock] if branching else [mblock, tail]
+        blocks = [mblockcall] if branching else [mblockcall, tail]
         grafted = itertools.chain(blocks, (clone for _, clone in cloned))
         for current in grafted:
             current.type = cls.block.classify(current)
+
+        # FIXME
+        # if we hit an external block, we need to preserve the type and its
+        # target address so that it doesn't become empty (INTERR 51813).
+        for id, clone in cloned:
+            original = target.get_mblock(id)
+            if original.type == ida_hexrays.BLT_XTRN:
+                clone.type, clone.start, clone.end = original.type, original.start, original.end
+            continue
 
         # go through each `lvar_ref` operand to grab its referenced extents.
         extents = {}
