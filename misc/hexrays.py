@@ -7030,9 +7030,10 @@ class code(snippet):
             callsites = {ea : pair for ea, pair in calling}
             queue = [(ea, pair, True, {address}, None) for ea, pair in callsites.items()]
 
+        # FIXME: added collapsed
         # Now we process the queue. We preserve the registers from each splice
         # for anchoring or determining whether the branch was collapsed.
-        anchors, spilled, branched = [], [], False
+        anchors, spilled, branched, collapsed = [], [], False, {ea for ea in []}
         while queue:
             ea, (caller, target), is_toplevel, path, located = queue.pop()
 
@@ -7170,6 +7171,13 @@ class code(snippet):
                 identities = {int(mop.d.this) for mop in processor.instruction.operands(branch, processor.operand.is_call) if mop.d.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall}}
                 Fspilled = lambda minsn, identities=identities: int(minsn.this) in identities
                 spilled.extend(cls.hoist(mba, Fspilled) if identities else [])
+
+                # FIXME
+                # A collapse to any block but the next one leaves a `goto` at
+                # the start of the block. Pruning can make its target the next
+                # block, which leaves the `goto` as a lone `m_nop` (INTERR 50409).
+                if destination != mblock.serial + 1:
+                    collapsed.add(mblock.start)
 
                 # Collapse the block to the destination we chose, and remember
                 # to prune the blocks that are left unreachable afterwards.
