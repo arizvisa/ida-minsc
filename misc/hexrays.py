@@ -3033,8 +3033,7 @@ class function(object):
 
             # Render the sliced blocks into a decompiled result, raising when
             # the slice holds nothing outside the entry and exit blocks.
-            entryexit = {0, mba.qty - 1}
-            available = [block for block in blocks if block not in entryexit]
+            available = snippet.blocks.interior(mba, blocks)
             if available:
                 return function.view(mba, blocks)
             raise exceptions.MicroBlockNotFoundError(u"{:s}({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the union of the blocks required by and affected by the given criteria is empty.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
@@ -3047,8 +3046,7 @@ class function(object):
 
             # Render the sliced blocks into a decompiled result, raising when
             # the criteria depend upon nothing outside the entry and exit.
-            entryexit = {0, mba.qty - 1}
-            available = [block for block in blocks if block not in entryexit]
+            available = snippet.blocks.interior(mba, blocks)
             if available:
                 return function.view(mba, blocks)
             raise exceptions.MicroBlockNotFoundError(u"{:s}.requires({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because the given criteria depend upon no blocks.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
@@ -3061,8 +3059,7 @@ class function(object):
 
             # Render the sliced blocks into a decompiled result, raising when
             # nothing outside the entry and exit depends upon the criteria.
-            entryexit = {0, mba.qty - 1}
-            available = [block for block in blocks if block not in entryexit]
+            available = snippet.blocks.interior(mba, blocks)
             if available:
                 return function.view(mba, blocks)
             raise exceptions.MicroBlockNotFoundError(u"{:s}.affects({:#x}{!s}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no blocks depend upon the given criteria.".format('.'.join([__name__, cls.__name__]), function.address(func), "{!r}".format(*criteria) if criteria else '', function.address(func)))
@@ -3075,8 +3072,7 @@ class function(object):
 
             # Render the connecting blocks into a decompiled result, raising
             # when nothing connects the source to the sink.
-            entryexit = {0, mba.qty - 1}
-            available = [block for block in blocks if block not in entryexit]
+            available = snippet.blocks.interior(mba, blocks)
             if available:
                 return function.view(mba, blocks)
             raise exceptions.MicroBlockNotFoundError(u"{:s}.connects({:#x}, {!r}, {!r}) : Unable to realize a decompiled slice of the specified function ({:#x}) because no blocks connect the given source to the sink.".format('.'.join([__name__, cls.__name__]), function.address(func), source, sink, function.address(func)))
