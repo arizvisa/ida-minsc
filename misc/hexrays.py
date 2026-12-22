@@ -5917,13 +5917,7 @@ class code(snippet):
             region, [storage] = mcode.get_lvars_region(), locations if locations else [()]
 
             # First we need to normalize the anchor we are reaching for.
-            if isinstance(anchor, types.integer):
-                block, index = anchor, -1
-            elif isinstance(anchor, ida_hexrays.mblock_t):
-                block, index = anchor.serial, -1
-            else:
-                mblock, index = anchor
-                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            block, index = processors.hexrays.chain.coordinate(mcode, anchor)
 
             # Resolve the single storage or collection argument into a flat
             # list of individual locations.
@@ -5966,13 +5960,7 @@ class code(snippet):
             region, [storage] = mcode.get_lvars_region(), locations if locations else [()]
 
             # First we need to normalize the anchor we are trying to reach.
-            if isinstance(anchor, types.integer):
-                block, index = anchor, -1
-            elif isinstance(anchor, ida_hexrays.mblock_t):
-                block, index = anchor.serial, -1
-            else:
-                mblock, index = anchor
-                block = mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            block, index = processors.hexrays.chain.coordinate(mcode, anchor)
 
             # Resolve the single storage or collection argument into a flat
             # list of individual locations.
