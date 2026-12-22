@@ -8755,11 +8755,6 @@ class code(snippet):
             unioned = cls.slice.union(controlled, readers)
             return cls.slice.closed(mcode, unioned)
 
-        def Fblock(mblock):
-            if isinstance(mblock, ida_hexrays.mblock_t):
-                return mblock.serial
-            return mblock
-
         # always keep the blocks producing the result for the given microcode.
         result = variables.criteria.result(mcode)
         keep = {id for id in Frequires(mcode, result)}
@@ -8772,23 +8767,14 @@ class code(snippet):
 
         # keep any blocks that the user is requiring us to keep. if there is
         # nothing left, then there's no body and we raise an exception.
-        iterable = [blocks] if isinstance(blocks, (types.integer, ida_hexrays.mblock_t)) else blocks
-        keep |= {block for block in map(Fblock, iterable)}
-        if not (keep - {0, mcode.qty - 1}):
+        keep |= {block for block in cls.blocks.ordered(mcode, blocks)}
+        if not cls.blocks.interior(mcode, keep):
             ea = cls.address(mcode)
             raise exceptions.InvalidParameterError(u"{:s}.view({:#x}, {!r}{:s}) : Unable to view the microcode for function {:#x} because the given criteria select nothing reachable between the entry and exit blocks.".format('.'.join([__name__, cls.__name__]), ea, criteria, ", {:d}".format(*maturity) if maturity else '', ea))
 
         # now we can go through and contract each of the blocks that we are
         # supposed to keep so that we can exclude everything that is irrelevant.
-        keep, exit = cls.keep(mcode, keep), mcode.qty - 1
-        for block in range(mcode.qty):
-            if block == exit:
-                continue
-            elif block not in keep:
-                continue
-            mblock = mcode.get_mblock(block)
-            leaving = [target for target in mblock.succset if target not in keep]
-            [cls.reroute(mcode, block, {target}, cls.contraction(mcode, target, keep)) for target in leaving]
+        cls.contract(mcode, cls.keep(mcode, keep))
 
         # now we can set the decompiler off to drop all of the unreachable
         # blocks and merge all of the ones that we contracted.
