@@ -1785,18 +1785,14 @@ class variables(object):
         mcode = code.ready(function)
         Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
 
-        # Define a closure for collecting all of the microoperand locations.
+        # Collect the location of every operand whose address is taken.
         locations = []
-        def collect(mop):
-            location = None
-            if mop.t == ida_hexrays.mop_a and mop.a:
-                location = processors.hexrays.operand.chain_location(mcode, mop.a)
-            location and locations.append(location)
-
-        # Apply the specified callable to collect all of the locations.
-        for serial, mblock in snippet.blocks(mcode):
-            snippet.block.apply_operands(mblock, collect)
-        return [Flocation(item) for item in cls.chains.unique(locations)]
+        for mop in snippet.operands(mcode, lambda mop: mop.t == ida_hexrays.mop_a and mop.a):
+            location = processors.hexrays.operand.chain_location(mcode, mop.a)
+            if location:
+                locations.append(location)
+            continue
+        return [Flocation(location) for location in cls.chains.unique(locations)]
 
     @classmethod
     def inducers(cls, function):
