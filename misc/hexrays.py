@@ -3512,30 +3512,8 @@ class snippet(object):
         @classmethod
         def iterate(cls, mba, *blocks):
             '''Yield each microblock paired with a microinstruction for the specified `blocks` from the microcode `mba`.'''
-            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
-            default = [block for block in range(mcode.qty)]
-
-            # figure out whether we were given a block id, mblock, an ordered
-            # container, or an unordered container.
-            [iterable] = blocks if blocks else [default]
-            if isinstance(iterable, (types.integer, ida_hexrays_types.mblock_t)):
-                selected = map(Fblock, [iterable])
-            elif isinstance(iterable, types.ordered):
-                selected = map(Fblock, iterable)
-            elif isinstance(iterable, (types.unordered, types.dictionary)):
-                selected = sorted(map(Fblock, iterable))
-            else:
-                ea = snippet.address(mcode)
-                raise exceptions.InvalidParameterError(u"{:s}.iterable({:#x}{!s}) : Unable to iterate through the specified blocks due to the selection being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ea, ", {!r}".format(iterable) if blocks else '', iterable.__class__))
-
-            # go through each block and add it to our order-preserving list.
-            used, ordered = {block for block in []}, []
-            for block in selected:
-                if block not in used:
-                    ordered.append(block), used.add(block)
-                continue
-
-            # now that we have the preserved order, we can yield each one.
+            mcode = snippet(mba)
+            ordered = cls.ordered(mcode, *blocks)
             for block in ordered:
                 mblock = mcode.get_mblock(block)
                 minsn, index = mblock.head, 0
@@ -3544,6 +3522,57 @@ class snippet(object):
                     minsn, index = minsn.next, index + 1
                 continue
             return
+
+        @classmethod
+        def ordered(cls, mba, *blocks):
+            '''Return the specified `blocks` or every block from the microcode `mba` in their executed order.'''
+            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+            if not blocks:
+                return [block for block in range(mcode.qty)]
+
+            # A serial or a block is the only one that is selected.
+            [selection] = blocks
+            if isinstance(selection, (types.integer, ida_hexrays_types.mblock_t)):
+                iterable = [selection]
+
+            # An ordered container keeps its order.
+            elif isinstance(selection, types.ordered):
+                iterable = selection
+
+            # An unordered container is sorted by the serials.
+            elif isinstance(selection, (types.set, types.frozenset, types.dictionary)):
+                iterable = sorted(map(Fblock, selection))
+
+            # Refuse a string, which is iterable but never holds any blocks.
+            elif isinstance(selection, (types.string, types.bytes, types.bytearray)):
+                raise exceptions.InvalidParameterError(u"{:s}.select({:#x}, {!r}) : Unable to select the blocks of the given microcode ({:#x}) from a string ({!s}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), selection, snippet.address(mcode), selection.__class__))
+
+            # Any other iterable, like a generator or a range, keeps its order.
+            elif hasattr(selection, '__iter__'):
+                iterable = selection
+
+            # Refuse anything else, as it does not select any of the blocks.
+            else:
+                raise exceptions.InvalidParameterError(u"{:s}.select({:#x}, {!r}) : Unable to select the blocks of the given microcode ({:#x}) due to the selection being an unsupported type ({!s}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), selection, snippet.address(mcode), selection.__class__))
+
+            # Keep the first occurrence of each block, in the order selected.
+            result, used = [], {block for block in []}
+            for block in map(Fblock, iterable):
+                if block not in used:
+                    result.append(block), used.add(block)
+                continue
+            return result
+
+        @classmethod
+        def interior(cls, mba, *blocks):
+            '''Return the specified `blocks` or every block from the microcode `mba` other than its entry and its exit.'''
+            mcode = snippet(mba)
+            res, entryexit = [], {0, mcode.qty - 1}
+            for block in cls.ordered(mcode, *blocks):
+                if block not in entryexit:
+                    res.append(block)
+                continue
+            return res
 
         @classmethod
         def at(cls, mba, ea):
@@ -3631,33 +3660,93 @@ class snippet(object):
             return [predecessor for predecessor in mblock.predset]
 
         @classmethod
-        def reachable(cls, mba, *entry):
-            '''Return the blocks from the microcode `mba` reachable from each `entry` block in their order of discovery.'''
-            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
+        def maydefs(cls, mba, *blocks):
+            '''Return the ``ida_hexrays.mlist_t`` of locations that might be defined by every block or the specified `blocks` from the microcode `mba`.'''
+            mcode, result = snippet(mba), ida_hexrays.mlist_t()
+            for block in cls.ordered(mcode, *blocks):
+                mblock = mcode.get_mblock(block)
 
-            # figure out whether we were given a block id, mblock, an ordered
-            # container, or an unordered container.
-            [iterable] = entry if entry else [[0]]
-            if isinstance(iterable, (types.integer, ida_hexrays_types.mblock_t)):
-                selected = map(Fblock, [iterable])
-            elif isinstance(iterable, types.ordered):
-                selected = map(Fblock, iterable)
-            elif isinstance(iterable, (types.unordered, types.dictionary)):
-                selected = sorted(map(Fblock, iterable))
-            else:
-                ea = snippet.address(mcode)
-                raise exceptions.InvalidParameterError(u"{:s}.reachable({:#x}{!s}) : Unable to iterate through the specified blocks due to the selection being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), ea, ", {!r}".format(iterable) if entry else '', iterable.__class__))
+                # Grab each block's list while we are adding it since reading a
+                # temporary list after it's freed can error out (INTERR 50313).
+                listed = snippet.block.maydefs(mblock)
+                result.add(listed)
+            return result
 
-            # preserve the order of the entry blocks that we were given.
-            used, ordered = {block for block in []}, []
-            for block in selected:
-                if block not in used:
-                    ordered.append(block), used.add(block)
+        @classmethod
+        def mustdefs(cls, mba, *blocks):
+            '''Return the ``ida_hexrays.mlist_t`` of locations that will be defined by every block or the specified `blocks` from the microcode `mba`.'''
+            mcode, result = snippet(mba), ida_hexrays.mlist_t()
+            for block in cls.ordered(mcode, *blocks):
+                mblock = mcode.get_mblock(block)
+
+                # Grab each block's list while we are adding it since reading a
+                # temporary list after it's freed can error out (INTERR 50313).
+                listed = snippet.block.mustdefs(mblock)
+                result.add(listed)
+            return result
+
+        @classmethod
+        def mayuses(cls, mba, *blocks):
+            '''Return the ``ida_hexrays.mlist_t`` of locations that might be used by every block or the specified `blocks` from the microcode `mba`.'''
+            mcode, result = snippet(mba), ida_hexrays.mlist_t()
+            for block in cls.ordered(mcode, *blocks):
+                mblock = mcode.get_mblock(block)
+
+                # Grab each block's list while we are adding it since reading a
+                # temporary list after it's freed can error out (INTERR 50313).
+                listed = snippet.block.mayuses(mblock)
+                result.add(listed)
+            return result
+
+        @classmethod
+        def mustuses(cls, mba, *blocks):
+            '''Return the ``ida_hexrays.mlist_t`` of locations that will be used by every block or the specified `blocks` from the microcode `mba`.'''
+            mcode, result = snippet(mba), ida_hexrays.mlist_t()
+            for block in cls.ordered(mcode, *blocks):
+                mblock = mcode.get_mblock(block)
+
+                # Grab each block's list while we are adding it since reading a
+                # temporary list after it's freed can error out (INTERR 50313).
+                listed = snippet.block.mustuses(mblock)
+                result.add(listed)
+            return result
+
+        @classmethod
+        def spanning(cls, mba, callable):
+            '''Return the keys that the specified `callable` returns for operands of more than one block from the microcode `mba`.'''
+            mcode, occurrences = snippet(mba), {}
+
+            # Collect the key of every operand of each block in the order of
+            # discovery, and keep each key with the blocks it was found in.
+            for block in range(mcode.qty):
+                found = []
+                snippet.block.apply_operands(mcode.get_mblock(block), lambda mop: found.append(callable(mop)))
+
+                # Record the block of each key, skipping operands without one.
+                for key in found:
+                    if key is not None:
+                        empty = {block for block in []}
+                        collection = occurrences.setdefault(key, empty)
+                        collection.add(block)
+                    continue
                 continue
 
-            # walk forward from the ordered entries, collecting each block in
-            # the order that it is first discovered.
-            seen, result, queue = {block for block in []}, [], [block for block in ordered]
+            # Only the keys found in more than one block span them.
+            return [key for key, blocks in occurrences.items() if len(blocks) > 1]
+
+        @classmethod
+        def reachable(cls, mba, *entry):
+            '''Return the blocks from the microcode `mba` reachable from each `entry` block in their order of discovery.'''
+            mcode = snippet(mba)
+
+            # collect the entry blocks we were given, preserving them in the
+            # correct order and use them to initialize the queue.
+            ordered = cls.ordered(mcode, *entry) if entry else [0]
+            queue = [block for block in ordered]
+
+            # consume elements from the queue, walking forward from them and
+            # colecting its successors in the order that it was discovered.
+            result, seen = [], {block for block in []}
             while queue:
                 block = queue.pop(0)
 
@@ -3888,6 +3977,15 @@ class snippet(object):
             return builtins.next(selected, None)
 
         @classmethod
+        def join(cls, mba, block, *relation):
+            '''Return the immediate post-dominator of the specified `block` from the microcode `mba` or its exit block.'''
+            mcode = snippet(mba)
+            postdominator = cls.postdominator(mcode, block, *relation)
+            if postdominator is None:
+                return mcode.qty - 1
+            return postdominator
+
+        @classmethod
         def controls(cls, mba, blocks, *relation):
             '''Return the blocks that are control-dependent on the specified `blocks` from the microcode `mba`, optionally using a precomputed post-dominator `relation`.'''
             mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
@@ -3923,6 +4021,109 @@ class snippet(object):
                     continue
                 continue
             return result
+
+        # FIXME: docstring
+        @classmethod
+        def seal(cls, mba, *block):
+            '''Make the fall-through into the exit of the microcode `mba` explicit before blocks are added in front of it, unless the block before the exit is the given `block`, and return the block that holds that edge.'''
+            mcode = snippet(mba)
+            if len(block) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.seal({:#x}{:s}) : Unable to seal the exit of the specified microcode ({:#x}) with more than one block to exclude ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), ''.join(", {!r}".format(item) for item in block), snippet.address(mcode), len(block)))
+            [selected] = block if block else [None]
+
+            # A block put in front of the exit takes the edge falling into it,
+            # and a temporary is live at the entry (INTERR 52368, 51049), so
+            # that edge is made explicit before any block is put there.
+
+            # FIXME: 51049 not sure what this error is actually.
+            # A block put in front of the exit, its predecessor, takes the edge
+            # that falls into the exit. So, we need both of those blocks.
+            stop = mcode.get_mblock(mcode.qty - 1)
+            predecessor = mcode.get_mblock(max(0, mcode.qty - 2))
+
+            # FIXME: 52368 temporary register is live, mismatch betwene type and location of a register argument
+            # Find the instruction that closes the predecessor block and store
+            # whether the predecessor is an external block.
+            closing = snippet.block.terminator(predecessor)
+            external = predecessor.type == ida_hexrays.BLT_XTRN
+
+            # The excluded block is split later, and the tail keeps its edge.
+            excluded = selected.serial if isinstance(selected, ida_hexrays.mblock_t) else selected
+            if predecessor.serial == excluded:
+                return None
+
+            # A block that ends without a terminator connects into the exit.
+            elif not any([closing, external, not predecessor.tail]):
+                return snippet.block.connect(predecessor, stop)
+
+            # A conditional branch falls into the exit when it is not taken, so
+            # that untkane edge gets a trampoline that connects to the exit.
+            elif closing and ida_hexrays.is_mcode_jcond(closing.opcode):
+                return snippet.block.trampoline(predecessor, stop, closing.ea)
+            return None
+
+        # FIXME: docstring
+        @classmethod
+        def clone(cls, mba, target, ea, exit):
+            '''Clone the interior blocks of the microcode `target` in front of the exit of the microcode `mba` with the exit of `target` mapped to the block `exit`, and return each block serial of `target` paired with its clone.'''
+            mcode, processor = snippet(mba), processors.hexrays
+
+            # Refuse a target without any interior blocks to clone.
+            if target.qty < 3:
+                raise exceptions.InvalidParameterError(u"{:s}.clone({:#x}, {:#x}, {:#x}, {!r}) : Unable to clone the given microcode ({:#x}) due it having no interior blocks ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), snippet.address(target), ea, exit, snippet.address(target), target.qty))
+
+            # Refuse an exit that is neither a block nor a serial.
+            elif not isinstance(exit, (types.integer, ida_hexrays_types.mblock_t)):
+                raise exceptions.InvalidParameterError(u"{:s}.clone({:#x}, {:#x}, {:#x}, {!r}) : Unable to clone the given microcode ({:#x}) with an exit of an unsupported type ({!s}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), snippet.address(target), ea, exit, snippet.address(target), exit.__class__))
+
+            # Refuse a serial that is not one of the blocks of the microcode.
+            elif isinstance(exit, types.integer) and not 0 <= exit < mcode.qty:
+                raise exceptions.InvalidParameterError(u"{:s}.clone({:#x}, {:#x}, {:#x}, {!r}) : Unable to clone the given microcode ({:#x}) with an exit block ({:d}) that is not from the microcode ({:#x}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), snippet.address(target), ea, exit, snippet.address(target), exit, snippet.address(mcode)))
+
+            # Resolve the exit before any insertion, then allocate a new block
+            # for each interior block of the target remembering its serial.
+            destination = mcode.get_mblock(exit) if isinstance(exit, types.integer) else exit
+            blockrefs, cloned = {}, []
+            for id in cls.interior(target):
+                new = snippet.block.new(mcode)
+                new.start, new.end = ea, ea + 1
+                blockrefs[id] = new.serial
+                cloned.append((id, new))
+
+            # The exit of the target maps to the destination, read after the
+            # insertion, and its entry maps to the clone of its first block.
+            blockrefs[target.qty - 1] = destination.serial
+            blockrefs[0] = blockrefs.get(1)
+
+            # Copy the instructions of each block into the clone made for it.
+            for id, clone in cloned:
+                snippet.block.copy(target.get_mblock(id), clone)
+
+            # Rewrite the block references of each clone to the new serials.
+            for id, clone in cloned:
+                snippet.rewrite_blockref(clone, blockrefs)
+
+            # Connect each clone that does not branch to the clone of the only
+            # successor of its block, if the successor was mapped to a clone.
+            for id, clone in cloned:
+                mblock = target.get_mblock(id)
+                branches = processor.instruction.branches(clone.tail)
+                successors = [] if branches else mblock.succset
+                iterable = (id for id in successors)
+                successor = builtins.next(iterable, -1)
+                if successor in blockrefs:
+                    snippet.block.connect(clone, blockrefs[successor])
+                continue
+
+            # The last clone is in front of the exit, so a conditional branch
+            # closing it falls through to the exit instead of the destination.
+            _, last = cloned[-1]
+            closing = snippet.block.terminator(last)
+
+            # Such a branch gets a trampoline that goes to the destination.
+            if closing and ida_hexrays.is_mcode_jcond(closing.opcode):
+                snippet.block.trampoline(last, destination, ea)
+            return cloned
 
     class block(object):
         """
