@@ -3306,10 +3306,9 @@ class list(object):
         # if we were given a register or partial, then add that to the result.
         elif isinstance(items, (interface.register_t, interface.partialregister_t)):
             selected = microarchitecture.select_partial(items)
-            if isinstance(selected, interface.partialregister_t):
-                result.add(selected.register.id + selected.position // 8, selected.bits // 8)
-            else:
-                result.add(selected.id, selected.size)
+            size, _ = divmod(selected.bits, 8) if isinstance(selected, interface.partialregister_t) else (selected.size, 0)
+            mreg = processors.hexrays.register.id(selected)
+            result.add(mreg, size)
             return result
 
         # if it was a `location_t`, then add it as a memory location.
