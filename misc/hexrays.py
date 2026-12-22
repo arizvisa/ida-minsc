@@ -1878,10 +1878,8 @@ class variable(object):
         # the requested point into a block serial and an instruction index.
         if mlist.empty():
             return []
-        elif isinstance(coordinate, tuple):
-            block, index = coordinate
         else:
-            block, index = coordinate, -1
+            block, index = processors.hexrays.chain.coordinate(mcode, coordinate)
 
         # Group every instruction of the function underneath the serial of the
         # block that contains it, preserving their order for scanning.
@@ -1945,10 +1943,8 @@ class variable(object):
         # the requested point into a block serial and an instruction index.
         if mlist.empty():
             return []
-        elif isinstance(coordinate, tuple):
-            block, index = coordinate
         else:
-            block, index = coordinate, -1
+            block, index = processors.hexrays.chain.coordinate(mcode, coordinate)
 
         # Group every instruction of the function underneath the serial of the
         # block that contains it, preserving their order for scanning.
