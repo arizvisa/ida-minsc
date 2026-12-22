@@ -4506,34 +4506,26 @@ class snippet(object):
         @classmethod
         def input(cls, mba, blocks):
             '''Return the locations used by the specified `blocks` from the microcode `mba` but never defined by them (inputs).'''
-            mcode, Fmblock = snippet(mba), lambda block: block if isinstance(block, ida_hexrays.mblock_t) else mcode.get_mblock(block)
-            used, defined = ida_hexrays.mlist_t(), ida_hexrays.mlist_t()
-            for mblock in map(Fmblock, blocks):
-                uses, defs = (F(mblock) for F in [snippet.block.mayuses, snippet.block.maydefs])
-                used.add(uses), defined.add(defs)
+            mcode = snippet(mba)
+            selected = snippet.blocks.ordered(mcode, blocks)
+            used = snippet.blocks.mayuses(mcode, selected)
+            defined = snippet.blocks.maydefs(mcode, selected)
             used.sub(defined)
             return used
 
         @classmethod
         def output(cls, mba, blocks):
             '''Return the locations defined by the given `blocks` from the microcode specified by `mba` that are used by blocks outside of them (outputs).'''
-            mcode, Fblock = snippet(mba), lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
-            region = {block for block in map(Fblock, blocks)}
+            mcode = snippet(mba)
+            region = {block for block in snippet.blocks.ordered(mcode, blocks)}
 
             # Grab the maybe-defined memory lists from each microblock.
-            defined = ida_hexrays.mlist_t()
-            for mblock in map(mcode.get_mblock, region):
-                defs = snippet.block.maydefs(mblock)
-                defined.add(defs)
+            defined = snippet.blocks.maydefs(mcode, region)
 
             # Grab the maybe-uses memory lists from each microblock that wasn't
             # selected. These are the external accesses that we will diff.
-            external = ida_hexrays.mlist_t()
-            for block, mblock in snippet.blocks(mcode):
-                if block not in region:
-                    uses = snippet.block.mayuses(mblock)
-                    external.add(uses)
-                continue
+            exterior = [block for block in range(mcode.qty) if block not in region]
+            external = snippet.blocks.mayuses(mcode, exterior)
 
             # The outputs are defined locations that are used externally. So, we
             # take the intersection of them and subtract that from the defined.
