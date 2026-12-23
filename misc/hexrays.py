@@ -4713,14 +4713,9 @@ class snippet(object):
         @classmethod
         def reserve(cls, mba, source, *align):
             '''Reserve space in the frame of the microcode specified by `mba` for the stack variables from the `source` microcode.'''
-            nbytes, _ = divmod(interface.database.bits(), 8)
             bounds, _ = cls.stackvar_extents(source)
             if bounds:
-                [scale] = map(functools.partial(max, 1), align) if align else [nbytes]
-                aligned, remaining = divmod(bounds.size, scale)
-                extent = scale * (aligned + 1 if remaining else aligned)
-                base = snippet.frame_reserve(mba, extent)
-                return base - bounds.left
+                return snippet.frame_allocate(mba, bounds, *align)
             return 0
 
         @classmethod
@@ -4750,7 +4745,7 @@ class snippet(object):
         @classmethod
         def rename_kregs(cls, mba, registers):
             '''Rename the temporary microregisters of the microcode specified by `mba` according to the mapping in `registers`.'''
-            mcode, mapping = snippet(mba), {}
+            mcode, mapping, expanded = snippet(mba), {}, {}
 
             # first iterate through all of the registers resolving them to ids.
             for register, selected in registers.items():
@@ -4766,6 +4761,26 @@ class snippet(object):
                         indices.append(resolved.id)
                     continue
                 operator.setitem(mapping, *indices)
+
+                # a register used as a key also renames each of its other bytes,
+                # unless the mapping has an explicit key for that byte.
+                if isinstance(register, interface.register_t):
+                    if isinstance(selected, (interface.register_t, interface.partialregister_t)) and selected.bits < register.bits:
+                        raise exceptions.InvalidParameterError(u"{:s}.rename_kregs({:#x}, {!r}) : Unable to rename the register ({!r}) to a register ({!r}) whose width ({:d}) is narrower than its own ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), snippet.address(mcode), registers, register, selected, selected.bits, register.bits))
+
+                    source, target = indices
+                    for index in range(1, register.size):
+                        expanded[source + index] = target + index
+                    continue
+                continue
+
+            # an explicit key for a byte wins over the bytes of a register key.
+            for key, value in expanded.items():
+                mapping.setdefault(key, value)
+
+            # an empty mapping renames nothing.
+            if not mapping:
+                return
 
             # define a closure for reassigning microregister indices.
             def rewrite(mop):
