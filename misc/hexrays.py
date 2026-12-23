@@ -4469,6 +4469,33 @@ class snippet(object):
         return base
 
     @classmethod
+    def frame_allocate(cls, mba, bounds, *align):
+        '''Reserve an area in the frame of the microcode `mba` for the specified `bounds` aligned to `align` or the size of a pointer and return its delta for translating the bounds into it.'''
+        BTF_VOID = idaapi.BTF_VOID if hasattr(idaapi, 'BTF_VOID') else getattr(idaapi, 'BT_VOID', 1)
+        mcode = cls(mba)
+
+        # refuse more than one alignment, an alignment that is not an integer,
+        # and bounds that are not a bounds_t.
+        if len(align) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.frame_allocate({:#x}, {!r}{:s}) : Unable to allocate the specified bounds ({!r}) with more than one alignment ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), bounds, ''.join(", {!r}".format(item) for item in align), bounds, len(align)))
+        elif any(not isinstance(value, types.integer) for value in align):
+            raise exceptions.InvalidParameterError(u"{:s}.frame_allocate({:#x}, {!r}{:s}) : Unable to allocate the specified bounds ({!r}) with an alignment ({!r}) that is not an integer.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), bounds, ''.join(", {!r}".format(item) for item in align), bounds, *align))
+        elif not isinstance(bounds, interface.bounds_t):
+            raise exceptions.InvalidParameterError(u"{:s}.frame_allocate({:#x}, {!r}{:s}) : Unable to allocate the specified bounds ({!r}) due to them being an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), bounds, ''.join(", {!r}".format(item) for item in align), bounds, bounds.__class__))
+
+        # a pointer's size is the alignment when none is given.
+        tif, void = idaapi.tinfo_t(), idaapi.tinfo_t(BTF_VOID)
+        tif.create_ptr(void)
+        pointer = tif.get_size()
+
+        # the extent is rounded up to the alignment before it is reserved.
+        [scale] = [max(1, value) for value in align] if align else [pointer]
+        aligned, remaining = divmod(bounds.size, scale)
+        extent = scale * (aligned + 1 if remaining else aligned)
+        base = cls.frame_reserve(mcode, extent)
+        return base - bounds.left
+
+    @classmethod
     def rewrite_blockref(cls, target, blocks):
         '''Update every microblock-reference operand of the given `target` using the map specified by `blocks` to map an old serial to a new serial.'''
         mapping = blocks
