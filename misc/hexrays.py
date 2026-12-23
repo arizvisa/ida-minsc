@@ -3027,16 +3027,28 @@ class snippet(object):
             return minsn
 
         @classmethod
-        def divide(cls, block, instruction, sizes):
-            '''Split the move `instruction` from the specified `block` in place into consecutive moves of the given `sizes` and return them in order.'''
-            processor, selected = processors.hexrays, [size for size in sizes]
+        def divide(cls, block, instruction, *sizes):
+            '''Split the move `instruction` from the specified `block` in place into consecutive moves of the given `sizes` or default chunks of its width and return them in order.'''
+            processor = processors.hexrays
+
+            # Refuse more than one list of sizes.
+            if len(sizes) > 1:
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}{:s}) : Unable to divide the move at {:#x} due to an invalid number of parameters ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, ''.join(", {!r}".format(item) for item in sizes), instruction.ea, len(sizes)))
 
             # Refuse an instruction that is not a move.
-            if instruction.opcode != ida_hexrays.m_mov:
-                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the given microinstruction ({:d}) as it is not a move ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.opcode, ida_hexrays.m_mov))
+            elif instruction.opcode != ida_hexrays.m_mov:
+                raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the given microinstruction ({:d}) as it is not a move ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, sizes, instruction.opcode, ida_hexrays.m_mov))
+
+            # With sizes, make sure to choose the first one provided.
+            if sizes:
+                selected = [size for size in sizes[0]]
+
+            # Without sizes, split up the move into the defaults of its width.
+            else:
+                selected = [size for _, size in processor.operand.partition(instruction.d.size)]
 
             # Refuse to divide the move into nothing.
-            elif not selected:
+            if not selected:
                 raise exceptions.InvalidParameterError(u"{:s}.divide({:d}, {:#x}, {!r}) : Unable to divide the move at {:#x} without any selected sizes.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, selected, instruction.ea))
 
             # Refuse any size that is not a positive integer.
