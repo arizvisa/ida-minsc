@@ -5986,12 +5986,12 @@ class mangled(object):
     class branch(internal.interface.namedtypedtuple):
         '''A node exposing the encoded-string extent (`range`) and nesting (`children`) that produced a decoded `value`.'''
         _fields = ('range', 'kind', 'value', 'children')
-        _types  = (internal.types.tuple, internal.types.string, internal.types.object, internal.types.tuple)
+        _types  = (types.tuple, types.string, types.object, types.tuple)
 
     class reference(internal.interface.namedtypedtuple):
         '''A resolvable reference containing all the information that is required for identifying the target.'''
         _fields = ('kind', 'locator', 'args', 'path')
-        _types  = (internal.types.string, internal.types.tuple, internal.types.tuple, internal.types.tuple)
+        _types  = (types.string, types.tuple, types.tuple, types.tuple)
 
     @classmethod
     def classify(cls, ea, string):
@@ -10085,7 +10085,7 @@ class mangled(object):
         def integer(cls, kind, value, *cast):
             '''Render the integer `value` of type `kind` as a C constant that is cast to `kind` when `cast` is true and the constant cannot spell its type.'''
             [casted] = cast if cast else [False]
-            number = '{:d}'.format(value) if isinstance(value, internal.types.integer) else value
+            number = '{:d}'.format(value) if isinstance(value, types.integer) else value
 
             # a boolean is spelled by its keyword and a suffixed type by its
             # suffix, so only a constant of any other type needs the cast.
@@ -12763,7 +12763,7 @@ class mangled(object):
                     index += 1
                     continue
                 elif string[index] == '?' and string[index + 1 : index + 2] not in {'$', 'A'}:
-                    isinstance(frames, internal.types.list) and frames.append(index)
+                    isinstance(frames, types.list) and frames.append(index)
                     skip = cls.__skip_local_scope(string, index)
                     if 0 <= skip < length and string[skip] == '@':
                         return skip + 1
