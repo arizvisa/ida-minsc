@@ -3880,7 +3880,7 @@ class snippet(object):
 
     @classmethod
     def site(cls, mba, location, *critique):
-        '''Yield the block, the instruction, and each call or branch at the given `location` of the microcode `mba` that is accepted by the given `critique`.'''
+        '''Yield the coordinate of each call or branch at the given `location` of the microcode `mba` that is accepted by the given `critique`.'''
         processor, mcode = processors.hexrays, cls(mba)
         Fblock = lambda mblock: mblock.serial if isinstance(mblock, ida_hexrays.mblock_t) else mblock
         Fcall = lambda minsn: minsn.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall}
@@ -3922,52 +3922,56 @@ class snippet(object):
         # or the top-level instruction containing it has the same identity.
         if isinstance(location, ida_hexrays_types.minsn_t):
             identity = int(location.this)
-            Flocation = lambda serial, index, minsn, candidate: identity in {int(minsn.this), int(candidate.this)}
+            Flocation = lambda serial, index, path, minsn, candidate: identity in {int(minsn.this), int(candidate.this)}
 
         # If we were given an address, then a candidate matches when it or the
         # top-level instruction containing it is at that address.
         elif isinstance(location, types.integer):
-            Flocation = lambda serial, index, minsn, candidate: location in {minsn.ea, candidate.ea}
+            Flocation = lambda serial, index, path, minsn, candidate: location in {minsn.ea, candidate.ea}
+
+        # A microinstruction can only be used with an `ida_hexrays.mblock_t`.
+        elif isinstance(location, types.tuple) and len(location) in {2, 3} and isinstance(location[1], ida_hexrays_types.minsn_t) and not isinstance(location[0], ida_hexrays_types.mblock_t):
+            raise exceptions.InvalidParameterError(u"{:s}.site({:#x}, {!r}) : Unable to return sites from the specified coordinate with the given microinstruction ({:#x}) due to its microblock being of an unsupported type ({!r}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, location[1].ea, location[0]))
 
         # If we were given a coordinate, then a candidate matches when the
         # top-level instruction containing it occupies that coordinate.
-        elif isinstance(location, types.tuple) and len(location) in {1, 2}:
-            block, position = location if len(location) == 2 else tuple(itertools.chain(location, [None]))
-            target = Fblock(block)
-            Flocation = lambda serial, index, minsn, candidate: serial == target and position in {None, index, Ellipsis}
+        elif isinstance(location, types.tuple) and (len(location) in {1, 2} or len(location) == 3 and isinstance(location[2], types.string) and processor.operand.has(location[2])):
+            block, position = location[0], location[1] if len(location) > 1 else None
+            target, selected = Fblock(block), location[2] if len(location) > 2 else None
+            if isinstance(position, ida_hexrays_types.minsn_t):
+                identity = int(position.this)
+                Fposition = lambda index, minsn: int(minsn.this) == identity
+            else:
+                Fposition = lambda index, minsn: position in {None, index, Ellipsis}
+            Flocation = lambda serial, index, path, minsn, candidate: serial == target and Fposition(index, minsn) and (selected is None or path == selected)
 
         # Otherwise, the location is of a type that we do not support.
         else:
             raise exceptions.InvalidParameterError(u"{:s}.site({:#x}, {!r}) : Unable to return sites from the specified location due to it being of an unsupported type ({!s}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), location, location.__class__))
 
-        # Map each top-level instruction to its coordinate, and remember the
-        # index of the last instruction in each block for its terminator.
-        instructions, last = {}, {}
-        for mblock, index, minsn in cls.instructions(mcode):
-            instructions[mblock.serial, index] = minsn
-            last[mblock.serial] = index
-
         # Create a closure that can be used for critiquing the given site.
         Faccept = Fcritique(critique) if critique else Fcritique(builtins.Ellipsis)
 
-        # Now we can start gathering each call and yield each one that is at the
-        # location and accepted by the critique parameter that we were given.
-        for mblock, index, call in cls.subcalls(mcode):
-            block, minsn = mblock.serial, instructions[mblock.serial, index]
-            if Flocation(block, index, minsn, call) and Faccept(call):
-                yield block, index, call
-            continue
+        # Group the path of each call by the instruction that holds it.
+        grouped = {}
+        for coordinate in cls.calls(mcode):
+            grouped.setdefault(coordinate[:2], []).append(coordinate[2] if len(coordinate) == 3 else u'')
 
-        # Gather each branch that is responsible for terminating a block, and
-        # yield each that is at the location and also accepted by the critique.
-        for block, mblock in cls.blocks(mcode):
-            index, branch = last.get(block), mblock.tail
-            if not branch:
+        # Now we can yield each site in the reverse of this order which allows
+        # the coordinates that have not yet been edited to be preserved.
+        for mblock, index, minsn in cls.instructions(mcode):
+            block = mblock.serial
+            branched = int(minsn.this) == int(mblock.tail.this) and processor.instruction.is_branch(minsn)
+            for path in itertools.chain([u''] if branched else [], grouped.get((block, index), [])):
+                item = processor.operand(minsn, path) if path else minsn
+                call = item.d if path else item
+                if Flocation(block, index, path, minsn, call) and Faccept(call):
+                    if path:
+                        yield (block, index, path), item
+                    else:
+                        yield (block, index), item
+                    continue
                 continue
-            elif not processor.instruction.is_branch(branch):
-                continue
-            elif Flocation(block, index, branch, branch) and Faccept(branch):
-                yield block, index, branch
             continue
         return
 
