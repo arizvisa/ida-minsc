@@ -22,7 +22,7 @@ if hasattr(ida, 'demangle_name'):
 @utils.string.decorate_arguments('string')
 def demangle(string='', *flags):
     '''Return the typed declaration for the specified mangled or demangled `string` rendered with the given `flags`.'''
-    if isinstance(string, internal.types.integer):
+    if isinstance(string, types.integer):
         ea, encoded = string, internal.interface.name.get(string) or ''
     else:
         ea, encoded = idaapi.BADADDR, string
