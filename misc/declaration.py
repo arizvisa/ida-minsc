@@ -5406,7 +5406,7 @@ class name(object):
         index, terminal_only = (1, False) if body.startswith('N') else (0, True)
         while body[index : index + 1] in {'r', 'V', 'K', 'R', 'O'}:
             index += 1
-        index += 2 if not terminal_only and body[index : index + 2] == 'St' else 0
+        index += 2 if body[index : index + 2] == 'St' else 0
         length, extent = len(body), ()
         while index < length and body[index] != 'E':
             character = body[index]
