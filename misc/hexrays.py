@@ -5784,14 +5784,19 @@ class snippet(object):
 
     @classmethod
     def hoist(cls, mba, *ea):
-        '''Lift each call at the specified address(es) from the microcode `mba` into their own temporary variable(s).'''
-        processor = processors.hexrays
+        '''Lift each call at the specified addresses or coordinates from the microcode `mba` into their own temporary variables.'''
+        processor, selected, chosen = processors.hexrays, None, u''
         mcode, [address] = cls(mba), ea if ea else [None]
 
         # First figure out the intentions from the caller by checking the
         # predicate we were given. We use it to create a closure for filtering.
         if address is None:
             Fkeep = lambda call: True
+        elif isinstance(address, types.tuple) and len(address) in {2, 3} and (isinstance(address[0], types.integer) and isinstance(address[1], types.integer) or isinstance(address[0], ida_hexrays_types.mblock_t) and isinstance(address[1], (types.integer, ida_hexrays_types.minsn_t))) and (len(address) == 2 or isinstance(address[2], types.string) and processor.operand.has(address[2])):
+            selected, chosen = int(cls.block(mcode, address[0], address[1]).this), address[2] if len(address) == 3 else u''
+            Fkeep = lambda call: True
+        elif isinstance(address, types.tuple):
+            raise exceptions.InvalidParameterError(u"{:s}.hoist({:#x}, {!r}) : Unable to hoist the specified microcode ({:#x}) using a coordinate ({!r}) that does not select an instruction or an operand.".format('.'.join([__name__, cls.__name__]), cls.address(mcode), address, cls.address(mcode), address))
         elif isinstance(address, (types.integer, types.unordered, types.dictionary)):
             iterable = {address} if isinstance(address, types.integer) else address
             Fkeep = lambda call, addresses={ea for ea in iterable}: call.ea in addresses
@@ -5811,7 +5816,8 @@ class snippet(object):
             mblock = mcode.get_mblock(block)
             minsn = mblock.head
             while minsn:
-                containers = [mop for mop in processor.instruction.operands(minsn, Fcontainer)]
+                skipped = selected is not None and int(minsn.this) != selected
+                containers = [] if skipped else [(path, mop) for path, mop in processor.operand.paths(minsn, Fcontainer)]
 
                 # If the instruction is an already lifted assignment, then we
                 # can just go ahead and skip it since we do that work ourselves.
@@ -5825,8 +5831,10 @@ class snippet(object):
                 # Iterate through each call-expression to check if we are
                 # supposed to keep it or not. We traverse from the innermost
                 # expression outwards, and materialize a variable if it matches.
-                for container in containers[::-1]:
-                    if Fkeep(container.d):
+                for path, container in containers[::-1]:
+                    if chosen and path != chosen:
+                        continue
+                    elif Fkeep(container.d):
                         temporary, _ = cls.materialize_variable(mba, mblock, minsn, container)
                         results.append(temporary)
                     continue
