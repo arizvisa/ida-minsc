@@ -3977,66 +3977,93 @@ class snippet(object):
 
     @classmethod
     def calls(cls, mba, *callees):
-        '''Return each microblock and microinstruction pair for each call from the microcode specified by `mba`.'''
-        processor = processors.hexrays
-        mcode, result, [target] = cls(mba), [], callees if callees else [None]
-        for mblock, index, minsn in cls.instructions(mcode):
-            if not processor.instruction.is_call(minsn):
-                targets = {}
-            elif not callees:
-                targets = {processor.instruction.callee(minsn)}
-            elif isinstance(target, (types.integer, types.unordered)):
-                targets = {ea for ea in target} if isinstance(target, types.unordered) else {target}
-            else:
-                targets = {}
+        '''Return the instruction or operand coordinate of each call to the given `callees` from the microcode specified by `mba`.'''
+        mcode, processor = cls(mba), processors.hexrays
+        Fcall = lambda mop: processor.operand.is_instruction(mop, {ida_hexrays.m_call, ida_hexrays.m_icall})
+        if len(callees) > 1:
+            raise exceptions.InvalidParameterError(u"{:s}.calls({:#x}, {:s}) : Unable to select the calls from the specified microcode ({:#x}) due to an unsupported number of parameters ({:d}).".format('.'.join([__name__, cls.__name__]), cls.address(mcode), ', '.join(map("{!r}".format, callees)), cls.address(mcode), len(callees)))
 
-            # if we got a match, then go ahead and collect the microinstruction.
-            if processor.instruction.callee(minsn) in targets:
-                result.append((mblock, index, minsn))
+        # Without any callees, every call is kept. An address or a container
+        # of them keeps the calls to those addresses, and anything else none.
+        [target] = callees if callees else [None]
+        if not callees:
+            Fkeep = lambda call: True
+        elif isinstance(target, (types.integer, types.unordered)):
+            targets = {ea for ea in target} if isinstance(target, types.unordered) else {target}
+            Fkeep = lambda call: processor.instruction.callee(call) in targets
+        else:
+            Fkeep = lambda call: False
+
+        # Collect the instruction or operand coordinate of each discovered call.
+        result = []
+        for mblock, index, minsn in cls.instructions(mcode):
+            if minsn.opcode in {ida_hexrays.m_call, ida_hexrays.m_icall} and Fkeep(minsn):
+                result.append((mblock.serial, index))
+            for path, mop in processor.operand.paths(minsn, Fcall):
+                if Fkeep(mop.d):
+                    result.append((mblock.serial, index, path))
+                continue
             continue
         return result
 
     @classmethod
     def subcalls(cls, mba, *depth):
         '''Return each microblock and microinstruction pair for every call reachable from the microcode specified by `mba` descending into subinstructions up to the given `depth`.'''
-        mcode, [levels] = cls(mba), depth if depth else [-1]
+        mcode, [levels], processor = cls(mba), depth if depth else [-1], processors.hexrays
+        ranks = {u'l': 2, u'r': 1, u'd': 0, u'a': 0, u'<': 0, u'>': 1}
+        Forder = lambda path: [ranks[step] if step in ranks else -ord(step) for step in path]
 
-        # Define a closure that walks the operands of a microinstruction until
-        # we reach an operand that actually contains another microinstruction.
-        def Fchildren(minsn):
-            '''Collect the microinstructions that are nested a single level inside the microinstruction specified by `minsn`.'''
-            queue = [mop for mop in [minsn.l, minsn.r, minsn.d] if mop]
-            while queue:
-                mop = queue.pop()
-                if mop.t == ida_hexrays.mop_d and mop.d:        # minsn_t
-                    yield mop.d
-                elif mop.t == ida_hexrays.mop_a and mop.a:      # mop_addr_t
-                    queue.append(mop.a)
-                elif mop.t == ida_hexrays.mop_f and mop.f:      # mcallinfo_t
-                    queue.extend(mop.f.args[index] for index in range(mop.f.args.size()))
-                elif mop.t == ida_hexrays.mop_p and mop.pair:   # mop_pair_t
-                    queue.extend([mop.pair.hop, mop.pair.lop])
-                continue
-            return
-
-        # Define a closure that descends into the subinstructions for the given
-        # microinstruction while yielding each call that it finds.
-        def Fdescend(minsn, depth):
-            '''Yield each call instruction from the subinstructions up to the given `depth` for the microinstruction `minsn`.'''
-            next, calls = depth - 1 if depth > 0 else depth, {ida_hexrays.m_call, ida_hexrays.m_icall}
-            current = [minsn] if minsn.opcode in calls else []
-            children = Fchildren(minsn) if depth else []
-            iterable = utils.flatmap(utils.frpartial(Fdescend, next), children)
-            return itertools.chain(current, iterable)
-
-        # Now iterate through each instruction collecting every call that is
-        # actually reachable up to the requested depth.
-        result = []
-        for mblock, index, minsn in cls.instructions(mba):
-            for call in Fdescend(minsn, levels):
-                result.append((mblock, index, call))
+        # Iterate through all of the calls traversing the operands in order.
+        result, tops = [], {(mblock.serial, index) : (mblock, minsn) for mblock, index, minsn in cls.instructions(mcode)}
+        for (serial, index), coordinates in itertools.groupby(cls.calls(mcode), operator.itemgetter(0, 1)):
+            mblock, minsn = tops[serial, index]
+            paths = [coordinate[2] if len(coordinate) == 3 else u'' for coordinate in coordinates]
+            for path in sorted(paths, key=Forder):
+                nested = [mop for mop in processor.operand.path(minsn, path) if mop.t == ida_hexrays.mop_d]
+                if 0 <= levels < len(nested):
+                    continue
+                result.append((mblock, index, nested[-1].d if nested else minsn))
             continue
         return result
+
+        #mcode, [levels] = cls(mba), depth if depth else [-1]
+
+        ## Define a closure that walks the operands of a microinstruction until
+        ## we reach an operand that actually contains another microinstruction.
+        #def Fchildren(minsn):
+        #    '''Collect the microinstructions that are nested a single level inside the microinstruction specified by `minsn`.'''
+        #    queue = [mop for mop in [minsn.l, minsn.r, minsn.d] if mop]
+        #    while queue:
+        #        mop = queue.pop()
+        #        if mop.t == ida_hexrays.mop_d and mop.d:        # minsn_t
+        #            yield mop.d
+        #        elif mop.t == ida_hexrays.mop_a and mop.a:      # mop_addr_t
+        #            queue.append(mop.a)
+        #        elif mop.t == ida_hexrays.mop_f and mop.f:      # mcallinfo_t
+        #            queue.extend(mop.f.args[index] for index in range(mop.f.args.size()))
+        #        elif mop.t == ida_hexrays.mop_p and mop.pair:   # mop_pair_t
+        #            queue.extend([mop.pair.hop, mop.pair.lop])
+        #        continue
+        #    return
+
+        ## Define a closure that descends into the subinstructions for the given
+        ## microinstruction while yielding each call that it finds.
+        #def Fdescend(minsn, depth):
+        #    '''Yield each call instruction from the subinstructions up to the given `depth` for the microinstruction `minsn`.'''
+        #    next, calls = depth - 1 if depth > 0 else depth, {ida_hexrays.m_call, ida_hexrays.m_icall}
+        #    current = [minsn] if minsn.opcode in calls else []
+        #    children = Fchildren(minsn) if depth else []
+        #    iterable = utils.flatmap(utils.frpartial(Fdescend, next), children)
+        #    return itertools.chain(current, iterable)
+
+        ## Now iterate through each instruction collecting every call that is
+        ## actually reachable up to the requested depth.
+        #result = []
+        #for mblock, index, minsn in cls.instructions(mba):
+        #    for call in Fdescend(minsn, levels):
+        #        result.append((mblock, index, call))
+        #    continue
+        #return result
 
     @classmethod
     def callees(cls, mba, *depth, **maturity):
