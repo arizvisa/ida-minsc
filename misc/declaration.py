@@ -5993,6 +5993,11 @@ class mangled(object):
         _fields = ('kind', 'locator', 'args', 'path')
         _types  = (types.string, types.tuple, types.tuple, types.tuple)
 
+    class position(internal.interface.namedtypedtuple):
+        '''A declarator position of a type: its neutral `kind`, the `branch` that was viewed, its own `qualifiers` and `convention`, the position of the `target` that it refers to or holds, of the `host` class of a member, of the `result` and `parameters` of a function, and of the template `arguments` of a named type, and the `dimensions` of an array.'''
+        _fields = ('kind', 'branch', 'qualifiers', 'convention', 'target', 'host', 'result', 'parameters', 'arguments', 'dimensions')
+        _types  = (types.string, types.tuple, types.tuple, types.string, types.tuple, types.tuple, types.tuple, types.tuple, types.tuple, types.tuple)
+
     @classmethod
     def classify(cls, ea, string):
         '''Classify the mangled `string` at `ea` by lexing it, honoring the lexer's verdict and warning when the item flags at `ea` disagree.'''
@@ -6246,6 +6251,36 @@ class mangled(object):
             kind, locator, arguments = verdict
             return cls.reference(kind, locator, arguments, ())
         return ()
+
+    @classmethod
+    def declarator(cls, string, branch):
+        '''Return the declarator position of the type `branch` that was decoded from the mangled `string`, so that the structure of the type is read without the codes of its scheme.'''
+        undecorated, empty = name.stripped(string), cls.position('', branch or (), (), '', (), (), (), (), (), ())
+        if not undecorated:
+            return empty
+        elif not branch:
+            return empty
+        elif undecorated.startswith('?'):
+            position = cls.microsoft.declarator(branch)
+            data = cls.microsoft.is_data(undecorated) and cls.microsoft.type(undecorated) == branch
+            pointer = position.kind in {'pointer', 'reference', 'rvalue-reference', 'member-pointer', 'function-pointer'}
+            qualifiers = [qualifier for qualifier in (cls.microsoft.qualifiers(undecorated) if data else ()) if not pointer or qualifier == 'restrict']
+            return cls._declarator_qualified(position, qualifiers) if qualifiers else position
+        elif undecorated.startswith(('_Z', '__Z')):
+            return cls.itanium.declarator(branch)
+        return empty
+
+    @classmethod
+    def _declarator_qualified(cls, position, qualifiers):
+        '''Return the declarator `position` with each of the `qualifiers` that it lacks added to its own, where those of an array are given to its element.'''
+        # an array has no qualifiers of its own, so they go to its element.
+        if position.kind == 'array' and position.target:
+            target = cls._declarator_qualified(position.target, qualifiers)
+            return position._replace(target=target)
+
+        # every qualifier is added once, after the ones that it already has.
+        iterable = (qualifier for qualifier in qualifiers if qualifier not in position.qualifiers)
+        return position._replace(qualifiers=tuple(itertools.chain(position.qualifiers, iterable)))
 
     @classmethod
     def access(cls, string):
@@ -6621,6 +6656,8 @@ class mangled(object):
         __cv_qualifier_characters = frozenset('rVK')
         __ref_qualifiers = {'R': '&', 'O': '&&'}
         __cvref_qualifiers = frozenset(itertools.chain(__cv_qualifier_characters, __ref_qualifiers))
+        __declarator_specifications = {'noexcept': 'noexcept', 'computed-noexcept': 'noexcept', 'exception-spec': 'throw'}
+        __declarator_cv_qualifiers = {'K': 'const', 'V': 'volatile', 'r': 'restrict'}
 
         __itanium_thunk_introducers = frozenset('hv')
         __rtti_typeinfo_kinds = frozenset('IS')
@@ -7177,15 +7214,13 @@ class mangled(object):
                 return cls.__skip_nested(encoding, index)
             elif character == 'Z':
                 return cls.__skip_local_name(encoding, index)
-            elif character == 'S':
-                following = cls.__skip_substitution(encoding, index)
-                if encoding[following : following + 1] in cls.__numeric_characters:
-                    following = cls.__skip_source_name(encoding, following)
-                return cls.__skip_template_group(encoding, following)
-            elif character in cls.__numeric_characters:
-                return cls.__skip_template_group(encoding, cls.__skip_source_name(encoding, index))
             elif character == 'U' and encoding[index + 1 : index + 2] == 'l':
                 return cls.__skip_template_group(encoding, cls.__skip_closure(encoding, index))
+
+            # an unscoped name, possibly in "std", is an operator or a source
+            # name, and it is skipped along with all of its template arguments.
+            elif character == 'S' or character in cls.__numeric_characters or encoding[index : index + 2] in cls.__operator_itanium:
+                return cls.__skip_encoding_name(encoding, index)
             return len(encoding)
 
         @classmethod
@@ -7308,6 +7343,123 @@ class mangled(object):
                     index += 1
                 continue
             return result
+
+        @classmethod
+        def __function_type(cls, branch):
+            '''Return the function type that the Itanium `branch` holds under any cv-qualifiers, or an empty tuple when it holds none.'''
+            kind, children = (branch.kind, branch.children) if branch else ('', ())
+            if kind == 'function-type':
+                return branch
+            elif kind == 'qualified-argument' and len(children) == 2:
+                qualifier, target = children
+                return cls.__function_type(target) if qualifier.value in cls.__declarator_cv_qualifiers else ()
+            return ()
+
+        @classmethod
+        def declarator(cls, branch):
+            '''Return the declarator position of the Itanium type `branch` with the position of what it refers to or holds, of the class hosting a member, of the result and parameters of a function, and of the template arguments of a named type.'''
+            empty = mangled.position('', branch or (), (), '', (), (), (), (), (), ())
+            kind, children = (branch.kind, branch.children) if branch else ('', ())
+            if not kind:
+                return empty
+
+            # a cv or ref qualifier applies to the type that follows its code.
+            elif kind == 'qualified-argument' and len(children) == 2:
+                qualifier, target = children
+                code = qualifier.value
+
+                # a pointer to a function is a function pointer, and any other
+                # code is a pointer, reference, or cv-qualifier of the type.
+                if code == 'P' and cls.__function_type(target):
+                    function = cls.declarator(target)
+                    return empty._replace(kind='function-pointer', convention=function.convention, target=function, result=function.result, parameters=function.parameters)
+                elif code == 'P':
+                    return empty._replace(kind='pointer', target=cls.declarator(target))
+                elif code in cls.__ref_qualifiers:
+                    return empty._replace(kind='reference' if code == 'R' else 'rvalue-reference', target=cls.declarator(target))
+                elif code in cls.__declarator_cv_qualifiers:
+                    position = mangled._declarator_qualified(cls.declarator(target), [cls.__declarator_cv_qualifiers[code]])
+                    return position._replace(branch=branch)
+                return empty._replace(kind='named')
+
+            # a pointer to a member is hosted by its class, and it points to a
+            # member function when its member type is itself a function type.
+            elif kind == 'pointer-to-member' and len(children) == 3:
+                _, host, member = children
+                target, host = map(cls.declarator, [member, host])
+                if cls.__function_type(member):
+                    return empty._replace(kind='function-pointer', convention=target.convention, target=target, host=host, result=target.result, parameters=target.parameters)
+                return empty._replace(kind='member-pointer', target=target, host=host)
+
+            # an array holds its element and the bound of every dimension, and
+            # an array that it directly holds is one more dimension of itself.
+            elif kind == 'array-type' and len(children) == 2:
+                dimensions, node = [], branch
+                while node and node.kind == 'array-type' and len(node.children) == 2:
+                    prefix, element = node.children
+                    bound = prefix.value[1 : -1]
+                    dimensions.append(int(bound) if bound.isdigit() else Ellipsis)
+                    node = element
+                return empty._replace(kind='array', target=cls.declarator(node), dimensions=tuple(dimensions))
+
+            # a function type with an exception specification wraps the plain
+            # function type, which then carries the specification as its own.
+            elif kind == 'function-type' and any(child.kind in cls.__declarator_specifications for child in children):
+                specifications = [cls.__declarator_specifications[child.kind] for child in children if child.kind in cls.__declarator_specifications]
+                functions = [child for child in children if child.kind == 'function-type']
+                [function] = functions if functions else [()]
+                position = cls.declarator(function) if function else empty._replace(kind='function')
+                return position._replace(branch=branch, qualifiers=tuple(itertools.chain(position.qualifiers, specifications)))
+
+            # a function type has its result, its parameters (none for a lone
+            # "v"), and a ref-qualifier as the only qualifier of its own.
+            elif kind == 'function-type':
+                results = [inner for child in children if child.kind == 'result' for inner in child.children]
+                parameters = [inner for child in children if child.kind == 'parameter' for inner in child.children]
+                [result] = results if results else [()]
+                void = [(parameter.kind, parameter.value) for parameter in parameters] == [('builtin', 'v')]
+                qualifiers = tuple(cls.__ref_qualifiers[child.value] for child in children if child.kind == 'ref-qualifier')
+                iterable = () if void else map(cls.declarator, parameters)
+                return empty._replace(kind='function', qualifiers=qualifiers, result=cls.declarator(result) if result else (), parameters=tuple(iterable))
+
+            # a numbered substitution, which ends with "_" unlike a standard
+            # abbreviation, refers to an earlier type that is not followed.
+            elif kind == 'substitution-type' and len(children) < 2 and branch.value.endswith('_'):
+                return empty._replace(kind='back-reference')
+
+            # a template parameter also refers to a type that is not followed.
+            elif kind == 'template-parameter-type' and len(children) < 2:
+                return empty._replace(kind='back-reference')
+
+            # the "z" builtin stands for the ellipsis of a function.
+            elif kind == 'builtin' and branch.value == 'z':
+                return empty._replace(kind='ellipsis')
+
+            # the expansion of a pack has the structure of what it expands.
+            elif kind == 'pack-expansion' and len(children) == 2:
+                _, pattern = children
+                return cls.declarator(pattern)._replace(branch=branch)
+
+            # a "std" type names the type that follows the prefix of it.
+            elif kind == 'std-type' and len(children) == 2:
+                _, inner = children
+                return cls.declarator(inner)._replace(branch=branch)
+
+            # a vendor qualifier, named by its source name, qualifies its type.
+            elif kind == 'vendor-type' and len(children) == 3:
+                _, source, inner = children
+                position = mangled._declarator_qualified(cls.declarator(inner), [source.value.lstrip(_string.digits)])
+                return position._replace(branch=branch)
+
+            # a named type has the template arguments of its leaf, which is the
+            # last component of a nested name or else the type's own group.
+            components = [child for child in children if child.kind == 'component'] if kind == 'nested-name' else [branch]
+            [leaf] = components[-1:] if components else [()]
+            groups = [child for child in leaf.children if child.kind == 'template-arguments'] if leaf else []
+            [group] = groups[-1:] if groups else [()]
+            iterable = (argument for argument in group.children if argument.kind == 'template-argument') if group else ()
+            arguments = [inner for argument in iterable for inner in argument.children]
+            return empty._replace(kind='named', arguments=tuple(map(cls.declarator, arguments)))
 
         @classmethod
         def _local_(cls, string):
@@ -7666,8 +7818,8 @@ class mangled(object):
             while encoding[index : index + 1] in {'r', 'V', 'K', 'R', 'O'}:
                 index += 1
 
-            # skip the leading abbreviation when it precedes the arguments.
-            index += 2 if not terminal_only and encoding[index : index + 2] == 'St' else 0
+            # skip the "std" abbreviation that leads a nested or unscoped name.
+            index += 2 if encoding[index : index + 2] == 'St' else 0
             length, extent = len(encoding), ()
             while index < length and encoding[index] != 'E':
                 character = encoding[index]
@@ -8025,6 +8177,47 @@ class mangled(object):
             return mangled.branch((start, stop), 'local-name', value, tuple(children))
 
         @classmethod
+        def __function_type_branch(cls, encoding, range=()):
+            '''Decompose the function-type of the specified Itanium-mangled `encoding` at the given `range` into its result, its parameter types, and its ref-qualifier.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(encoding))
+            value = encoding[start : stop]
+
+            # an extern "C" function type is marked by a "Y" after its "F".
+            cursor = start + 2 if encoding[start + 1 : start + 2] == 'Y' else start + 1
+            if cursor > start + 1:
+                children = [mangled.branch((start + 1, cursor), 'extern-c', encoding[start + 1 : cursor], ())]
+            else:
+                children = []
+
+            # walk the result and each parameter type up to the terminator,
+            # keeping the function as a leaf if any of the types won't decode.
+            types, terminators = [], {'E', 'RE', 'OE'}
+            while cursor < stop and not {encoding[cursor], encoding[cursor : cursor + 2]} & terminators:
+                following, argument = cls._skip_argument_(encoding, cursor)
+                if not argument or following <= cursor:
+                    return mangled.branch((start, stop), 'function-type', value, ())
+                types.append(argument)
+                cursor = following
+
+            # the first type is the result and every later type is a parameter,
+            # so each type gets wrapped in a branch for the role that it plays.
+            roles = itertools.chain(['result'], itertools.repeat('parameter'))
+            iterable = (mangled.branch(argument.range, role, argument.value, tuple([argument])) for role, argument in zip(roles, types))
+            children.extend(iterable)
+
+            # a ref-qualifier for a member function precedes the terminator.
+            qualifier = encoding[cursor : cursor + 1]
+            if qualifier in cls.__ref_qualifiers:
+                children.append(mangled.branch((cursor, cursor + 1), 'ref-qualifier', qualifier, ()))
+
+            # keep the decomposition only if it ends right at the terminator,
+            # as the extent of the leaf is what the argument walker agreed to.
+            point = cursor + 1 if qualifier in cls.__ref_qualifiers else cursor
+            if types and encoding[point : stop] == 'E':
+                return mangled.branch((start, stop), 'function-type', value, tuple(children))
+            return mangled.branch((start, stop), 'function-type', value, ())
+
+        @classmethod
         def __skip_local_name(cls, encoding, index):
             '''Skip the local name in the specified `encoding` from the given `index`.'''
             length, index = len(encoding), cls.__skip_local_scope(encoding, index)
@@ -8040,6 +8233,16 @@ class mangled(object):
             # otherwise, we need to skip past the numeric discriminator.
             index += 1
             while index < length and encoding[index] in cls.__numeric_characters:
+                index += 1
+            return index
+
+        @classmethod
+        def __skip_array_dimension(cls, encoding, index):
+            '''Skip the dimension of an array type in the specified `encoding` from the given `index`, and return the index of the separator that ends it.'''
+            length = len(encoding)
+            if encoding[index : index + 1] in {'T', 'L'}:
+                index = cls.__skip_argument(encoding, index)
+            while index < length and encoding[index] != '_':
                 index += 1
             return index
 
@@ -8095,10 +8298,7 @@ class mangled(object):
                     index += 1
                 return cls.__skip_to_expression_sentinel(encoding, index)
             elif character == 'A':
-                index += 1
-                while index < length and encoding[index] != '_':
-                    index += 1
-                return cls.__skip_argument(encoding, index + 1)
+                return cls.__skip_argument(encoding, cls.__skip_array_dimension(encoding, index + 1) + 1)
             elif character == 'M':
                 return cls.__skip_argument(encoding, cls.__skip_argument(encoding, index + 1))
             elif character == 'U':
@@ -8135,8 +8335,9 @@ class mangled(object):
             elif character == 'Z':
                 return cls.__skip_local_name(encoding, index)
 
-            # skip a top-level unqualified-name after any `std` abbreviation.
+            # skip a top-level unqualified-name after any "std" abbreviation.
             index += 2 if encoding[index : index + 2] == 'St' else 0
+            index += 1 if encoding[index : index + 1] == 'L' else 0
             character = encoding[index : index + 1]
             if character == 'S':
                 index = cls.__skip_substitution(encoding, index)
@@ -8150,8 +8351,10 @@ class mangled(object):
                 index += 2
             elif character == 'D' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                 index += 2
+            elif encoding[index : index + 2] == 'li':
+                index = cls.__skip_source_name(encoding, index + 2)
             elif encoding[index : index + 2] in cls.__operator_itanium:
-                index += 2
+                index = cls.__skip_abi_tags(encoding, index + 2)
             else:
                 return index
             return cls.__skip_template_group(encoding, index)
@@ -8306,9 +8509,7 @@ class mangled(object):
 
             # an array type is an element-count prefix plus its element type.
             elif character == 'A':
-                scan = index + 1
-                while scan < length and encoding[scan] != '_':
-                    scan += 1
+                scan = cls.__skip_array_dimension(encoding, index + 1)
                 stop, element = cls._skip_argument_(encoding, scan + 1)
                 point = min(scan + 1, length)
                 prefix = mangled.branch((start, point), 'array-prefix', encoding[start : point], ())
@@ -8412,6 +8613,12 @@ class mangled(object):
                     children.append(mangled.branch((point, close), 'literal-value', encoding[point : close], ()))
                 return stop, mangled.branch((start, stop), 'literal', encoding[start : stop], tuple(children))
 
+            # a function type keeps the extent that the argument walker gives,
+            # but is decomposed into its result, parameters, and ref-qualifier.
+            elif character == 'F':
+                stop = cls.__skip_argument(encoding, index)
+                return stop, cls.__function_type_branch(encoding, (start, stop))
+
             # the remaining forms are faithful leaves from the argument walker.
             stop = cls.__skip_argument(encoding, index)
             if stop <= index:
@@ -8420,8 +8627,6 @@ class mangled(object):
             # label the leaf by the form its introducer selects.
             elif character == 'X':
                 kind = 'expression'
-            elif character == 'F':
-                kind = 'function-type'
             elif character == 'D' and encoding[index + 1 : index + 2] in 'tT':
                 kind = 'decltype'
             elif character == 'D' and encoding[index + 1 : index + 2] == 'v':
@@ -10666,6 +10871,8 @@ class mangled(object):
         for index, character in enumerate('ABCDEFGHIJKLMNOPQRSTUVWXYZ'):
             __qualifier_map[character] = [(), ('const',), ('volatile',), ('const', 'volatile',)][index & 3]
         __member_modifier_qualifiers = {'I': 'restrict', 'G': '&', 'H': '&&'}
+        __pointer_qualifiers = {'P': (), 'Q': ('const',), 'R': ('volatile',), 'S': ('const', 'volatile'), 'A': (), 'B': ('volatile',)}
+        __member_declarator_qualifiers = ('const', 'volatile', 'restrict', '&', '&&')
         del(index, character)
 
         # mapping function-attributes (access and storage).
@@ -10683,11 +10890,19 @@ class mangled(object):
 
         __primitive_types = frozenset('XDCEFGHIJKLMNO')
         __pointer_types = frozenset('PQRSAB')
-        __pointer_modifiers = frozenset('EFGHI')
         __cv_qualifiers = frozenset('ABCDEFGH')
         __cv_class = frozenset('ABCD')
         __reference_suffix = {'l': '&', 'r': '&&'}
         __data_storage_classes = frozenset('012345')
+
+        # the modifiers that are associated with a pointer.
+        __pointer_modifiers = {
+            'E': '__ptr64',
+            'F': '__unaligned',
+            'G': '&',
+            'H': '&&',
+            'I': '__restrict'
+        }
 
         # the access of a static data member encoded in the storage-class.
         __static_member_access = {
@@ -11885,12 +12100,27 @@ class mangled(object):
 
         @classmethod
         def __tag_from_type(cls, branch):
-            '''Map the leftmost class-key or enum-key within the given type `branch` to its elaborated-type keyword.'''
-            leaves = branch and mangled._collect_leaves(branch, {'class-key', 'enum-key'})
+            '''Map the class-key or enum-key of the named type that the given type `branch` applies its declarators to to its elaborated-type keyword.'''
+            position = cls.declarator(branch) if branch else ()
+
+            # the keyword leads the type behind all of the declarators, reached
+            # through each target and through the result of a function type.
+            while position and position.kind in cls.__tag_declarators:
+                if position.kind in {'function', 'function-pointer'}:
+                    position = position.result
+                else:
+                    position = position.target
+                continue
+
+            # only a named type has the keyword, which is its leftmost key.
+            leaves = mangled._collect_leaves(position.branch, {'class-key', 'enum-key'}) if position and position.kind == 'named' else []
             if leaves:
                 interval, kind, value = min(leaves, key=operator.itemgetter(0))
                 return cls.__tag_map.get(value[:1], '')
             return ''
+
+        # the kinds of the declarators that the keyword of a type is behind.
+        __tag_declarators = {'pointer', 'reference', 'rvalue-reference', 'member-pointer', 'array', 'function', 'function-pointer'}
 
         @classmethod
         def tag(cls, string):
@@ -11973,14 +12203,171 @@ class mangled(object):
             return ()
 
         @classmethod
+        def __data_qualifiers(cls, string):
+            '''Return the qualifiers of the storage-class that follows the type of the specified Microsoft-mangled data `string` as IDA renders them for the whole symbol (for a pointer they are the cv of its pointee), or an empty tuple when it has no type.'''
+            stripped = name.stripped(string)
+
+            # data has its type after the storage-class that follows its scope,
+            # and skipping that type reaches the storage-class of the symbol.
+            boundary = cls.__function_boundary(stripped) if stripped.startswith('?') else -1
+            if 0 <= boundary < len(stripped) and stripped[boundary] in cls.__data_storage_classes:
+                skip, branch = cls._skip_type_(stripped, boundary + 1)
+
+            # a symbol without the storage-class of data has no type to skip.
+            else:
+                skip, branch = -1, ()
+
+            # a type that can't be skipped has no storage-class after it.
+            if skip < 0:
+                return ()
+            elif not branch:
+                return ()
+
+            # the storage-class is the run of modifiers and then the cv-class,
+            # where the modifiers also carry the "__restrict" of the symbol.
+            modifiers, index = {item for item in []}, skip
+            while index < len(stripped) and stripped[index] in cls.__pointer_modifiers:
+                modifiers.add(stripped[index])
+                index += 1
+
+            if index < len(stripped) and stripped[index] in cls.__cv_class:
+                present = {item for item in cls.__qualifier_map[stripped[index]]}
+                present.update(['restrict'] if 'I' in modifiers else [])
+                return tuple(item for item in ('const', 'volatile', 'restrict') if item in present)
+            return ()
+
+        @classmethod
         def qualifiers(cls, string):
             '''Return a tuple containing the qualifiers of the specified Microsoft-mangled `string`.'''
             decoded = cls.__function_class(string)
             if decoded and decoded.get('data'):
-                return cls.__special_name_qualifiers(string)
+                return cls.__special_name_qualifiers(string) or cls.__data_qualifiers(string)
             elif decoded:
                 return decoded['qualifiers']
             return cls.__special_name_qualifiers(string)
+
+        @classmethod
+        def __pointer_qualifier_names(cls, code):
+            '''Return the qualifiers of the pointer or reference that is introduced by the given Microsoft `code`.'''
+            letter, modifiers = code[:1], code[1:]
+            iterable = (cls.__pointer_modifiers[modifier] for modifier in modifiers if modifier in cls.__pointer_modifiers)
+            return tuple(itertools.chain(cls.__pointer_qualifiers.get(letter, ()), iterable))
+
+        @classmethod
+        def declarator(cls, branch):
+            '''Return the declarator position of the specified Microsoft `branch` with the position of what it holds.'''
+            empty = mangled.position('', branch or (), (), '', (), (), (), (), (), ())
+
+            # an empty branch is not a type, so its position is the empty one.
+            kind, children = (branch.kind, branch.children) if branch else ('', ())
+            if not kind:
+                return empty
+
+            # a pointer or a reference holds a function as it is, and any other
+            # type through the cv-class that qualifies the type that it holds.
+            elif kind == 'pointer-type':
+                codes = [child.value for child in children if child.kind == 'pointer']
+                classes = [child.value for child in children if child.kind == 'cv-class']
+                inners = [child for child in children if child.kind not in {'pointer', 'cv-class'}]
+                [code], [inner] = codes if codes else [''], inners if inners else [()]
+
+                # the code qualifies the pointer with its letter and modifiers,
+                # and the cv-class qualifies the type that is pointed to.
+                qualifiers = cls.__pointer_qualifier_names(code)
+                target = cls.declarator(inner) if inner else ()
+                cv = [qualifier for value in classes for qualifier in cls.__qualifier_map.get(value, ())]
+
+                # a pointer to a function is a function pointer, and any other
+                # pointer or reference holds its target with the cv-class.
+                if inner and inner.kind == 'function-pointer' and code[:1] not in {'A', 'B'}:
+                    hosts = [child for child in inner.children if child.kind in {'qualified-name', 'name'}]
+
+                    # a member function is hosted by the class that it is in.
+                    if hosts and hosts[0]:
+                        return empty._replace(kind='function-pointer', qualifiers=qualifiers, convention=target.convention, target=target, host=cls.declarator(hosts[0]), result=target.result, parameters=target.parameters)
+                    return empty._replace(kind='function-pointer', qualifiers=qualifiers, convention=target.convention, target=target, host=(), result=target.result, parameters=target.parameters)
+                elif code[:1] in {'A', 'B'} and target:
+                    return empty._replace(kind='reference', qualifiers=qualifiers, target=mangled._declarator_qualified(target, cv))
+                elif code[:1] in {'A', 'B'}:
+                    return empty._replace(kind='reference', qualifiers=qualifiers, target=())
+                elif target:
+                    return empty._replace(kind='pointer', qualifiers=qualifiers, target=mangled._declarator_qualified(target, cv))
+                return empty._replace(kind='pointer', qualifiers=qualifiers, target=())
+
+            # a pointer to a data member is hosted by the class that it names,
+            # and the key of the member is the cv-class of the type it holds.
+            elif kind == 'member-pointer-type' and len(children) == 4:
+                prefix, key, host, member = children
+                target = mangled._declarator_qualified(cls.declarator(member), cls.__qualifier_map.get(key.value, ()))
+                return empty._replace(kind='member-pointer', qualifiers=cls.__pointer_qualifier_names(prefix.value), target=target, host=cls.declarator(host))
+
+            # a function type has its result, its parameters, and a convention.
+            elif kind in {'function-pointer', 'nttp-function-pointer'}:
+                results = [inner for child in children if child.kind == 'result' for inner in child.children]
+                parameters = [inner for child in children if child.kind == 'parameter' for inner in child.children]
+                conventions = [cls.__calling_conventions.get(child.value) or '' for child in children if child.kind == 'convention']
+                [result], [convention] = results if results else [()], conventions if conventions else ['']
+
+                # the qualifiers of a member function are from its cv-qualifier
+                # and its modifiers, and "noexcept" comes from the terminator.
+                present = {qualifier for child in children if child.kind == 'cv-qualifier' for qualifier in cls.__qualifier_map.get(child.value, ())}
+                present.update(cls.__member_modifier_qualifiers[character] for child in children if child.kind == 'member-modifier' for character in child.value if character in cls.__member_modifier_qualifiers)
+                iterable = (qualifier for qualifier in cls.__member_declarator_qualifiers if qualifier in present)
+                qualifiers = tuple(itertools.chain(iterable, ['noexcept' for child in children if child.kind == 'noexcept']))
+                return empty._replace(kind='function', qualifiers=qualifiers, convention=convention, result=cls.declarator(result) if result else (), parameters=tuple(map(cls.declarator, parameters)))
+
+            # an array holds its element, with the bounds of every dimension
+            # decoded from the count of dimensions that precede the bounds.
+            elif kind == 'array-type' and len(children) == 2:
+                prefix, element = children
+                count, cursor = cls.__decode_number(prefix.value, 1)
+
+                # decode the bound of each dimension that the count is for.
+                bounds, count = [], count if isinstance(count, types.integer) else 0
+                for index in range(count):
+                    bound, cursor = cls.__decode_number(prefix.value, cursor)
+                    bounds.append(bound if isinstance(bound, types.integer) else Ellipsis)
+                return empty._replace(kind='array', target=cls.declarator(element), dimensions=tuple(bounds))
+
+            # a cv-qualified type is the type that it qualifies with the
+            # qualifiers added to the ones that the type has of its own.
+            elif kind == 'cv-type' and len(children) == 2:
+                qualifier, inner = children
+                position = mangled._declarator_qualified(cls.declarator(inner), cls.__qualifier_map.get(qualifier.value[-1:], ()))
+                return position._replace(branch=branch)
+
+            # a tag is followed by its cv-class and the type that it qualifies.
+            elif kind == 'nttp-reference' and len(children) == 2:
+                tag, inner = children
+                target = mangled._declarator_qualified(cls.declarator(inner), cls.__qualifier_map.get(tag.value[-1:], ()))
+
+                # a tag for a qualified type adds nothing but its qualifiers.
+                if tag.value[:3] == '$$C':
+                    return target._replace(branch=branch)
+
+                # any other tag is an rvalue reference, which its code can make
+                # volatile, with the modifiers between its code and cv-class.
+                modifiers = (cls.__pointer_modifiers[modifier] for modifier in tag.value[3:-1] if modifier in cls.__pointer_modifiers)
+                qualifiers = tuple(itertools.chain(['volatile'] if tag.value[:3] == '$$R' else [], modifiers))
+                return empty._replace(kind='rvalue-reference', qualifiers=qualifiers, target=target)
+
+            # an array tag adds no declarator of its own, a back-reference is
+            # not followed, and an ellipsis stands for any number of arguments.
+            elif kind == 'nttp-modified' and len(children) == 2:
+                _, inner = children
+                return cls.declarator(inner)._replace(branch=branch)
+            elif kind == 'type-backref':
+                return empty._replace(kind='back-reference')
+            elif kind == 'ellipsis':
+                return empty._replace(kind='ellipsis')
+
+            # a named type has the template arguments of its leaf, which is the
+            # first component of the qualified name that the type is named by.
+            names = [child for child in children if child.kind == 'qualified-name'] if kind in {'class-type', 'enum-type'} else [branch]
+            [name] = names if names else [()]
+            leaves = [component for component in name.children[:1] if component.kind == 'template'] if name and name.kind == 'qualified-name' else []
+            arguments = [inner for leaf in leaves for argument in leaf.children if argument.kind == 'template-argument' for inner in argument.children]
+            return empty._replace(kind='named', arguments=tuple(map(cls.declarator, arguments)))
 
         @classmethod
         def _local_(cls, string):
@@ -12268,18 +12655,24 @@ class mangled(object):
                 index, position = index + 1, 1
 
             # iterate through all of the parameters.
-            parameters, parameter, guard = [], position, 0
+            parameters, parameter, guard, terminated = [], position, 0, False
             while 0 <= index < length and guard < 0x100:    # FIXME: guard
                 guard += 1
 
-                # if we hit a "Z", then we can terminate the parameters scan.
+                # a "Z" ending a list that is not void or terminated by an "@"
+                # is an ellipsis which we need to keep as the final parameter.
                 character = stripped[index : index + 1]
-                if character == 'Z':
+                if character == 'Z' and not terminated:
+                    parameters.append(mangled.branch((index, index + 1), 'ellipsis', character, ()))
+                    break
+
+                # if we hit any other "Z", then we can terminate the scan.
+                elif character == 'Z':
                     break
 
                 # if we encountered the "@" for the separator, then continue.
                 elif character == '@':
-                    index += 1
+                    index, terminated = index + 1, True
                     continue
 
                 # now we can skip the type that follows and extract the branch.
@@ -12290,6 +12683,7 @@ class mangled(object):
                 # if we have parameters, capture a branch for the argument.
                 elif parameter >= 1:
                     parameters.append(branch)
+                    terminated = terminated or (parameter == 1 and branch.value == 'X')
 
                 # continue onward towards the very next parameter.
                 parameter, index = parameter + 1, skip
@@ -12895,6 +13289,19 @@ class mangled(object):
                 elif 0 <= index < length and string[index] in cls.__cv_class:
                     return cls.__skip_type(string, index + 1)
                 return -1
+
+            # an array type is the count of its dimensions, the bound of each
+            # one of them, and then the type of the element that it holds.
+            elif character == 'Y':
+                count, cursor = cls.__decode_number(string, index + 1)
+                if not isinstance(count, types.integer):
+                    return -1
+                for _ in range(count):
+                    bound, cursor = cls.__decode_number(string, cursor)
+                    if not isinstance(bound, types.integer):
+                        return -1
+                    continue
+                return cls.__skip_type(string, cursor)
             return -1
 
         @classmethod
@@ -12974,14 +13381,15 @@ class mangled(object):
             if index < length and string[index] == 'X':
                 index += 1
 
-            # skip each parameter type until the list terminator.
-            elif index < length and string[index] != 'Z':
+            # skip each parameter type until the list terminator, where a "Z"
+            # in place of the "@" is the ellipsis that terminates the list.
+            elif index < length:
                 while index < length and string[index] not in '@Z':
                     index = cls.__skip_type(string, index)
                     if index < 0:
                         return -1
                     continue
-                index += 1 if index < length and string[index] == '@' else 0
+                index += 1 if index < length and string[index] in '@Z' else 0
 
             # figure out if we're done, or there is a throw specification,
             # where a function type without a terminator ends at "noexcept".
@@ -13032,12 +13440,25 @@ class mangled(object):
                 if point < 0:
                     return -1, ()
 
-                child = mangled.branch((index, point), 'name', string[index : point], ())
+                # reuse the decomposed name of the class when its span matches
+                # the live end, and otherwise keep the name as a verbatim leaf.
+                qualified_name = cls._skip_qualified_name_(string, index)
+                if qualified_name and qualified_name.range == (index, point):
+                    child = qualified_name
+                else:
+                    child = mangled.branch((index, point), 'name', string[index : point], ())
                 children = [child]
 
+                # the modifiers of a member function precede its cv-qualifier,
+                # and they carry its "__restrict" and its reference-qualifier.
                 index = point
                 while 0 <= index < length and string[index] in cls.__pointer_modifiers:
                     index += 1
+
+                # keep the run of the modifiers when there is one to keep.
+                if point < index:
+                    child = mangled.branch((point, index), 'member-modifier', string[point : index], ())
+                    children.append(child)
 
                 if 0 <= index < length and string[index] in cls.__cv_qualifiers:
                     child = mangled.branch((index, index + 1), 'cv-qualifier', string[index : index + 1], ())
@@ -13065,7 +13486,7 @@ class mangled(object):
             parameters = []
             if 0 <= index < length and string[index] == 'X':
                 index += 1
-            elif 0 <= index < length and string[index] != 'Z':
+            elif 0 <= index < length:
                 while 0 <= index < length and string[index] not in '@Z':
                     stop, parameter = cls._skip_type_(string, index)
                     if index < stop and parameter:
@@ -13073,17 +13494,27 @@ class mangled(object):
                     else:
                         return -1, ()
                     index = stop
-                index += 1 if 0 <= index < length and string[index] == '@' else 0
+
+                # a "Z" instead of "@" ends the list with an ellipsis, which is
+                # kept as a parameter of its own before the terminator follows.
+                if 0 <= index < length and string[index] == 'Z':
+                    ellipsis = mangled.branch((index, index + 1), 'ellipsis', string[index : index + 1], ())
+                    parameters.append(mangled.branch((index, index + 1), 'parameter', string[index : index + 1], tuple([ellipsis])))
+                index += 1 if 0 <= index < length and string[index] in '@Z' else 0
 
             # consume the terminator, allowing for a throw specification.
+            specification = []
             if 0 <= index < length and string[index] == 'Z':
                 index += 1
             elif string[index : index + 2] in {'_E', '_F'} and string[index + 2 : index + 3] == 'Z':
                 index += 3
+            elif string[index : index + 2] == '_E':
+                specification.append(mangled.branch((index, index + 2), 'noexcept', string[index : index + 2], ()))
+                index += 2
             else:
                 return -1, ()
 
-            children = itertools.chain([result, convention], member, tuple(parameters))
+            children = itertools.chain([result, convention], member, tuple(parameters), specification)
             return index, mangled.branch((start, index), 'function-pointer', string[start : index], tuple(children))
 
         @classmethod
