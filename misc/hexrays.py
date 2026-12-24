@@ -5803,20 +5803,35 @@ class code(snippet):
         opcodes, claimed = {ida_hexrays.m_call, ida_hexrays.m_icall}, {}
         explicits = [(key, value) for key, value in calls.items() if not isinstance(key, (types.none, types.ellipsis))]
         for key, value in explicits:
-            description = "{:#x}".format(key) if isinstance(key, types.integer) else "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2]) if isinstance(key, types.tuple) and len(key) in {1, 2} else "{!r}".format(key)
+            if isinstance(key, types.integer):
+                description = "{:#x}".format(key)
+            elif isinstance(key, types.tuple) and len(key) in {1, 2}:
+                description = "{!s}/{!s}".format(*[integer for integer in itertools.chain(key, [None])][:2])
+            elif isinstance(key, types.tuple) and len(key) == 3:
+                description = "{!s}/{!s}:{!r}".format(*key)
+            else:
+                description = "{!r}".format(key)
 
             # A key has to be an address or a coordinate to name a site.
             # If the key is an address, then we can use it to find the site.
             if isinstance(key, types.integer):
                 logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified address ({!s}).".format(caller_format, Fdescribe_target(value), description))
-            elif isinstance(key, types.tuple) and len(key) in {1, 2}:
+            elif isinstance(key, types.tuple) and len(key) == 1 and isinstance(key[0], (types.integer, ida_hexrays_types.mblock_t)):
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            elif isinstance(key, types.tuple) and len(key) == 2 and isinstance(key[0], types.integer) and isinstance(key[1], types.integer):
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            elif isinstance(key, types.tuple) and len(key) == 2 and isinstance(key[0], ida_hexrays_types.mblock_t) and isinstance(key[1], (types.integer, ida_hexrays_types.minsn_t)):
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            elif isinstance(key, types.tuple) and len(key) == 3 and isinstance(key[0], types.integer) and isinstance(key[1], types.integer) and isinstance(key[2], types.string) and processor.operand.has(key[2]):
+                logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
+            elif isinstance(key, types.tuple) and len(key) == 3 and isinstance(key[0], ida_hexrays_types.mblock_t) and isinstance(key[1], (types.integer, ida_hexrays_types.minsn_t)) and isinstance(key[2], types.string) and processor.operand.has(key[2]):
                 logging.debug(u"{:s} : Using the given {!s} for resolving the call site at the specified coordinate ({!s}).".format(caller_format, Fdescribe_target(value), description))
             else:
                 logging.warning(u"{:s} : Abandoning the {!s} because its key ({!s}) is not an address or a coordinate.".format(caller_format, Fdescribe_target(value), description))
                 continue
 
             # Split the candidates at the key into its calls and branches.
-            found = [(block, index, minsn) for block, index, minsn in cls.site(mba, key)]
+            found = [(coordinate[0], coordinate[1], item if len(coordinate) == 2 else item.d) for coordinate, item in cls.site(mba, key)]
             called = [(block, index, minsn) for block, index, minsn in found if minsn.opcode in opcodes]
             branches = [(block, index, minsn) for block, index, minsn in found if minsn.opcode not in opcodes]
             conditionals = [(block, index, minsn) for block, index, minsn in branches if processor.instruction.is_conditional(minsn)]
@@ -5859,7 +5874,7 @@ class code(snippet):
             # one that the user specified so we can claim it in our dictionary.
             else:
                 top = cls.block(mba, serial, index)
-                sites = [int(item.this) for _, _, item in cls.site(mba, top)]
+                sites = [int(item.this) if len(coordinate) == 2 else int(item.d.this) for coordinate, item in cls.site(mba, top)]
                 ordinal = sites.index(int(minsn.this))
                 claimed[serial, index] = description, value, ordinal, minsn.ea
             continue
@@ -5929,7 +5944,7 @@ class code(snippet):
                 # get the exact instruction from the subinstructions.
                 index = positions.get(key, -1)
                 top = None if index < 0 else instructions[index]
-                items = [item for _, _, item in cls.site(mba, top)] if top else []
+                items = [item if len(coordinate) == 2 else item.d for coordinate, item in cls.site(mba, top)] if top else []
                 call = items[ordinal] if 0 <= ordinal < len(items) and items[ordinal].ea == callea else None
 
             # Otherwise it is a child of a splice, which can only be found at
