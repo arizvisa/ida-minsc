@@ -1734,11 +1734,21 @@ class variables(object):
     @classmethod
     def results(cls, function):
         '''Return a list of locations and callsite address for each variable in the specified `function` that stores a result.'''
-        mcode = code.ready(function)
+        mcode, processor = code.ready(function), processors.hexrays
         Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
-        information = cls.chains.enumerate(mcode)
-        seen, result = {item for item in []}, []
-        for mblock, index, minsn in snippet.calls(mcode):
+
+        # Build an index for all of the instructions in the microcode.
+        tops = {(mblock.serial, index) : minsn for mblock, index, minsn in snippet.instructions(mcode)}
+        coordinates = (coordinate[:2] for coordinate in snippet.calls(mcode) if len(coordinate) == 2 or coordinate[2] == u'l')
+
+        # Iterate through all of the coordinates for each call in the function.
+        seen, result, information = {item for item in []}, [], cls.chains.enumerate(mcode)
+        for block, index in coordinates:
+            minsn = tops[block, index]
+            if not processor.instruction.is_call(minsn):
+                continue
+
+            # Figure out which register is being returned.
             iterable = (mop.f.return_regs for mop in [minsn.l, minsn.r, minsn.d] if mop and mop.t == ida_hexrays.mop_f)
             returned = next(iterable, None)
             if not returned:
@@ -1746,7 +1756,8 @@ class variables(object):
             elif returned.empty():
                 continue
 
-            call = processors.hexrays.instruction.callee(minsn)
+            # Get the target address of the current call instruction.
+            call = processor.instruction.callee(minsn)
             ea = None if call == idaapi.BADADDR else call
             for location, mlist, span in information:
                 if returned.has_common(mlist) and (location, ea) not in seen:
@@ -1758,14 +1769,27 @@ class variables(object):
     @classmethod
     def arguments(cls, function):
         '''Return a list of locations and callsite address for each variable in the specified `function` that is used as an argument to a called function.'''
-        mcode = code.ready(function)
+        mcode, processor = code.ready(function), processors.hexrays
         Flocation = lambda item: cls.by(mcode, item) if isinstance(item, types.integer) else item
+
+        # Build an index for all of the instructions in the microcode.
+        tops = {(mblock.serial, index) : minsn for mblock, index, minsn in snippet.instructions(mcode)}
+        coordinates = (coordinate[:2] for coordinate in snippet.calls(mcode) if len(coordinate) == 2 or coordinate[2] == u'l')
+
+        # Iterate through all of the coordinates for each call in the function.
         seen, result = {item for item in []}, []
-        for mblock, index, minsn in snippet.calls(mcode):
-            call = processors.hexrays.instruction.callee(minsn)
+        for block, index in coordinates:
+            minsn = tops[block, index]
+            if not processor.instruction.is_call(minsn):
+                continue
+
+            # Get the target address of the current call instruction.
+            call = processor.instruction.callee(minsn)
             ea = None if call == idaapi.BADADDR else call
-            for argument in processors.hexrays.instruction.arguments(minsn):
-                location = processors.hexrays.operand.chain_location(mcode, argument)
+
+            # Iterate through all of the arguments for the call instruction.
+            for argument in processor.instruction.arguments(minsn):
+                location = processor.operand.chain_location(mcode, argument)
                 if location and (location, ea) not in seen:
                     seen.add((location, ea)), result.append((Flocation(location), ea))
                 continue
