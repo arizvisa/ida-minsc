@@ -885,7 +885,7 @@ class extract(object):
     @classmethod
     def __declarator_operator_names(cls, tree, string, level, range=None):
         '''Use the given `string` and `tree` to return the range of each operator name at the specified `level` within the given `range`.'''
-        start, stop = range if range and isinstance(range, types.tuple) else (0, len(string))
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
 
         # if we found an operator, then isolate its branch.
         if 'operator' in string[start : stop]:
@@ -16225,20 +16225,18 @@ class unmangled(object):
         return cls._type_ if kind in typed else cls._name_
 
     @classmethod
-    def __child_branch(cls, string, tree, range, key, kind, base=0):
-        '''Use the specified `string` and `tree` to return the child branch for the component spanning the `range` sliced from layer `key`, recursed with the companion for `kind`.'''
+    def __child_branch(cls, string, tree, range, key, kind, base=0, scheme=''):
+        '''Use the specified `string` and `tree` to return the child branch for the component spanning the `range` sliced from layer `key`, recursed with the companion for `kind` in the given `scheme`.'''
         left, right = range if isinstance(range, tuple) and range else (0, len(string))
 
         # an empty component is a terminal leaf without any nesting.
         if operator.ge(left, right):
             return cls.branch((left - base, right - base), kind, string[left : right], ())
 
-        # rebase the tree to a subview of the component so that we can recurse
-        # with the role's companion. this preserved the node's interval and text
-        # while adopting the nesting from the recursion.
+        # grab a subrange so that we can recurse with the role's companion.
         index = [key] if key else []
         substring, subtree = nested.subrange(string, tree, (left, right), *index)
-        _, child = cls.__companion_for(kind, substring, subtree)(substring, subtree)
+        _, child = cls.__companion_for(kind, substring, subtree)(substring, subtree, (), scheme)
         return cls.branch((left - base, right - base), kind, string[left : right], child.children)
 
     @classmethod
@@ -16248,53 +16246,49 @@ class unmangled(object):
         return cls.branch((left, right), kind, string[left : right], ())
 
     @classmethod
-    def __name_component_branch(cls, string, tree, component):
-        '''Use the given `string` and `tree` to return the branch decomposing a single name `component` into the branches of its template arguments.'''
+    def __name_component_branch(cls, string, tree, component, scheme=''):
+        '''Use the `tree` to return the branch decomposing a single `component` from the specified `string` into its template arguments with the given `scheme`.'''
         name, template = component
         start, stop = cls.__full_name_and_template(component)
         nleft, nright = name
 
-        # if we have a genuine "<>" cuddled template group, then we extract its
-        # parameters and then create a branch for every single one of them.
+        # if we have a template, then extract and create a branch for each.
         children, (left, right) = [], template
         if template != (nright, nright) and string[left : left + 1] + string[right - 1 : right] == '<>':
             iterable = extract.parameters(tree, string, template, assertion={'<>'})
             arguments = [cls.__trim_segment(string, argument) for argument, _ in iterable]
-            children = [cls.__child_branch(string, tree, argument, left, 'template-argument', base=start) for argument in arguments]
+            children = [cls.__child_branch(string, tree, argument, left, 'template-argument', base=start, scheme=scheme) for argument in arguments]
 
-        # a function-scope treats its "()" like how a template treats "<>". its
-        # parameters are the discriminator, so we branch each for navigation.
+        # a function-scope treats parentheses like templates, so do the same.
         iterable = ((left, right) for left, right in tree.get(None, []))
         filtered = ((left, right) for left, right in iterable if nleft <= left and right <= nright)
         cuddled = ((left, right) for left, right in filtered if string[left : left + 1] + string[right - 1 : right] == '()')
         groups = [(left, right) for left, right in cuddled if not string[nleft : left].rstrip(' ').endswith('operator')]
 
-        # resolve the parameters of the "()". a function-local scope has none,
-        # so the prototype yields an empty range for it, which we then skip.
+        # resolve the parentheses if there's no children, but there are groups.
         parameters = []
         if not children and groups:
             _, _, range, _ = extract.prototype(tree, string, name)
             parameters = cls.__parameters(string, tree, name) if operator.lt(*range) else []
 
-        # branch each parameter from the parameter list start, so the arguments
-        # that discriminate can be navigated like the template arguments above.
+        # branch each parameter from the parameter list start.
         if parameters:
             _, _, range, _ = extract.prototype(tree, string, name)
             left, _ = range
-            children = [cls.__child_branch(string, tree, parameter, left, 'parameter', base=start) for parameter in parameters]
+            children = [cls.__child_branch(string, tree, parameter, left, 'parameter', base=start, scheme=scheme) for parameter in parameters]
         return cls.branch((start, stop), 'name-component', string[start : stop], tuple(children))
 
     @classmethod
-    def _name_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the name-and-template components of its qualified name and the branch that decomposes them.'''
+    def _name_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the name-and-template components of its qualified-name the branch from the specified `string` and that decomposes them in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         components = cls.__qualified_components(string, tree, (start, stop))
-        iterable = (cls.__name_component_branch(string, tree, component) for component in components)
+        iterable = (cls.__name_component_branch(string, tree, component, scheme) for component in components)
         return components, cls.branch((start, stop), 'name', string[start : stop], tuple(iterable))
 
     @classmethod
-    def _template_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the template-argument intervals of its leaf and the branch that decomposes them.'''
+    def _template_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the template-argument intervals of its leaf and the branch from the specified `string` decomposing them with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         intervals = cls.__template(string, tree, (start, stop))
         if not intervals:
@@ -16305,19 +16299,25 @@ class unmangled(object):
         selection = cls.__name_selection(string, tree, range if isinstance(range, tuple) and range else (0, len(string)))
         components = [component for component in extract.name_and_template(string, *selection)]
         _, (group_left, group_right) = components[-1]
-        iterable = (cls.__child_branch(string, tree, interval, group_left, 'template-argument') for interval in intervals)
+        iterable = (cls.__child_branch(string, tree, interval, group_left, 'template-argument', scheme=scheme) for interval in intervals)
         return intervals, cls.branch((start, stop), 'template', string[start : stop], tuple(iterable))
 
     @classmethod
-    def _prototype_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its prototype tuple and the branch that decomposes it.'''
+    def _prototype_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its prototype and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         result, convention, components, parameters, qualifiers, exception = value = cls.__prototype(string, tree, (start, stop))
+
+        # a prototype with its name buried in a declarator has a result that is
+        # not a slice, and the parameters of the function the name declares.
+        buried = cls.__buried_prototype(string, tree, (start, stop), scheme)
+        if buried:
+            return value, cls.branch((start, stop), 'prototype', string[start : stop], tuple(buried))
 
         # add a branch for the prototype result.
         children = []
         if operator.lt(*result):
-            children.append(cls.__child_branch(string, tree, result, None, 'result'))
+            children.append(cls.__child_branch(string, tree, result, None, 'result', scheme=scheme))
 
         # next we add the branch for the calling convention.
         if operator.lt(*convention):
@@ -16325,11 +16325,11 @@ class unmangled(object):
 
         # the parameters live under the parameter-list group, whose open
         # bracket is the extractor's parameter-range left edge.
-        children.extend(cls.__name_component_branch(string, tree, component) for component in components)
+        children.extend(cls.__name_component_branch(string, tree, component, scheme) for component in components)
         if parameters:
             _, _, range, _ = extract.prototype(tree, string, (start, stop))
             left, _ = range
-            children.extend(cls.__child_branch(string, tree, interval, left, 'parameter') for interval in parameters)
+            children.extend(cls.__child_branch(string, tree, interval, left, 'parameter', scheme=scheme) for interval in parameters)
 
         # now we follow up with any qualifiers or the exception trailer.
         children.extend(cls.__child_leaf(string, interval, 'qualifier') for interval in qualifiers)
@@ -16338,125 +16338,510 @@ class unmangled(object):
         return value, cls.branch((start, stop), 'prototype', string[start : stop], tuple(children))
 
     @classmethod
-    def _parameters_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its parameter intervals and the branch that decomposes them.'''
+    def _parameters_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its parameter intervals and the branch from the specified `string` decomposing them with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         value = cls.__parameters(string, tree, (start, stop))
         if not value:
             return value, cls.branch((start, stop), 'parameters', string[start : stop], ())
 
-        # extract the parameters segment and then descend to create a branch for
-        # every available parameter.
+        # extract the parameters to create a branch for every one of them.
         _, _, parameters, _ = extract.prototype(tree, string, (start, stop))
         index, _ = parameters
-        iterable = (cls.__child_branch(string, tree, interval, index, 'parameter') for interval in value)
+        iterable = (cls.__child_branch(string, tree, interval, index, 'parameter', scheme=scheme) for interval in value)
         return value, cls.branch((start, stop), 'parameters', string[start : stop], tuple(iterable))
 
     @classmethod
-    def _function_pointer_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its function-pointer tuple and the branch that decomposes it.'''
+    def _function_pointer_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its function-pointer tuple and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        result, convention, name, parameters, qualifiers = value = cls.__function_pointer(string, tree, (start, stop))
-
-        # first grab the result (recursively) from the function-pointer.
-        children = []
-        if operator.lt(*result):
-            children.append(cls.__child_branch(string, tree, result, None, 'result'))
-
-        # then grab the convention which is literally just a segment.
-        if operator.lt(*convention):
-            children.append(cls.__child_leaf(string, convention, 'convention'))
-
-        # then we can grab the name which is also just a segment.
-        if operator.lt(*name):
-            children.append(cls.__child_leaf(string, name, 'name'))
-
-        # if we found some parameters, then go and extract those to append each
-        # one to our list of children.
-        if parameters:
-            _, _, range = extract.function_pointer(string, (start, stop), tree.get(None, []))
-            left, _ = range
-            children.extend(cls.__child_branch(string, tree, interval, left, 'parameter') for interval in parameters)
-
-        # then we can finish up by grabbing the qualifiers, and then we can
-        # return the branch for the function-pointer with each child we added.
-        children.extend(cls.__child_leaf(string, interval, 'qualifier') for interval in qualifiers)
-        return value, cls.branch((start, stop), 'function-pointer', string[start : stop], tuple(children))
+        value = cls.__function_pointer(string, tree, (start, stop))
+        _, branch = cls._type_(string, tree, (start, stop), scheme)
+        return value, branch
 
     @classmethod
-    def _operator_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` with `range` to return its operator interval and the branch that decomposes its conversion target.'''
+    def _operator_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` with `range` to return the operator interval and the branch from the specified `string` decomposing its conversion target with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         left, right = interval = cls.__operator(string, tree, (start, stop))
 
-        # a conversion operator target is the type right after the keyword. so,
-        # we need to nest it as a type. if it's symbolic, then it stays a leaf.
+        # a conversion operator target is the type right after the keyword.
         children = ()
         if right >= left:
             return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
         elif not string[left : right].startswith('operator'):
             return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
 
-        # skip past the "operator" token (really a substring).
+        # skip past the "operator" token which is really just a substring.
         targetrange = cls.__trim_segment(string, (left + len('operator'), right))
         if operator.gt(*targetrange):
             return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
 
         # now we recurse into the operator target and return a branch for it.
-        child = cls.__child_branch(string, tree, targetrange, None, 'type')
+        child = cls.__child_branch(string, tree, targetrange, None, 'type', scheme=scheme)
         return interval, cls.branch((start, stop), 'operator', string[start : stop], tuple([child]))
 
     @classmethod
-    def _host_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its special-name host interval and the branch that decomposes it.'''
+    def _host_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its special-name host interval and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         host = cls.__host(string, tree, (start, stop))
-        children = [cls.__child_branch(string, tree, host, None, 'host-type')] if operator.lt(*host) else []
+        children = [cls.__child_branch(string, tree, host, None, 'host-type', scheme=scheme)] if operator.lt(*host) else []
         return host, cls.branch((start, stop), 'host', string[start : stop], tuple(children))
 
     @classmethod
-    def _pointer_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its pointer tuple and the branch that decomposes its target.'''
+    def _pointer_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its pointer and the branch from the specified `string` decomposing its type with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        type, decorations = value = cls.__pointer(string, tree, (start, stop))
-        children = []
-        if operator.lt(*type):
-            children.append(cls.__child_branch(string, tree, type, None, 'pointer-target'))
-        children.extend(cls.__child_leaf(string, decoration, 'decoration') for decoration in decorations)
-        return value, cls.branch((start, stop), 'pointer', string[start : stop], tuple(children))
+        value = cls.__pointer(string, tree, (start, stop))
+        _, branch = cls._type_(string, tree, (start, stop), scheme)
+        return value, branch
 
     @classmethod
-    def _declaration_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return its data-declaration tuple and the branch that decomposes its type and name.'''
+    def _declaration_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return its data-declaration and the branch from the specified `string` decomposing its type and name with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         type, name = value = cls.__declaration(string, tree, (start, stop))
 
-        # add the declaration-type as a branch (recursively).
+        # decompose the type from the buried name in the declarator.
+        buried = cls.__buried_declaration(string, tree, (start, stop), scheme)
+        if buried:
+            branch, name = buried
+            children = [branch, cls.__declarator_contiguous(string, tree, name, 'name', scheme)]
+            return value, cls.branch((start, stop), 'declaration', string[start : stop], tuple(children))
+
+        # recursive to add the declaration-type as a branch.
         children = []
         if operator.lt(*type):
-            children.append(cls.__child_branch(string, tree, type, None, 'declaration-type'))
+            children.append(cls.__child_branch(string, tree, type, None, 'declaration-type', scheme=scheme))
 
         # then we can add the the segment for the name as a leaf.
         if operator.lt(*name):
-            children.append(cls.__child_branch(string, tree, name, None, 'name'))
+            children.append(cls.__child_branch(string, tree, name, None, 'name', scheme=scheme))
         return value, cls.branch((start, stop), 'declaration', string[start : stop], tuple(children))
 
     @classmethod
-    def _array_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` with `range` to return its array dimensions and the branch that decomposes its element type and bounds.'''
+    def _array_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` with `range` to return its array dimensions and the branch from the specified `string` decomposing its element type with the given`scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        value, children = cls.__array(string, tree, (start, stop)), []
+        value = cls.__array(string, tree, (start, stop))
 
-        # the element type comes right before the first dimension, so nest it
-        # if we have one and keep the interior of each dimension as a leaf.
-        if value:
-            brackets = [element for element in extract.elements(string, (start, stop), tree.get(None, []))]
-            left, _ = brackets.pop(0)
-            trimmed = cls.__trim_segment(string, (start, left))
-            if operator.lt(*trimmed):
-                children.append(cls.__child_branch(string, tree, trimmed, None, 'array-element'))
-            children.extend(cls.__child_leaf(string, child, 'dimension') for child in value)
-        return value, cls.branch((start, stop), 'array', string[start : stop], tuple(children))
+        # the branch is the one that the declarator of the type decomposes to.
+        _, branch = cls._type_(string, tree, (start, stop), scheme)
+        return value, branch
+
+    # the conventions joined to a parameter list, the cv-qualifiers that a
+    # core keeps for its pointee, and the glyphs of each pointer operator.
+    __declarator_conventions = frozenset(__conventions__ | {'__eabi'})
+    __declarator_cv = frozenset({'const', 'volatile'})
+    __declarator_glyphs = frozenset({'*', '&', '&&', '::*'})
+
+    class position(internal.interface.namedtypedtuple):
+        '''A declarator position of a type: its neutral `kind`, the `branch` that was viewed, its own `qualifiers` and `convention`, the position of the `target` that it refers to or holds, of the `host` class of a member, of the `result` and `parameters` of a function, and of the template `arguments` of a named type, and the `dimensions` of an array.'''
+        _fields = ('kind', 'branch', 'qualifiers', 'convention', 'target', 'host', 'result', 'parameters', 'arguments', 'dimensions')
+        _types  = (types.string, types.tuple, types.tuple, types.string, types.tuple, types.tuple, types.tuple, types.tuple, types.tuple, types.tuple)
+
+    @classmethod
+    def __declarator_kind(cls, value, children):
+        '''Return the kind of the type with the given `value` from the role of each of its `children`.'''
+        kinds = {child.kind for child in children}
+        glyphs = [child.value for child in children if child.kind == 'decoration' and child.value in cls.__declarator_glyphs]
+        targets = [child for child in children if child.kind == 'pointer-target']
+        [glyph] = glyphs[-1:] if glyphs else ['']
+        [target] = targets[:1] if targets else [()]
+
+        # an empty type has no kind, and a type that is irregular is no other.
+        if not value.strip():
+            return ''
+
+        elif 'irregular' in kinds:
+            return 'irregular'
+
+        # an ellipsis stands for any number of the parameters of a function.
+        elif value.strip() == '...':
+            return 'ellipsis'
+
+        # an array has an element and the bound of each of its dimensions.
+        elif kinds & {'array-element', 'dimension'}:
+            return 'array'
+
+        # the glyph of a reference tells whether it refers to an rvalue, but a
+        # glyph without a target is an expression such as "&f" in a template.
+        elif glyph in {'&', '&&'} and target:
+            return 'reference' if glyph == '&' else 'rvalue-reference'
+
+        # a pointer or a member pointer whose target is a function is a pointer
+        # to that function, or else it is the pointer that its glyph spells.
+        elif glyph and target and cls.__declarator_kind(target.value, target.children) == 'function':
+            return 'function-pointer'
+
+        elif glyph and target:
+            return 'member-pointer' if glyph == '::*' else 'pointer'
+
+        # a function has a result, and anything else is a type that is named.
+        elif 'result' in kinds:
+            return 'function'
+        return 'named'
+
+    @classmethod
+    def declarator(cls, branch):
+        '''Return the declarator position of the type at the given `branch` with the position of what it refers to or holds.'''
+        children = branch.children if branch else ()
+        kind = cls.__declarator_kind(branch.value, children) if branch else ''
+        empty = cls.position(kind, branch or (), (), '', (), (), (), (), (), ())
+        targets = [cls.declarator(child) for child in children if child.kind in {'pointer-target', 'array-element'}]
+        hosts = [cls.declarator(child) for child in children if child.kind == 'host']
+        [target] = targets[:1] if targets else [()]
+        [host] = hosts[:1] if hosts else [()]
+
+        # a pointer, a reference, or a member pointer has the qualifiers that
+        # decorate its glyph, and the target that it refers to or points to.
+        if kind in {'pointer', 'reference', 'rvalue-reference', 'member-pointer'}:
+            qualifiers = tuple(child.value for child in children if child.kind == 'decoration' and child.value not in cls.__declarator_glyphs)
+            return empty._replace(qualifiers=qualifiers, target=target, host=host)
+
+        # a function pointer also has the result, the parameters, and the
+        # convention of the function that is the target that it points to.
+        elif kind == 'function-pointer':
+            qualifiers = tuple(child.value for child in children if child.kind == 'decoration' and child.value not in cls.__declarator_glyphs)
+            return empty._replace(qualifiers=qualifiers, convention=target.convention, target=target, host=host, result=target.result, parameters=target.parameters)
+
+        # an array has the bound of each dimension, which may not be a number.
+        elif kind == 'array':
+            dimensions = tuple(int(child.value) if child.value.isdigit() else Ellipsis for child in children if child.kind == 'dimension')
+            return empty._replace(target=target, dimensions=dimensions)
+
+        # a function has its result, convention, parameters, and qualifiers.
+        elif kind == 'function':
+            results = [cls.declarator(child) for child in children if child.kind == 'result']
+            conventions = [child.value for child in children if child.kind == 'convention']
+            [result] = results[:1] if results else [()]
+            [convention] = conventions[-1:] if conventions else ['']
+            qualifiers = tuple(child.value for child in children if child.kind == 'qualifier')
+            parameters = tuple(cls.declarator(child) for child in children if child.kind == 'parameter')
+            return empty._replace(qualifiers=qualifiers, convention=convention, result=result, parameters=parameters)
+
+        # a named type has its decorations as its qualifiers, and the template
+        # arguments of the leaf of its name, while any other kind has neither.
+        elif kind != 'named':
+            return empty
+        names = [child for child in children if child.kind == 'name']
+        [name] = names[-1:] if names else [()]
+        components = [child for child in itertools.chain(children, name.children if name else ()) if child.kind == 'name-component']
+        [leaf] = components[-1:] if components else [()]
+        arguments = tuple(cls.declarator(child) for child in (leaf.children if leaf else ()) if child.kind == 'template-argument')
+        qualifiers = tuple(child.value for child in children if child.kind == 'decoration' and child.value not in cls.__declarator_glyphs)
+        return empty._replace(qualifiers=qualifiers, arguments=arguments)
+
+    @classmethod
+    def __declarator_levels(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the key and layout of each level from the specified `string` within `range` for the given `scheme`.'''
+        levels = [(None, extract.declarator(tree, string, range, scheme))]
+        while True:
+            _, layout = levels[-1]
+            _, middle, _ = layout
+            (left, right), _ = middle
+            if left >= right:
+                break
+            levels.append((left, extract.declarator(tree, string, (left + 1, right - 1), scheme, left)))
+        return levels
+
+    @classmethod
+    def __declarator_names(cls, levels):
+        '''Return the index and the range of the name from the `levels` that bury a name.'''
+        result = []
+        for index, (_, layout) in enumerate(levels):
+            _, middle, _ = layout
+            _, (left, right) = middle
+            if left < right:
+                result.append((index, (left, right)))
+            continue
+        return result
+
+    @classmethod
+    def __declarator_called(cls, string, level, levels):
+        '''Return whether the first suffix from the specified `level` of `levels` is a list of parameters in `string`.'''
+        _, layout = levels[level]
+        _, _, suffix = layout
+        suffixes, _, _, _ = suffix
+        [((left, _), _)] = suffixes[:1] if suffixes else [((-1, -1), [])]
+        return left >= 0 and string[left : left + 1] == '('
+
+    @classmethod
+    def __declarator_outermost(cls, string, levels):
+        '''Return the level of the outermost operator of the declarator in `string` described by `levels`.'''
+        _, top = levels[0]
+        _, _, suffix = top
+        suffixes, trailing, _, _ = suffix
+        kinds = [string[left : left + 1] for (left, _), _ in suffixes]
+        function = kinds.index('(') if '(' in kinds else len(kinds)
+
+        # an operator that the Itanium prefix style appends to a whole type is
+        # outermost, and so is an array of that style that follows its element.
+        if trailing:
+            [pointer] = trailing[-1:]
+            return 0, pointer, []
+
+        elif '[' in kinds[function:]:
+            return 0, (), suffixes[kinds.index('[', function):]
+
+        # the innermost suffix binds before the innermost pointer, and a level
+        # without any operator defers to the level that encloses it instead.
+        for index in range(len(levels) - 1, -1, -1):
+            _, layout = levels[index]
+            prefix, _, suffix = layout
+            (_, _, operators, _), (suffixes, _, _, _) = prefix, suffix
+            [pointer] = operators[-1:] if operators else [()]
+            if suffixes:
+                return index, (), suffixes
+            elif pointer:
+                return index, pointer, []
+            continue
+        return ()
+
+    @classmethod
+    def __declarator_delete(cls, string, spans, range):
+        '''Return the `string` within the given `range` without the specified `spans`.'''
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        merged = []
+        for left, right in sorted(spans):
+            begin, previous = merged[-1] if merged else (-1, -1)
+            if merged and not string[previous : left].strip():
+                merged[-1:] = [(begin, right)]
+            else:
+                merged.append((left, right))
+            continue
+
+        # join what is left and then collapse its spacing.
+        pieces, cursor = [], start
+        for left, right in merged:
+            pieces.append(string[cursor : left])
+            cursor = right
+
+        pieces.append(string[cursor : stop])
+        text = re.sub(r'\s+', ' ', ''.join(pieces)).replace('( ', '(').replace(' )', ')')
+        text = re.sub(r"\b({:s}) \(".format('|'.join(sorted(cls.__declarator_conventions))), r'\1(', text)
+        return text.strip()
+
+    @classmethod
+    def __declarator_emptied(cls, string, tree, level, levels, spans, scheme=''):
+        '''Return the `spans` with parentheses at the specified `level` of `levels` when every token in `string` is removed for the given `scheme`.'''
+        if level < 1:
+            return spans
+
+        (key, layout), (_, enclosing) = levels[level], levels[level - 1]
+        (prefix, _, _), (_, middle, _) = layout, enclosing
+        (_, leading, _, conventions), ((left, right), _) = prefix, middle
+        tokens = extract.tokens(string, *extract.level(tree, string, (left + 1, right - 1), key))
+        iterable = ((tleft, tright) for tleft, tright in tokens if (tleft, tright) not in leading + conventions and string[tleft : tright] not in cls.__declarator_cv)
+        remaining = [(tleft, tright) for tleft, tright in iterable if not any(begin <= tleft and tright <= end for begin, end in spans)]
+        if remaining:
+            return spans
+
+        # the prefix style of Itanium keeps the empty core of a function type.
+        if scheme == 'itanium' and cls.__declarator_called(string, level - 1, levels):
+            return spans
+        return spans + [(left, left + 1), (right - 1, right)]
+
+    @classmethod
+    def __declarator_layer(cls, string, tree, range=None):
+        '''Return the index of the innermost group of `tree` that holds the given `range` of the specified `string`.'''
+        left, right = range if isinstance(range, types.tuple) and range else (0, len(string))
+        ends = {}
+        for key, segments in tree.items():
+            ends.update((start, stop) for start, stop in segments if string[start : start + 1] in '([<{`' and stop - start >= 2)
+        holders = [key for key in tree if key is not None and key < left and ends.get(key, -1) >= right]
+        return max(holders) if holders else None
+
+    @classmethod
+    def __declarator_contiguous(cls, string, tree, range, kind, scheme=''):
+        '''Use the `tree` to return the branch for the given `kind` that is sliced at `range` for the given `scheme`.'''
+        left, right = cls.__trim_segment(string, range)
+        layer = cls.__declarator_layer(string, tree, (left, right))
+        return cls.__child_branch(string, tree, (left, right), layer, kind, scheme=scheme)
+
+    @classmethod
+    def __declarator_peeled(cls, text, kind, scheme=''):
+        '''Return the branch for the specified `kind` of the type `text` that is not a slice of its parent for the given `scheme`.'''
+        string, tree = name.parse(text)
+        _, node = cls._type_(string, tree, (), scheme)
+        return cls.branch((), kind, string, node.children if node else ())
+
+    @classmethod
+    def __declarator_parameters(cls, string, tree, group, scheme=''):
+        '''Use the `tree` to return a branch from the specified `string` with the given `scheme` for each parameter in `group`.'''
+        left, right = group if isinstance(group, types.tuple) and group else (0, len(string))
+        if not string[left + 1 : right - 1].strip():
+            return []
+
+        items = [cls.__trim_segment(string, item) for item, _ in extract.parameters(tree, string, (left, right), assertion={'()'})]
+        [only] = items if len(items) == 1 else [()]
+        if only and string[slice(*only)] == 'void':
+            return []
+        return [cls.__child_branch(string, tree, item, left, 'parameter', scheme=scheme) for item in items]
+
+    @classmethod
+    def __declarator_remainder(cls, string, tree, level, levels, spans, range, kind, scheme=''):
+        '''Use the `tree` to return a list with the branch specified by `kind` for the type in `range` from the given `string` without the `spans` for a declarator at the specified `level` of `levels` in the given `scheme`.'''
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        spans = cls.__declarator_emptied(string, tree, level, levels, spans, scheme)
+        first, last = min(left for left, right in spans), max(right for left, right in spans)
+
+        # the spans that end the top level leave a slice of the type, and any
+        # others leave the text of the type with each of the spans deleted.
+        if level == 0 and not string[last : stop].strip():
+            return [cls.__declarator_contiguous(string, tree, (start, first), kind, scheme)] if string[start : first].strip() else []
+        return [cls.__declarator_peeled(cls.__declarator_delete(string, spans, range), kind, scheme)]
+
+    @classmethod
+    def __declarator_operator(cls, string, tree, level, levels, pointer, range, scheme=''):
+        '''Use the `tree` to return the children of the `pointer` operator from the `string` at the specified `level` of `levels` in the given `scheme`.'''
+        (key, _), (_, top) = levels[level], levels[0]
+        decorations, host = pointer
+        _, _, suffix = top
+        _, _, appended, _ = suffix
+
+        # the cv-qualifiers that the prefix style appends to the whole type are
+        # those of the outermost operator, which is the one being decomposed.
+        decorations = decorations + appended if level > 0 else decorations
+        hleft, hright = host
+
+        # the target is the type without the operator but with its pointee cv,
+        # the host of a member pointer is a type, and the rest are decorations.
+        spans = decorations + [host] if hleft < hright else decorations
+        children = cls.__declarator_remainder(string, tree, level, levels, spans, range, 'pointer-target', scheme)
+        children.extend([cls.__child_branch(string, tree, host, key, 'host', scheme=scheme)] if hleft < hright else [])
+        children.extend(cls.__child_leaf(string, (left, right), 'decoration') for left, right in decorations)
+        return children
+
+    @classmethod
+    def __declarator_array(cls, string, tree, index, levels, groups, range, scheme=''):
+        '''Use the `tree` to return the children of the array with each bound in `groups` from the `string` at the specified `level` of `levels` in the given `scheme`.'''
+        children = cls.__declarator_remainder(string, tree, index, levels, groups, range, 'array-element', scheme)
+        children.extend(cls.__child_leaf(string, (left + 1, right - 1), 'dimension') for left, right in groups)
+        return children
+
+    @classmethod
+    def __declarator_function(cls, string, tree, level, levels, suffix, range, scheme=''):
+        '''Use the `tree` to return the children of the function with the parameters in `suffix` from the `string` at the specified `level` of `levels` in the given `scheme`.'''
+        (_, layout), (_, top) = levels[level], levels[0]
+        (prefix, middle, _), (_, _, ending) = layout, top
+        (_, _, _, conventions), (core, name) = prefix, middle
+        group, qualifiers = suffix
+        conventions = [item for item in conventions]
+
+        # the cv-qualifiers that are appended to a function type are its own.
+        _, _, appended, _ = ending
+        appended = appended if level == 0 else []
+
+        # a core emptied of all but conventions is removed.
+        (cleft, cright), cores = core, []
+        if level + 1 < len(levels):
+            _, inner = levels[level + 1]
+            (_, leading, _, others), _, _ = inner
+            tokens = extract.tokens(string, *extract.level(tree, string, (cleft + 1, cright - 1), cleft))
+            emptied = all(item in leading + others for item in tokens)
+
+        else:
+            leading, others, emptied = [], [], False
+
+        if emptied:
+            conventions.extend(leading + others)
+            cores = [(cleft, cleft + 1), (cright - 1, cright)]
+
+        # the result is the text without the parameter list and its qualifiers.
+        nleft, nright = name
+        spans = [group] + qualifiers + conventions + appended + cores + ([name] if nleft < nright else [])
+        children = cls.__declarator_remainder(string, tree, level, levels, spans, range, 'result', scheme)
+
+        # the conventions, parameters, and qualifiers are slices of the text.
+        children.extend(cls.__child_leaf(string, item, 'convention') for item in conventions)
+        children.extend(cls.__declarator_parameters(string, tree, group, scheme))
+        children.extend(cls.__child_leaf(string, item, 'qualifier') for item in itertools.chain(qualifiers, appended))
+        return children
+
+    @classmethod
+    def __declarator_type(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the children decomposing the declarator type within `range` of the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        levels = cls.__declarator_levels(string, tree, range, scheme)
+        found = cls.__declarator_outermost(string, levels)
+        layouts = [layout for _, layout in levels]
+        residues = [residue for _, _, (_, _, _, residue) in layouts]
+
+        # a type that leaves a residue is not one that the grammar can read.
+        if any(residues):
+            return [cls.__child_leaf(string, (start, stop), 'irregular')]
+        elif not found:
+            return []
+
+        # the outermost operator is a pointer or the first of the suffixes.
+        index, pointer, suffixes = found
+        if pointer:
+            return cls.__declarator_operator(string, tree, index, levels, pointer, range, scheme)
+        [first] = suffixes[:1]
+        (left, _), _ = first
+        if string[left : left + 1] == '(':
+            return cls.__declarator_function(string, tree, index, levels, first, range, scheme)
+
+        # the bounds of an array are each array suffix up to the first one.
+        groups = []
+        for (left, right), _ in suffixes:
+            if string[left : left + 1] != '[':
+                break
+            groups.append((left, right))
+        return cls.__declarator_array(string, tree, index, levels, groups, range, scheme)
+
+    @classmethod
+    def __declarator_specified(cls, string, tree, range=None):
+        '''Use the `tree` to return the `range` from the given `string` without the access and storage specifiers.'''
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        segments = [(left, right) for left, right in tree.get(None, []) if start <= left and right <= stop]
+        _, ((resume, _), segments) = extract.access(string, (start, stop), segments)
+        _, ((resume, _), segments) = extract.storage(string, (resume, stop), segments)
+        return resume, stop
+
+    @classmethod
+    def __buried_declaration(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the branch and the range of the declaration name within `range` from the `string` whose name is buried in a declarator for the given `scheme`.'''
+        range = cls.__declarator_specified(string, tree, range)
+        levels = cls.__declarator_levels(string, tree, range, scheme)
+        names = cls.__declarator_names(levels)
+        if names:
+            [(index, name)] = names[-1:]
+            [branch] = cls.__declarator_remainder(string, tree, index, levels, [name], range, 'declaration-type', scheme)
+            return branch, name
+        return ()
+
+    @classmethod
+    def __buried_prototype(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the prototype children within the `range` of the specified `string` whose name is buried in a declarator for the given `scheme`.'''
+        range = cls.__declarator_specified(string, tree, range)
+        levels = cls.__declarator_levels(string, tree, range, scheme)
+        names = [(index, name) for index, name in cls.__declarator_names(levels) if cls.__declarator_called(string, index, levels)]
+        if not names:
+            return []
+
+        [(index, name)] = names[-1:]
+        key, layout = levels[index]
+        (_, _, _, conventions), _, (suffixes, _, _, _) = layout
+        [(group, qualifiers)] = suffixes[:1]
+
+        # the result is the text without the name, its parameter list, and the
+        # qualifiers and conventions of the function that the name declares.
+        spans = [name, group] + qualifiers + conventions
+        children = cls.__declarator_remainder(string, tree, index, levels, spans, range, 'result', scheme)
+        children.extend(cls.__child_leaf(string, item, 'convention') for item in conventions)
+
+        # the components of the buried name are decomposed in their own text.
+        nleft, nright = name
+        substring, subtree = nested.subrange(string, tree, (nleft, nright), key)
+        components = cls.__qualified_components(substring, subtree, (0, len(substring)))
+        branches = (cls.__name_component_branch(substring, subtree, component, scheme) for component in components)
+        children.extend(branch._replace(range=tuple(point + nleft for point in branch.range)) for branch in branches)
+        children.extend(cls.__declarator_parameters(string, tree, group, scheme))
+        children.extend(cls.__child_leaf(string, item, 'qualifier') for item in qualifiers)
+        return children
 
     @classmethod
     def __leading_declspec(cls, string, tree, range=()):
@@ -17244,46 +17629,34 @@ class unmangled(object):
         return cls.__array(string, tree, range)
 
     @classmethod
-    def _type_(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the pointer decoration of a type and the branch that decomposes it.'''
+    def _type_(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the pointer decoration of a type and the branch from the given `string` decomposing it for the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # a function-pointer and an array decompose through their companions.
-        if cls.__function_pointer(string, tree, (start, stop)) != cls.__empty_function_pointer:
-            return cls._function_pointer_(string, tree, (start, stop))
-        elif cls.__array(string, tree, (start, stop)):
-            return cls._array_(string, tree, (start, stop))
+        # the value is what the type has been decoded as.
+        function_pointer, array = cls.__function_pointer(string, tree, (start, stop)), cls.__array(string, tree, (start, stop))
+        (left, right), decorations = pointer = cls.__pointer(string, tree, (start, stop))
+        if function_pointer != cls.__empty_function_pointer:
+            value = function_pointer
+        elif array:
+            value = array
+        else:
+            value = pointer
 
-        # split the pointer, reference, and cv-qualifier off the base.
-        (left, right), decorations = value = cls.__pointer(string, tree, (start, stop))
-        decorations = cls.__coalesce_reference(string, decorations)
-        glyphs = [(begin, end) for begin, end in decorations if string[begin : end] in cls.__pointer_kinds]
+        # a type with a declarator decomposes by the operator outermost in it.
+        children = cls.__declarator_type(string, tree, (start, stop), scheme)
+        if children:
+            kind = cls.__declarator_kind(string[start : stop], children)
+            return value, cls.branch((start, stop), kind, string[start : stop], tuple(children))
 
-        # a named type with no glyph is its leading elaborated or sign keyword,
-        # its qualified name, and any trailing cv-qualifiers.
-        if not glyphs:
-            keyword, (name, _) = extract.keyword(string, (left, right), tree.get(None, []), keywords=cls.__type_keywords)
-            children = [cls.__child_leaf(string, (left, left + len(keyword)), 'keyword')] if keyword else []
-            _, branch = cls._name_(string, tree, name)
-            children.append(branch)
-            children.extend(cls.__child_leaf(string, decoration, 'decoration') for decoration in decorations)
-            return value, cls.branch((start, stop), 'type', string[start : stop], tuple(children))
-
-        # otherwise fold each decoration outward from the base.
-        node = cls.__child_branch(string, tree, (left, right), None, 'pointer-target')
-        for begin, end in decorations:
-            decoration, leaf = string[begin : end], cls.__child_leaf(string, (begin, end), 'decoration')
-            nleft, nright = node.range
-            if decoration in cls.__type_qualifiers:
-                left, right = min(nleft, begin), max(nright, end)
-                iterable = itertools.chain(node.children, [leaf])
-                node = cls.branch((left, right), node.kind, string[left : right], tuple(iterable))
-            elif decoration in {'&', '&&'}:
-                node = cls.branch((start, end), 'reference', string[start : end], (node, leaf))
-            elif decoration in cls.__pointer_kinds:
-                node = cls.branch((start, end), 'pointer', string[start : end], (node, leaf))
-            continue
-        return value, node
+        # a named type is its leading elaborated or sign keyword.
+        keyword, (name, _) = extract.keyword(string, (left, right), tree.get(None, []), keywords=cls.__type_keywords)
+        children = [cls.__child_leaf(string, (left, left + len(keyword)), 'keyword')] if keyword else []
+        _, branch = cls._name_(string, tree, name, scheme)
+        children.append(branch)
+        children.extend(cls.__child_leaf(string, decoration, 'decoration') for decoration in decorations)
+        kind = cls.__declarator_kind(string[start : stop], children)
+        return value, cls.branch((start, stop), kind, string[start : stop], tuple(children))
 
     @classmethod
     def literal(cls, payload, codepage='cp437'):
