@@ -16087,15 +16087,22 @@ class unmangled(object):
         return stop, stop
 
     @classmethod
-    def buried_name(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the range of an identifier buried inside a parenthesized declarator.'''
+    def buried_name(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the range of an identifier buried inside a parenthesized declarator in the dialect of `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # the name that is buried in the deepest core of a declarator wins.
+        _, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = cls.__declarator_names(levels)
+        if names:
+            [(_, name)] = names[-1:]
+            return name
 
         # check if the declarator has a "__declspec" at the beginning of it.
         resume, _ = cls.__leading_declspec(string, tree, (start, stop))
         if resume > 0:
             inner, subtree = token.subrange(string, tree, (resume, len(string)))
-            left, right = cls.buried_name(inner, subtree)
+            left, right = cls.buried_name(inner, subtree, (), scheme)
             return (left + resume, right + resume) if left < right else (resume, resume)
 
         # now we can return the declarator that contains the interval.
@@ -16355,7 +16362,7 @@ class unmangled(object):
     def _function_pointer_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` to return its function-pointer tuple and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        value = cls.__function_pointer(string, tree, (start, stop))
+        value = cls.function_pointer(string, tree, (start, stop), scheme)
         _, branch = cls._type_(string, tree, (start, stop), scheme)
         return value, branch
 
@@ -16668,8 +16675,8 @@ class unmangled(object):
         return cls.branch((), kind, string, node.children if node else ())
 
     @classmethod
-    def __declarator_parameters(cls, string, tree, group, scheme=''):
-        '''Use the `tree` to return a branch from the specified `string` with the given `scheme` for each parameter in `group`.'''
+    def __declarator_items(cls, string, tree, group):
+        '''Use the `tree` to return the span of each parameter in `group` from the specified `string`.'''
         left, right = group if isinstance(group, types.tuple) and group else (0, len(string))
         if not string[left + 1 : right - 1].strip():
             return []
@@ -16678,7 +16685,17 @@ class unmangled(object):
         [only] = items if len(items) == 1 else [()]
         if only and string[slice(*only)] == 'void':
             return []
-        return [cls.__child_branch(string, tree, item, left, 'parameter', scheme=scheme) for item in items]
+        return items
+
+    @classmethod
+    def __declarator_parameters(cls, string, tree, group, scheme=''):
+        '''Use the `tree` to return a branch from the specified `string` with the given `scheme` for each parameter in `group`.'''
+        left, right = group if isinstance(group, types.tuple) and group else (0, len(string))
+        branches = []
+        for item in cls.__declarator_items(string, tree, group):
+            child = cls.__child_branch(string, tree, item, left, 'parameter', scheme=scheme)
+            branches.append(child)
+        return branches
 
     @classmethod
     def __declarator_remainder(cls, string, tree, level, levels, spans, range, kind, scheme=''):
@@ -16800,6 +16817,19 @@ class unmangled(object):
         _, ((resume, _), segments) = extract.access(string, (start, stop), segments)
         _, ((resume, _), segments) = extract.storage(string, (resume, stop), segments)
         return resume, stop
+
+    @classmethod
+    def __declarator_chain(cls, string, tree, range, scheme=''):
+        '''Use the given `string` and `tree` to return the start of `range` after its specifiers and the levels of its declarator in the dialect of `scheme`, which are empty when it has no core.'''
+        start, stop = cls.__declarator_specified(string, tree, range)
+        levels = cls.__declarator_levels(string, tree, (start, stop), scheme)
+        return start, levels if len(levels) > 1 else []
+
+    @classmethod
+    def __declarator_exceptional(cls, string, range):
+        '''Return whether the qualifier at `range` of a parameter list in `string` is its exception specification.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        return string[start : stop].startswith(('throw', 'noexcept'))
 
     @classmethod
     def __buried_declaration(cls, string, tree, range, scheme=''):
@@ -17237,17 +17267,15 @@ class unmangled(object):
         return result, convention, name, parameters, qualifiers, exception
 
     @classmethod
-    def result(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the result type of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        result, _, _, _, _, _ = cls.__prototype(string, tree, (start, stop))
+    def result(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the span for the result type of its prototype in the dialect of `scheme`.'''
+        result, _, _, _, _, _ = cls.prototype(string, tree, range, scheme)
         return result
 
     @classmethod
-    def convention(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the calling convention of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        _, convention, _, _, _, _ = cls.__prototype(string, tree, (start, stop))
+    def convention(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the span for the calling convention of its prototype in the dialect of `scheme`.'''
+        _, convention, _, _, _, _ = cls.prototype(string, tree, range, scheme)
         return convention
 
     @classmethod
@@ -17258,10 +17286,9 @@ class unmangled(object):
         return parameters
 
     @classmethod
-    def qualifiers(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of trailing qualifier intervals of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        _, _, _, _, qualifiers, _ = cls.__prototype(string, tree, (start, stop))
+    def qualifiers(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the list of trailing qualifier intervals of its prototype in the dialect of `scheme`.'''
+        _, _, _, _, qualifiers, _ = cls.prototype(string, tree, range, scheme)
         return qualifiers
 
     @classmethod
@@ -17316,95 +17343,6 @@ class unmangled(object):
                 continue
             result.append((left + 1, right - 1))
         return result
-
-    @classmethod
-    def __has_function_pointer(cls, string, range, segments):
-        '''Use the given `string` with `range` and `segments` to return whether they describe a function pointer.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        ignored = {'', ' '}
-
-        # strip any trailing exception information from the function pointer.
-        (point, _), _ = extract.exception({}, string, (start, stop), segments)
-        segments = [(left, right) for left, right in segments if right <= point]
-
-        # a function-pointer parameter list can only have trailing whitespace.
-        iterable = (1 + index for index, (left, right) in enumerate(segments[::-1]) if string[left] + string[left : right][-1] == '()')
-        parameters_index = next(iterable, 0)
-        if not parameters_index:
-            return False
-        elif not all(string[left : right] in ignored for left, right in segments[-parameters_index:][1:]):
-            return False
-
-        # an optional pointer group may precede it, separated by whitespace.
-        pointer_index = next(iterable, 0)
-        if not pointer_index:
-            return False
-
-        # the pointer group has to actually carry a pointer or reference.
-        pointer_left, pointer_right = segments[-pointer_index]
-        pointer_decorations = {decoration for decoration in string[pointer_left : pointer_right]}
-        if {'*', '&'} & pointer_decorations:
-            return all(string[left : right] in ignored for left, right in segments[-pointer_index : -parameters_index:][1:])
-        return False
-
-    @classmethod
-    def __function_pointer(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` with `range` to return the result, convention, name, parameters, and qualifiers of its function-pointer declaration.'''
-        empty = (0, 0), (0, 0), (0, 0), [], []
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        top = tree.get(None, [])
-
-        # only a genuine function pointer decomposes without any issues.
-        if not string:
-            return empty
-        elif not cls.__has_function_pointer(string, (start, stop), top):
-            return empty
-
-        # decompose the function pointer into its result, convention, and
-        # parameter selections, then take the parenthesized convention.
-        result, segment, parameters = extract.function_pointer(string, (start, stop), top)
-        left, right = segment
-
-        # default to no convention unless the pointer group is actually present.
-        convention, qualifiers, fname = (left, left), [], (left, left)
-        if left < right:
-            conventions, segments, name = extract.function_pointer_convention(string, segment, tree.get(left, []))
-            if conventions:
-                start, _ = conventions[0]
-                _, stop = conventions[-1]
-                convention = cls.__trim_segment(string, (start, stop))
-
-            # keep the qualifier segments from inside the parenthesized
-            # convention, and then trim the pointer's name from its selection.
-            qualifiers = [(left, right) for left, right in segments if string[left : right].strip()]
-            (start, stop), _ = name
-            fname = cls.__trim_segment(string, (start, stop))
-
-        # a pointer-to-member function can have trailing "const" or "volatile"
-        # qualifiers after its parameters, so collect them up to the exception.
-        (epoint, _), _ = extract.exception({}, string, range, top)
-        _, ppoint = parameters
-        trailing = [(left, right) for left, right in token.segments((0, epoint), top) if left >= ppoint]
-        for left, right in trailing:
-            point = left
-            for word in string[left : right].split(' '):
-                qualifiers += [(point, point + len(word))] if word in {'const', 'volatile'} else []
-                point += len(word) + 1
-            continue
-
-        # trim the result type and collect the parameters.
-        (start, stop), _ = result
-        trimmed = cls.__trim_segment(string, (start, stop))
-        parameters = [cls.__trim_segment(string, parameter) for parameter, _ in extract.parameters(tree, string, parameters)]
-        if len(parameters) != 1:
-            return trimmed, convention, fname, parameters, qualifiers
-
-        # a single empty or "void" parameter means the function pointer takes
-        # no parameters, and so we can just drop that parameter entirely.
-        left, right = parameters[0]
-        if string[left : right] in {'', 'void'}:
-            return trimmed, convention, fname, [], qualifiers
-        return trimmed, convention, fname, parameters, qualifiers
 
     @classmethod
     def __operator(cls, string, tree, range=()):
@@ -17526,19 +17464,80 @@ class unmangled(object):
         return cls.__template(string, tree, range)
 
     @classmethod
-    def prototype(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the result, convention, name, parameters, qualifiers, and exception of its prototype.'''
-        return cls.__prototype(string, tree, range)
+    def prototype(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the result, convention, name, parameters, qualifiers, and exception of its prototype in the dialect of `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = [(index, name) for index, name in cls.__declarator_names(levels) if cls.__declarator_called(string, index, levels)]
+        if not names:
+            return cls.__prototype(string, tree, (start, stop))
+
+        # a prototype whose name is buried in the deepest core has a result
+        # that is not a slice, so it is empty at the start of the prototype.
+        [(index, name)] = names[-1:]
+        key, layout = levels[index]
+        (_, _, _, conventions), _, (suffixes, _, _, _) = layout
+        [(group, qualifiers)] = suffixes[:1]
+        (nleft, nright), (_, closing) = name, group
+        [(cleft, _)] = conventions[:1] if conventions else [(nleft, nleft)]
+        [(_, cright)] = conventions[-1:] if conventions else [(nleft, nleft)]
+
+        # the components of the buried name are decomposed in their own text.
+        substring, subtree = nested.subrange(string, tree, (nleft, nright), key)
+        components = cls.__qualified_components(substring, subtree, (0, len(substring)))
+        shifted = [tuple((left + nleft, right + nleft) for left, right in component) for component in components]
+
+        # the exception specification is not one of the qualifiers.
+        exceptions = [item for item in qualifiers if cls.__declarator_exceptional(string, item)]
+        others = [item for item in qualifiers if not cls.__declarator_exceptional(string, item)]
+        [exception] = exceptions[-1:] if exceptions else [(closing, closing)]
+        return (resume, resume), (cleft, cright), shifted, cls.__declarator_items(string, tree, group), others, exception
 
     @classmethod
-    def parameters(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of parameter intervals of its prototype.'''
-        return cls.__parameters(string, tree, range)
+    def parameters(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the list of parameter intervals of its prototype in the dialect of `scheme`.'''
+        _, _, _, parameters, _, _ = cls.prototype(string, tree, range, scheme)
+        return parameters
 
     @classmethod
-    def function_pointer(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the result, convention, name, parameters, and qualifiers of its function-pointer declaration.'''
-        return cls.__function_pointer(string, tree, range)
+    def function_pointer(cls, string, tree, range=(), scheme=''):
+        '''Use the given `string` and `tree` to return the result, convention, name, parameters, and qualifiers of its function-pointer declaration in the dialect of `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        found = cls.__declarator_outermost(string, levels) if levels else ()
+        index, pointer, _ = found if found else (0, (), [])
+        if index < 1 or not pointer:
+            return cls.__empty_function_pointer
+
+        # the pointer must be the only operator of its core, and the level that
+        # encloses the core must begin its suffixes with a list of parameters.
+        decorations, _ = pointer
+        [glyph] = [(left, right) for left, right in decorations if string[left : right] in cls.__declarator_glyphs]
+        (_, layout), (_, enclosing) = levels[index], levels[index - 1]
+        (prefix, middle, _), (outside, around, ending) = layout, enclosing
+        (_, leading, operators, conventions), (_, name) = prefix, middle
+        (_, _, _, outer), (core, _), (suffixes, _, _, _) = outside, around, ending
+        if string[slice(*glyph)] not in {'*', '::*'} or len(operators) != 1 or not cls.__declarator_called(string, index - 1, levels):
+            return cls.__empty_function_pointer
+        [(group, fqualifiers)] = suffixes[:1]
+
+        # the result is a slice only when the enclosing level is the top one,
+        # and the conventions of the core and its enclosing level are joined.
+        _, top = levels[0]
+        (base, _, _, _), _, (_, _, appended, _) = top
+        cleft, _ = core
+        result = base if index == 1 else (resume, resume)
+        tokens = sorted(itertools.chain(outer, leading, conventions))
+        [(conventionleft, _)] = tokens[:1] if tokens else [(cleft, cleft)]
+        [(_, conventionright)] = tokens[-1:] if tokens else [(cleft, cleft)]
+
+        # the qualifiers are those of the pointer, then those of the function.
+        pointers = (item for item in decorations if item != glyph)
+        iterable = itertools.chain(pointers, appended, (item for item in fqualifiers if not cls.__declarator_exceptional(string, item)))
+        qualifiers = [item for item in iterable]
+        nleft, nright = name
+        name = name if nleft < nright else (cleft, cleft)
+        return result, (conventionleft, conventionright), name, cls.__declarator_items(string, tree, group), qualifiers
 
     @classmethod
     def operator(cls, string, tree, range=()):
@@ -17619,14 +17618,35 @@ class unmangled(object):
         return cls.__pointer(string, tree, range)
 
     @classmethod
-    def declaration(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the type and name spans from its data declaration.'''
-        return cls.__declaration(string, tree, range)
+    def declaration(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the type and name spans from the data declaration in the specified `string` for the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = cls.__declarator_names(levels)
+        if names:
+            [(_, name)] = names[-1:]
+            return (resume, resume), name
+        return cls.__declaration(string, tree, (start, stop))
 
     @classmethod
-    def array(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of spans inside each dimension of its array declarator.'''
-        return cls.__array(string, tree, range)
+    def array(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the list of spans inside each dimension the array declarator from `string` for the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        _, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        found = cls.__declarator_outermost(string, levels) if levels else ()
+        if not levels:
+            return cls.__array(string, tree, (start, stop))
+        elif not found:
+            return []
+
+        # the bounds are the consecutive array suffixes that are outermost.
+        index, pointer, suffixes = found
+        bounds = []
+        for (left, right), _ in ([] if pointer else suffixes):
+            if string[left : left + 1] != '[':
+                break
+            bounds.append((left + 1, right - 1))
+        return bounds
 
     @classmethod
     def _type_(cls, string, tree, range=(), scheme=''):
@@ -17634,7 +17654,7 @@ class unmangled(object):
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
         # the value is what the type has been decoded as.
-        function_pointer, array = cls.__function_pointer(string, tree, (start, stop)), cls.__array(string, tree, (start, stop))
+        function_pointer, array = cls.function_pointer(string, tree, (start, stop), scheme), cls.array(string, tree, (start, stop), scheme)
         (left, right), decorations = pointer = cls.__pointer(string, tree, (start, stop))
         if function_pointer != cls.__empty_function_pointer:
             value = function_pointer
