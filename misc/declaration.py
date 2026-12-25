@@ -848,6 +848,9 @@ class extract(object):
                 elif conversion and string[left + 1 : right - 1].strip() not in {'', 'void'}:
                     pointer, previous = False, right
                     continue
+                elif conversion and string[left + 1 : right - 1].strip() not in {'', 'void'}:
+                    pointer, previous = False, right
+                    continue
                 return left
             return stop
 
@@ -19035,6 +19038,9 @@ class unmangled(object):
         'enum',
     })
 
+    # a declaration keyword that is in front of any name within a type.
+    __regex_keywords = re.compile(r"\b(?:{:s})\s+".format('|'.join(sorted(__keywords__))))
+
     # the leading type-specifiers (an elaborated keyword or a sign) and the
     # qualifier and pointer-target modifiers that decorate a type.
     __type_keywords = frozenset({
@@ -19045,6 +19051,10 @@ class unmangled(object):
         'near', 'far', '__ptr64', '__ptr32', '__unaligned',
     })
     __pointer_kinds = {'*': 'pointer', '&': 'reference', '&&': 'reference'}
+
+    # the names that are read from a type which does not have one, such as the
+    # "long" from "long long", or nothing at all from a constant that is cast.
+    __type_unnamed = frozenset({'', 'int', 'long', 'double', 'decltype'})
     __empty_function_pointer = ((0, 0), (0, 0), (0, 0), [], [])
 
     # canonical backtick kinds. should correspond to kinds from `mangled.guard`.
@@ -19074,9 +19084,12 @@ class unmangled(object):
         "`local static thread guard'": 'local static thread guard',
     }
 
-    # the demangled spellings of the space-separated operators that are not
-    # conversions, used to tell a conversion apart from an allocation.
-    __operator_keywords = frozenset({'new', 'delete', 'new[]', 'delete[]'})
+    # the operators that are decoded as a keyword after a space, which are told
+    # apart from a conversion that is followed by the type that it targets.
+    __operator_keywords = frozenset({'new', 'delete', 'new[]', 'delete[]', 'co_await'})
+
+    # the number that follows a function which is a scope, such as "::`2'".
+    __regex_scope_numbered = re.compile(r"::`\d+'")
 
     @classmethod
     def __trim_segment(cls, string, range=()):
@@ -19136,15 +19149,22 @@ class unmangled(object):
         return stop, stop
 
     @classmethod
-    def buried_name(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the range of an identifier buried inside a parenthesized declarator.'''
+    def buried_name(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the range of an identifier buried inside a parenthesized declarator from the specified `string` in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # check if the declarator has a "__declspec" at the beginning of it.
-        resume, _ = cls.__leading_declspec(string, tree, (start, stop))
+        # the name that is buried in the deepest core of a declarator wins.
+        _, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = cls.__declarator_names(levels)
+        if names:
+            [(index, _)] = names[-1:]
+            return cls.__declarator_named(string, tree, index, levels)
+
+        # check if the declarator has a thunk marker or a "__declspec" first.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
         if resume > 0:
             inner, subtree = token.subrange(string, tree, (resume, len(string)))
-            left, right = cls.buried_name(inner, subtree)
+            left, right = cls.buried_name(inner, subtree, (), scheme)
             return (left + resume, right + resume) if left < right else (resume, resume)
 
         # now we can return the declarator that contains the interval.
@@ -19199,16 +19219,42 @@ class unmangled(object):
             return inner[:1] in {'*', '&'}
         return False
 
+    # the annotations that follow the name of a thunk to describe its offsets.
+    __thunk_annotations = ("`adjustor{", "`vtordisp{", "`vtordispex{")
+
+    @classmethod
+    def __unannotated(cls, string, selection):
+        '''Return the `selection` of a name from the specified `string` without the annotation of a thunk such as "`adjustor{8}'" that trails it.'''
+        (start, stop), segments = selection
+        iterable = ((left, right) for left, right in segments if string[left : right].startswith(cls.__thunk_annotations))
+        annotations = [(left, right) for left, right in iterable if not string[right : stop].strip()]
+
+        # a name that is not followed by an annotation is the whole selection.
+        if not annotations:
+            return selection
+
+        # the name ends before the annotation and the space that follows it.
+        [(point, _)] = annotations[:1]
+        _, right = cls.__trim_segment(string, (start, point))
+        return (start, right), [(left, closing) for left, closing in segments if closing <= right]
+
+    @classmethod
+    def __special_entity(cls, string, tree, range=()):
+        '''Use the `tree` to return the range of the type or variable that the leading itanium special name such as "`typeinfo for'" describes within `range` of the specified `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        groups = [(left, right) for left, right in tree.get(None, []) if left == start and string[left : right][-1:] == "'"]
+        [(left, right)] = groups[:1] if groups else [(start, start)]
+
+        # the phrase of the special name is a quoted group that ends in " for".
+        if string[left : left + 1] == '`' and string[left + 1 : right - 1].endswith(' for'):
+            return cls.__trim_segment(string, (right, stop))
+        return stop, stop
+
     @classmethod
     def __name_selection(cls, string, tree, range):
         '''Use the given `string` and `tree` to return the selection isolating the qualified name within `range`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         segments = tree.get(None, [])
-
-        # extract the parenthesized declarator and try resolve the shape.
-        (left, right), inner = cls.__declarator_selection(string, tree, segments)
-        if left < right:
-            return (left, right), inner
 
         # a conversion operator whose target is a pointer or reference to a
         # function carries a trailing "()" owned by that target.
@@ -19227,29 +19273,38 @@ class unmangled(object):
             inner = [(left, right) for left, right in segments if start <= left and right <= stop]
             return (start, stop), inner
 
+        # an itanium special name such as "`typeinfo for'" names all the text.
+        left, right = cls.__special_entity(string, tree, (start, stop))
+        if left < right:
+            return (start, stop), [(left, right) for left, right in segments if start <= left and right <= stop]
+
         # gather the parenthesized groups so the last one can be classified as
         # a parameter list or a call operator before deciding the name's role.
         parentheses = [(left, right) for left, right in segments if string[left : left + 1] + string[right - 1 : right] == '()']
 
-        # a function-local static "scope::func(args)::leaf" has a top-level
-        # "()" that is a scope component, not a prototype, so keep the name.
-        _, parentheses_stop = parentheses[-1] if parentheses else (stop, stop)
-        scoped = [right for left, right in segments if left >= parentheses_stop and string[left : right] == '::']
-        trailing = string[scoped[-1] : stop] if scoped else ''
-        local_entity = len(parentheses) == 1 and bool(trailing) and all(character.isalnum() or character == '_' for character in trailing)
+        # the parameters that "::" follows belong to the function that is the
+        # scope of a local entity, such as "f(int)const::x", and are not ours.
+        resume = max(itertools.chain([start], (right for _, _, (_, right) in extract.scopes(tree, string, (start, stop), segments))))
+        scopes = {left for left, right in segments if string[left : right] == '::'}
+        lists = [(left, right) for left, right in parentheses if resume <= left and right not in scopes]
 
-        # the last "()" is a genuine prototype parameter list unless it is a
-        # call operator or the sole group of a function-local static scope.
+        # a special name that has no parameter list after it is data, so each
+        # group in front of it is part of its type, as in "int (*)(char) `x'".
+        (mark, close), following = cls.__special_name(string, (start, stop), segments)
+        special = mark < close and following < 0
+
+        # the last "()" that is not a scope is a parameter list unless it is a
+        # call operator, or it is in front of a special name and thus a type.
         prototype = False
-        if parentheses and not local_entity:
-            left, right = parentheses[-1]
+        if lists and not special:
+            left, right = lists[-1]
             call_operator = string[left : left + 1] + string[right - 1 : right] == '()' and string[:left].rstrip().endswith('operator')
             prototype = not call_operator
 
         # if it is a prototype, then we can just go ahead and extract it.
         if prototype:
             _, selection, _, _ = extract.prototype(tree, string, (start, stop))
-            return selection
+            return cls.__unannotated(string, selection)
 
         # otherwise go ahead and strip any leading type.
         _, name = extract.declaration_and_name(string, (start, stop), segments)
@@ -19283,7 +19338,7 @@ class unmangled(object):
             return cls.branch((left - base, right - base), kind, string[left : right], ())
 
         # grab a subrange so that we can recurse with the role's companion.
-        index = [key] if key else []
+        index = [] if key is None else [key]
         substring, subtree = nested.subrange(string, tree, (left, right), *index)
         _, child = cls.__companion_for(kind, substring, subtree)(substring, subtree, (), scheme)
         return cls.branch((left - base, right - base), kind, string[left : right], child.children)
@@ -19301,36 +19356,65 @@ class unmangled(object):
         start, stop = cls.__full_name_and_template(component)
         nleft, nright = name
 
-        # if we have a template, then extract and create a branch for each.
+        # if we have a template, then extract and create a branch for each of
+        # its arguments, but not for an empty one, which is how a pack prints.
         children, (left, right) = [], template
         if template != (nright, nright) and string[left : left + 1] + string[right - 1 : right] == '<>':
             iterable = extract.parameters(tree, string, template, assertion={'<>'})
             arguments = [cls.__trim_segment(string, argument) for argument, _ in iterable]
-            children = [cls.__child_branch(string, tree, argument, left, 'template-argument', base=start, scheme=scheme) for argument in arguments]
+            children = [cls.__child_branch(string, tree, argument, left, 'template-argument', base=start, scheme=scheme) for argument in arguments if operator.lt(*argument)]
 
-        # a function-scope treats parentheses like templates, so do the same.
-        iterable = ((left, right) for left, right in tree.get(None, []))
-        filtered = ((left, right) for left, right in iterable if nleft <= left and right <= nright)
-        cuddled = ((left, right) for left, right in filtered if string[left : left + 1] + string[right - 1 : right] == '()')
-        groups = [(left, right) for left, right in cuddled if not string[nleft : left].rstrip(' ').endswith('operator')]
-
-        # resolve the parentheses if there's no children, but there are groups.
-        parameters = []
-        if not children and groups:
-            _, _, range, _ = extract.prototype(tree, string, name)
-            parameters = cls.__parameters(string, tree, name) if operator.lt(*range) else []
-
-        # branch each parameter from the parameter list start.
-        if parameters:
-            _, _, range, _ = extract.prototype(tree, string, name)
-            left, _ = range
-            children = [cls.__child_branch(string, tree, parameter, left, 'parameter', base=start, scheme=scheme) for parameter in parameters]
+        # a function that is a scope has its parameters in its name, and any
+        # other component that isn't a template has nothing else beneath it.
+        children = children if children else cls.__scope_children(string, tree, (start, stop), scheme)
         return cls.branch((start, stop), 'name-component', string[start : stop], tuple(children))
+
+    @classmethod
+    def __scope_children(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the branch of each template argument and parameter for the function at `range` of the specified `string` in the given `scheme`, when that function is the scope of a local entity.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+        # a microsoft scope is a quoted declaration that a number comes after.
+        if cls.__regex_scope_numbered.match(string, stop) and string[start : start + 1] == '`':
+            text, subtree = nested.subrange(string, tree, (start + 1, stop - 1), start)
+            _, template = cls._template_(text, subtree, (), scheme)
+            children = [child for child in template.children]
+            children.extend(cls.__declarator_contiguous(text, subtree, item, 'parameter', scheme) for item in cls.parameters(text, subtree, (), scheme))
+            return cls.__declarator_moved(children, 1)
+        elif string[stop : stop + 2] != '::':
+            return []
+
+        # get the segments from the tree and use them to extract the scopes
+        segments = [(left, right) for left, right in tree.get(None, []) if start <= left and right <= stop + 2]
+        scopes = [scope for scope in extract.scopes(tree, string, (start, stop + 2), segments)]
+        if not scopes:
+            return []
+
+        # the template is the scope that ends the name before the parameters.
+        [(point, group, _)] = scopes
+        text, subtree = nested.subrange(string, tree, (start, point))
+        parameters = cls.__declarator_parameters(string, tree, group, scheme)
+
+        # now we return the combination of the template children and parameters.
+        _, template = cls._template_(text, subtree, (), scheme)
+        children = itertools.chain(template.children, cls.__declarator_moved(parameters, -start))
+        return [child for child in children]
 
     @classmethod
     def _name_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` to return the name-and-template components of its qualified-name the branch from the specified `string` and that decomposes them in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+
+        # a buried name is decomposed by this companion in the text of that
+        # name, and then the spans and the branches are moved back to it.
+        if buried:
+            offset, substring, subtree = buried
+            value, branch = cls._name_(substring, subtree, (), scheme)
+            children = cls.__declarator_moved(branch.children, offset)
+            return [tuple((left + offset, right + offset) for left, right in component) for component in value], cls.branch((start, stop), 'name', string[start : stop], tuple(children))
+
+        # otherwise, the name is decomposed where it is found in the text.
         components = cls.__qualified_components(string, tree, (start, stop))
         iterable = (cls.__name_component_branch(string, tree, component, scheme) for component in components)
         return components, cls.branch((start, stop), 'name', string[start : stop], tuple(iterable))
@@ -19339,16 +19423,26 @@ class unmangled(object):
     def _template_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` to return the template-argument intervals of its leaf and the branch from the specified `string` decomposing them with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+
+        # a buried name is decomposed by this companion in the text of that
+        # name, and then the spans and the branches are moved back to it.
+        if buried:
+            offset, substring, subtree = buried
+            value, branch = cls._template_(substring, subtree, (), scheme)
+            children = cls.__declarator_moved(branch.children, offset)
+            return [(left + offset, right + offset) for left, right in value], cls.branch((start, stop), 'template', string[start : stop], tuple(children))
+
+        # otherwise, the name is decomposed where it is found in the text.
         intervals = cls.__template(string, tree, (start, stop))
         if not intervals:
             return intervals, cls.branch((start, stop), 'template', string[start : stop], ())
 
-        # the template parameters are in the innermost "<>" cuddled component.
-        # so, we extract that group and create a branch for each argument.
-        selection = cls.__name_selection(string, tree, range if isinstance(range, tuple) and range else (0, len(string)))
-        components = [component for component in extract.name_and_template(string, *selection)]
-        _, (group_left, group_right) = components[-1]
-        iterable = (cls.__child_branch(string, tree, interval, group_left, 'template-argument', scheme=scheme) for interval in intervals)
+        # the arguments are in the innermost group that holds all of them,
+        # which is the template of the leaf or the template of its operator.
+        [(first, _)], [(_, last)] = intervals[:1], intervals[-1:]
+        layer = cls.__declarator_layer(string, tree, (first, last))
+        iterable = (cls.__child_branch(string, tree, interval, layer, 'template-argument', scheme=scheme) for interval in intervals)
         return intervals, cls.branch((start, stop), 'template', string[start : stop], tuple(iterable))
 
     @classmethod
@@ -19404,7 +19498,7 @@ class unmangled(object):
     def _function_pointer_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` to return its function-pointer tuple and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        value = cls.__function_pointer(string, tree, (start, stop))
+        value = cls.function_pointer(string, tree, (start, stop), scheme)
         _, branch = cls._type_(string, tree, (start, stop), scheme)
         return value, branch
 
@@ -19412,28 +19506,44 @@ class unmangled(object):
     def _operator_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` with `range` to return the operator interval and the branch from the specified `string` decomposing its conversion target with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        left, right = interval = cls.__operator(string, tree, (start, stop))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
 
-        # a conversion operator target is the type right after the keyword.
-        children = ()
-        if right >= left:
-            return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
-        elif not string[left : right].startswith('operator'):
-            return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
+        # a buried name is decomposed by this companion in the text of that
+        # name, and then the spans and the branches are moved back to it.
+        if buried:
+            offset, substring, subtree = buried
+            value, branch = cls._operator_(substring, subtree, (), scheme)
+            children = cls.__declarator_moved(branch.children, offset)
+            return tuple(point + offset for point in value), cls.branch((start, stop), 'operator', string[start : stop], tuple(children))
 
-        # skip past the "operator" token which is really just a substring.
-        targetrange = cls.__trim_segment(string, (left + len('operator'), right))
-        if operator.gt(*targetrange):
+        # otherwise, the name is decomposed where it is found in the text.
+        interval = cls.__operator(string, tree, (start, stop))
+        verdict = cls.__classify(string, tree, (start, stop))
+        kind, target = verdict if verdict else ('', (start, start))
+
+        # only a conversion operator has a target, which is the type after it.
+        if kind != 'cast':
             return interval, cls.branch((start, stop), 'operator', string[start : stop], ())
 
         # now we recurse into the operator target and return a branch for it.
-        child = cls.__child_branch(string, tree, targetrange, None, 'type', scheme=scheme)
+        child = cls.__child_branch(string, tree, target, None, 'type', scheme=scheme)
         return interval, cls.branch((start, stop), 'operator', string[start : stop], tuple([child]))
 
     @classmethod
     def _host_(cls, string, tree, range=(), scheme=''):
         '''Use the `tree` to return its special-name host interval and the branch from the specified `string` decomposing it with the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+
+        # a buried name is decomposed by this companion in the text of that
+        # name, and then the spans and the branches are moved back to it.
+        if buried:
+            offset, substring, subtree = buried
+            value, branch = cls._host_(substring, subtree, (), scheme)
+            children = cls.__declarator_moved(branch.children, offset)
+            return tuple(point + offset for point in value), cls.branch((start, stop), 'host', string[start : stop], tuple(children))
+
+        # otherwise, the name is decomposed where it is found in the text.
         host = cls.__host(string, tree, (start, stop))
         children = [cls.__child_branch(string, tree, host, None, 'host-type', scheme=scheme)] if operator.lt(*host) else []
         return host, cls.branch((start, stop), 'host', string[start : stop], tuple(children))
@@ -19555,9 +19665,11 @@ class unmangled(object):
             qualifiers = tuple(child.value for child in children if child.kind == 'decoration' and child.value not in cls.__declarator_glyphs)
             return empty._replace(qualifiers=qualifiers, convention=target.convention, target=target, host=host, result=target.result, parameters=target.parameters)
 
-        # an array has the bound of each dimension, which may not be a number.
+        # an array has the bound of each dimension, which is not a number when
+        # it is missing, and is a literal such as "6ul" when it is an argument.
         elif kind == 'array':
-            dimensions = tuple(int(child.value) if child.value.isdigit() else Ellipsis for child in children if child.kind == 'dimension')
+            bounds = (child.value.rpartition(')')[-1].rstrip('ul') for child in children if child.kind == 'dimension')
+            dimensions = tuple(int(bound) if bound.isdigit() else Ellipsis for bound in bounds)
             return empty._replace(target=target, dimensions=dimensions)
 
         # a function has its result, convention, parameters, and qualifiers.
@@ -19581,6 +19693,23 @@ class unmangled(object):
         arguments = tuple(cls.declarator(child) for child in (leaf.children if leaf else ()) if child.kind == 'template-argument')
         qualifiers = tuple(child.value for child in children if child.kind == 'decoration' and child.value not in cls.__declarator_glyphs)
         return empty._replace(qualifiers=qualifiers, arguments=arguments)
+
+    @classmethod
+    def components(cls, branch):
+        '''Return the position of each component from the name at the given `branch`, with its template arguments and the parameters that a function has as a scope.'''
+        children = branch.children if branch else ()
+        names = [child for child in children if child.kind == 'name']
+        [name] = names[-1:] if names else [branch]
+
+        # a component is only described by its text and by what is within it.
+        empty, positions = cls.position('component', (), (), '', (), (), (), (), (), ()), []
+        for child in name.children if name else ():
+            if child.kind == 'name-component':
+                arguments = tuple(cls.declarator(inner) for inner in child.children if inner.kind == 'template-argument')
+                parameters = tuple(cls.declarator(inner) for inner in child.children if inner.kind == 'parameter')
+                positions.append(empty._replace(branch=child, parameters=parameters, arguments=arguments))
+            continue
+        return positions
 
     @classmethod
     def __declarator_levels(cls, string, tree, range, scheme=''):
@@ -19615,6 +19744,54 @@ class unmangled(object):
         suffixes, _, _, _ = suffix
         [((left, _), _)] = suffixes[:1] if suffixes else [((-1, -1), [])]
         return left >= 0 and string[left : left + 1] == '('
+
+    @classmethod
+    def __declarator_named(cls, string, tree, level, levels):
+        '''Use the `tree` to return the range of the name that is buried at the specified `level` of `levels` in the given `string` without the annotation of a thunk.'''
+        key, layout = levels[level]
+        _, middle, _ = layout
+        _, (left, right) = middle
+        segments = [(sleft, sright) for sleft, sright in tree.get(key, []) if left <= sleft and sright <= right]
+        (left, right), _ = cls.__unannotated(string, ((left, right), segments))
+        return left, right
+
+    @classmethod
+    def __declarator_text(cls, string, tree, level, levels):
+        '''Use the `tree` to select the text of the name that is buried at the specified `level` of `levels` in the given `string`.'''
+        key, _ = levels[level]
+        left, right = cls.__declarator_named(string, tree, level, levels)
+        substring, subtree = nested.subrange(string, tree, (left, right), key)
+        return left, substring, subtree
+
+    @classmethod
+    def __declarator_buried(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to select the text of the name that the declarator within `range` of the specified `string` buries in the given `scheme`.'''
+        _, levels = cls.__declarator_chain(string, tree, range, scheme)
+        names = cls.__declarator_names(levels)
+        if not names:
+            return ()
+
+        # only the deepest level has no core, so it is the one with the name.
+        [(index, _)] = names[-1:]
+        return cls.__declarator_text(string, tree, index, levels)
+
+    @classmethod
+    def __declarator_moved(cls, branches, offset):
+        '''Move the range of each of the specified `branches` forward by the given `offset`.'''
+        return [branch._replace(range=tuple(point + offset for point in branch.range)) for branch in branches]
+
+    @classmethod
+    def __declarator_components(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the name and template of each component of the qualified name within `range` of the specified `string` that its declarator may bury in the given `scheme`.'''
+        start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__qualified_components(string, tree, (start, stop))
+
+        # a buried name is decomposed in its own text and then moved back.
+        offset, substring, subtree = buried
+        components = cls.__qualified_components(substring, subtree)
+        return [tuple((left + offset, right + offset) for left, right in component) for component in components]
 
     @classmethod
     def __declarator_outermost(cls, string, levels):
@@ -19717,8 +19894,8 @@ class unmangled(object):
         return cls.branch((), kind, string, node.children if node else ())
 
     @classmethod
-    def __declarator_parameters(cls, string, tree, group, scheme=''):
-        '''Use the `tree` to return a branch from the specified `string` with the given `scheme` for each parameter in `group`.'''
+    def __declarator_items(cls, string, tree, group):
+        '''Use the `tree` to return the span of each parameter in `group` from the specified `string`.'''
         left, right = group if isinstance(group, types.tuple) and group else (0, len(string))
         if not string[left + 1 : right - 1].strip():
             return []
@@ -19727,7 +19904,17 @@ class unmangled(object):
         [only] = items if len(items) == 1 else [()]
         if only and string[slice(*only)] == 'void':
             return []
-        return [cls.__child_branch(string, tree, item, left, 'parameter', scheme=scheme) for item in items]
+        return items
+
+    @classmethod
+    def __declarator_parameters(cls, string, tree, group, scheme=''):
+        '''Use the `tree` to return a branch from the specified `string` with the given `scheme` for each parameter in `group`.'''
+        left, right = group if isinstance(group, types.tuple) and group else (0, len(string))
+        branches = []
+        for item in cls.__declarator_items(string, tree, group):
+            child = cls.__child_branch(string, tree, item, left, 'parameter', scheme=scheme)
+            branches.append(child)
+        return branches
 
     @classmethod
     def __declarator_remainder(cls, string, tree, level, levels, spans, range, kind, scheme=''):
@@ -19845,10 +20032,24 @@ class unmangled(object):
     def __declarator_specified(cls, string, tree, range=None):
         '''Use the `tree` to return the `range` from the given `string` without the access and storage specifiers.'''
         start, stop = range if isinstance(range, types.tuple) and range else (0, len(string))
+        start, _ = cls.__leading_specifiers(string, tree, (start, stop))
         segments = [(left, right) for left, right in tree.get(None, []) if start <= left and right <= stop]
         _, ((resume, _), segments) = extract.access(string, (start, stop), segments)
         _, ((resume, _), segments) = extract.storage(string, (resume, stop), segments)
         return resume, stop
+
+    @classmethod
+    def __declarator_chain(cls, string, tree, range, scheme=''):
+        '''Use the `tree` to return the start of `range` and the levels of its declarator from the specified `string` in the given `scheme`.'''
+        start, stop = cls.__declarator_specified(string, tree, range)
+        levels = cls.__declarator_levels(string, tree, (start, stop), scheme)
+        return start, levels if len(levels) > 1 else []
+
+    @classmethod
+    def __declarator_exceptional(cls, string, range):
+        '''Return whether the qualifier at `range` of a parameter list in `string` is its exception specification.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        return string[start : stop].startswith(('throw', 'noexcept'))
 
     @classmethod
     def __buried_declaration(cls, string, tree, range, scheme=''):
@@ -19859,7 +20060,7 @@ class unmangled(object):
         if names:
             [(index, name)] = names[-1:]
             [branch] = cls.__declarator_remainder(string, tree, index, levels, [name], range, 'declaration-type', scheme)
-            return branch, name
+            return branch, cls.__declarator_named(string, tree, index, levels)
         return ()
 
     @classmethod
@@ -19872,7 +20073,7 @@ class unmangled(object):
             return []
 
         [(index, name)] = names[-1:]
-        key, layout = levels[index]
+        _, layout = levels[index]
         (_, _, _, conventions), _, (suffixes, _, _, _) = layout
         [(group, qualifiers)] = suffixes[:1]
 
@@ -19883,35 +20084,41 @@ class unmangled(object):
         children.extend(cls.__child_leaf(string, item, 'convention') for item in conventions)
 
         # the components of the buried name are decomposed in their own text.
-        nleft, nright = name
-        substring, subtree = nested.subrange(string, tree, (nleft, nright), key)
-        components = cls.__qualified_components(substring, subtree, (0, len(substring)))
-        branches = (cls.__name_component_branch(substring, subtree, component, scheme) for component in components)
-        children.extend(branch._replace(range=tuple(point + nleft for point in branch.range)) for branch in branches)
+        offset, substring, subtree = cls.__declarator_text(string, tree, index, levels)
+        components = cls.__qualified_components(substring, subtree)
+        branches = [cls.__name_component_branch(substring, subtree, component, scheme) for component in components]
+        children.extend(cls.__declarator_moved(branches, offset))
         children.extend(cls.__declarator_parameters(string, tree, group, scheme))
         children.extend(cls.__child_leaf(string, item, 'qualifier') for item in qualifiers)
         return children
 
     @classmethod
-    def __leading_declspec(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the position after a leading "__declspec" specifier.'''
+    def __leading_specifiers(cls, string, tree, range=()):
+        '''Use the given `string` and `tree` to return the position after every leading thunk marker and "__declspec" specifier, and a list with the span of each one.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        opening = start + len('__declspec')
-        if string[start : opening] != '__declspec':
-            return start, (start, start)
+        marker, keyword, spans = '[thunk]:', '__declspec', []
 
         # the top-level segments record the parenthesized argument as a group
         # beginning at the opening parenthesis, whose close ends the specifier.
-        openings = ((left, right) for left, right in tree.get(None, []) if left == opening)
-        iterable = ((left, right) for left, right in openings if string[left : left + 1] == '(')
-        groups = [candidate for candidate in iterable]
-        if not groups:
-            return start, (start, start)
-        _, closed = groups[0]
+        segments = tree.get(None, []) if keyword in string else []
+        groups = {left : right for left, right in segments if string[left : left + 1] == '('}
 
-        # advance past a single space separating it from the next specifier.
-        resume = closed + 1 if string[closed : closed + 1] == ' ' else closed
-        return resume, (start, closed)
+        # the marker of a thunk and any number of specifiers can be in front of
+        # a declaration in any order, so read them until there are none left.
+        while start < stop:
+            opening = start + len(keyword)
+            if string[start : start + len(marker)] == marker:
+                point = start + len(marker)
+            elif string[start : opening] == keyword and opening in groups:
+                point = groups[opening]
+            else:
+                break
+
+            # advance past the single space that can separate it from the next.
+            spans.append((start, point))
+            start = point + 1 if string[point : point + 1] == ' ' else point
+            continue
+        return start, spans
 
     @classmethod
     def __qualified_components(cls, string, tree, range=()):
@@ -19923,9 +20130,9 @@ class unmangled(object):
         # isolate the qualified-name selection to work from its name interval.
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # parse the remainder after a leading "__declspec" specifier, shifting
-        # each recovered component back to its place in the original string.
-        resume, _ = cls.__leading_declspec(string, tree, (start, stop))
+        # parse the remainder after the leading thunk marker and "__declspec",
+        # shifting each recovered component back to its place in the string.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
         if resume > start:
             inner, subtree = token.subrange(string, tree, (resume, stop))
             components = cls.__qualified_components(inner, subtree)
@@ -19941,8 +20148,25 @@ class unmangled(object):
             iterable = (map(shift, component) for component in components)
             return [tuple(component) for component in iterable]
 
+        # a function that is the scope of a local entity is only the end of a
+        # name, so the text before and after it are decomposed individually.
+        segments = [(left, right) for left, right in tree.get(None, []) if start <= left and right <= stop]
+        scopes = [scope for scope in extract.scopes(tree, string, (start, stop), segments)]
+        if scopes:
+            return cls.__scoped_components(string, tree, (start, stop), scopes)
+
         selection = cls.__name_selection(string, tree, range)
         name, _ = selection
+
+        # a special name that describes a declarator is a single component,
+        # but a group that "::" follows is the scope of a local entity instead.
+        left, right = cls.__special_entity(string, tree, (start, stop))
+        segments = [(sleft, sright) for sleft, sright in tree.get(None, []) if left <= sleft and sright <= right]
+        scopes = {sleft for sleft, sright in segments if string[sleft : sright] == '::'}
+        iterable = (string[sleft : sleft + 1] for sleft, sright in segments if sright not in scopes)
+        if left < right and any(character in {'(', '[', '*', '&'} for character in iterable):
+            left, right = cls.__trim_segment(string, (start, stop))
+            return [((left, right), (right, right))]
 
         # first try to extract the operator. if we couldn't get it from the
         # segment, then we try again with the whole range.
@@ -19965,18 +20189,65 @@ class unmangled(object):
                 break
             point, _ = boundaries[0]
 
+        # a conversion without any parameters is selected by only the type that
+        # it targets, so its scope begins after the last space in front of it.
+        (left, _), (opening, _) = name, cls.__trim_segment(string, operatorrange)
+        boundaries = [sright for sleft, sright in segments if sright <= point and string[sleft : sright] == ' ']
+        start = left if left <= opening else max(itertools.chain([start], boundaries))
+
         # bound the scope on the left by the selection's own left edge (a prototype already
         # stripped the result type) so an unscoped global operator gains no phantom leading "::".
-        result, (start, _) = [], name
+        result = []
         if point > start:
             scope = [(left, right) for left, right in segments if start <= left and right <= point]
             result.extend(extract.name_and_template(string, (start, point), scope))
 
-        # the operator keyword itself is the innermost component, so trim it
-        # and append it with an empty template before returning the list.
+        # the operator is the innermost component, and its template is split
+        # from its name unless it is a conversion that is named by its type.
         left, right = cls.__trim_segment(string, operatorrange)
-        result.append(((left, right), (right, right)))
+        (template_start, _), (target_start, target_stop) = cls.__operator_parts(string, tree, (left, right))
+        point = right if target_start < target_stop else template_start
+        result.append(((left, point), (point, right)))
         return result
+
+    @classmethod
+    def __scoped_components(cls, string, tree, range, scopes):
+        '''Use the `tree` to return the name and template of each component of the qualified name within `range` of the specified `string` that is inside of the functions in `scopes`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        left, right = cls.__special_entity(string, tree, (start, stop))
+        special, result = left < right, []
+
+        # only the first function can have a result, which is told apart from
+        # its name by its parameters unless it is what a special name is for.
+        for point, (_, closing), (edge, resume) in scopes:
+            boundary = point if result or special else closing
+
+            # slice up the components so that we can find a starting point.
+            components = cls.__sliced_components(string, tree, (start, boundary))
+            [(component, _)] = components[-1:]
+            left, _ = component
+
+            # the component of a function includes everything up to the "::".
+            components[-1:] = [((left, edge), (edge, edge))]
+            result = cls.__joined_components(result, components, start)
+            start = resume
+        return cls.__joined_components(result, cls.__sliced_components(string, tree, (start, stop)), start)
+
+    @classmethod
+    def __joined_components(cls, scope, components, start):
+        '''Return the `components` of the text at `start` with the ones of the `scope` before them, unless the text has a name of its own.'''
+        [((left, _), _)] = components[:1] if components else [((start, start), (start, start))]
+        if left == start:
+            return scope + components
+        return components
+
+    @classmethod
+    def __sliced_components(cls, string, tree, range):
+        '''Use the `tree` to return the name and template of each component of the qualified name that is the whole text within `range` of the specified `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        text, subtree = token.subrange(string, tree, (start, stop))
+        components = cls.__qualified_components(text, subtree)
+        return [tuple((left + start, right + start) for left, right in component) for component in components]
 
     @classmethod
     def __recover_buried_name(cls, string, tree, components):
@@ -20022,16 +20293,16 @@ class unmangled(object):
         return [(shift(name), shift(template)) for name, template in recovered]
 
     @classmethod
-    def qualified(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for its fully-qualified name.'''
+    def qualified(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the span for its fully-qualified name from the specified `string` in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        return cls.__span_name_component(cls.__qualified_components(string, tree, (start, stop)))
+        return cls.__span_name_component(cls.__declarator_components(string, tree, (start, stop), scheme))
 
     @classmethod
-    def scope(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the scope enclosing its name.'''
+    def scope(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the span for the scope enclosing its name from the specified `string` in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        components = cls.__qualified_components(string, tree, (start, stop))
+        components = cls.__declarator_components(string, tree, (start, stop), scheme)
         if len(components) > 1:
             return cls.__span_name_component(components[:-1])
 
@@ -20074,10 +20345,10 @@ class unmangled(object):
         return ()
 
     @classmethod
-    def leaf(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the innermost component of its name.'''
+    def leaf(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the span for the innermost component of its name from the specified `string` in the given `scheme`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        components = cls.__qualified_components(string, tree, (start, stop))
+        components = cls.__declarator_components(string, tree, (start, stop), scheme)
         if components:
             return cls.__full_name_and_template(components[-1])
         return start, start
@@ -20134,11 +20405,17 @@ class unmangled(object):
         '''Use the given `string` with `range` and `segments` to return whether they describe a prototype.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # if we found a leading declspec, then slice it away and then recurse.
-        resume, _ = cls.__leading_declspec(string, tree, (start, stop))
+        # if we found a thunk marker or a declspec, slice it away and recurse.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
         if resume > start:
             inner, subtree = token.subrange(string, tree, (resume, stop))
             return cls.__has_prototype(inner, (0, len(inner)), subtree.get(None, []), subtree)
+
+        # the entity of a special name such as "`typeinfo for'" is a type or a
+        # variable, so the parameter list of a function type is not its own.
+        left, right = cls.__special_entity(string, tree, (start, stop))
+        if left < right:
+            return False
 
         # strip trailing exception information first since the exception can
         # contain a parentheses that is not a parameter list.
@@ -20170,14 +20447,22 @@ class unmangled(object):
         if mark < close and following < 0:
             return False
 
-        # a prototype needs a top-level '()' remaining to serve as its parameter list.
-        return any(string[left] + string[left : right][-1] == '()' for left, right in segments)
+        # a prototype needs a top-level "()" to serve as its parameter list,
+        # which is never before the "::" of a function that is only a scope.
+        resume = max(itertools.chain([start], (right for _, _, (_, right) in extract.scopes(tree, string, (start, stop), segments))))
+        scopes = {left for left, right in segments if string[left : right] == '::'}
+        remaining = [(left, right) for left, right in segments if resume <= left and right not in scopes]
+        return any(string[left] + string[left : right][-1] == '()' for left, right in remaining)
 
     @classmethod
     def access(cls, string, tree, range=()):
         '''Use the given `string` and `tree` to return the span for its leading access specifier.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        access, remaining = extract.access(string, (start, stop), tree.get(None, []))
+
+        # the access follows a thunk marker or a "__declspec" that leads it.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
+        remaining = [(left, right) for left, right in tree.get(None, []) if left >= resume]
+        access, _ = extract.access(string, (resume, stop), remaining)
         return access
 
     @classmethod
@@ -20185,19 +20470,34 @@ class unmangled(object):
         '''Use the given `string` and `tree` to return the span for the storage or function specifier.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # a leading "__declspec" is a storage specifier, so recognize it and
-        # read the remaining specifiers from the segments that follow it.
-        resume, declspec = cls.__leading_declspec(string, tree, (start, stop))
+        # the storage follows the access, which is after anything leading it.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
         remaining = [(left, right) for left, right in tree.get(None, []) if left >= resume]
         _, selection = extract.access(string, (resume, stop), remaining)
         storage, _ = extract.storage(string, *selection)
-
-        # extend a leading "__declspec" to cover any storage keyword after it.
-        left, right = declspec
-        if operator.lt(*declspec):
-            _, point = storage if operator.lt(*storage) else declspec
-            return left, point
         return storage
+
+    @classmethod
+    def leading(cls, string, tree, range=()):
+        '''Use the given `string` and `tree` to return the spans for each thunk marker and "__declspec" that is in front of its declaration.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        _, spans = cls.__leading_specifiers(string, tree, (start, stop))
+        return spans
+
+    @classmethod
+    def specifiers(cls, string, tree, range=()):
+        '''Use the given `string` and `tree` to return the spans for each specifier inside of the "__declspec" that are in front of its declaration.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        spans = [(left, right) for left, right in cls.leading(string, tree, (start, stop)) if string[left : right] != '[thunk]:']
+        groups = [(left + len('__declspec'), right) for left, right in spans]
+
+        # each group has any number of specifiers that are separated, and the
+        # arguments for a specifier are nested so they are always kept with it.
+        result = []
+        for left, right in groups:
+            selections = token.split(string, (left + 1, right - 1), tree.get(left, []), {' ', ','})
+            result.extend(span for span, _ in selections if operator.lt(*span))
+        return result
 
     @classmethod
     def __coalesce_reference(cls, string, intervals):
@@ -20217,9 +20517,9 @@ class unmangled(object):
         '''Use the given `string` and `tree` to return the result, convention, name, parameters, qualifiers, and exception of its prototype.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-        # a leading "__declspec" specifier precedes the prototype, so parse the
-        # remainder on its own and shift the recovered intervals back.
-        resume, _ = cls.__leading_declspec(string, tree, (start, stop))
+        # a thunk marker or a "__declspec" precedes the prototype, so we parse
+        # the remainder on its own and then shift the recovered intervals back.
+        resume, _ = cls.__leading_specifiers(string, tree, (start, stop))
         if resume > start:
             inner, subtree = token.subrange(string, tree, (resume, stop))
             result, convention, name, parameters, qualifiers, exception = cls.__prototype(inner, subtree)
@@ -20286,31 +20586,28 @@ class unmangled(object):
         return result, convention, name, parameters, qualifiers, exception
 
     @classmethod
-    def result(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the result type of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        result, _, _, _, _, _ = cls.__prototype(string, tree, (start, stop))
+    def result(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the span for the result type of its prototype from the specified `string` in the given `scheme`.'''
+        result, _, _, _, _, _ = cls.prototype(string, tree, range, scheme)
         return result
 
     @classmethod
-    def convention(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span for the calling convention of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        _, convention, _, _, _, _ = cls.__prototype(string, tree, (start, stop))
+    def convention(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the span for the calling convention of its prototype from the specified `string` in the given `scheme`.'''
+        _, convention, _, _, _, _ = cls.prototype(string, tree, range, scheme)
         return convention
 
     @classmethod
     def __parameters(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of parameter intervals of its prototype.'''
+        '''Use the `tree` and `range` to return the list of parameter intervals of its prototype from the specified `string`.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         _, _, _, parameters, _, _ = cls.__prototype(string, tree, (start, stop))
         return parameters
 
     @classmethod
-    def qualifiers(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of trailing qualifier intervals of its prototype.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        _, _, _, _, qualifiers, _ = cls.__prototype(string, tree, (start, stop))
+    def qualifiers(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the list of trailing qualifier intervals of its prototype from the specified `string` in the given `scheme`.'''
+        _, _, _, _, qualifiers, _ = cls.prototype(string, tree, range, scheme)
         return qualifiers
 
     @classmethod
@@ -20367,95 +20664,6 @@ class unmangled(object):
         return result
 
     @classmethod
-    def __has_function_pointer(cls, string, range, segments):
-        '''Use the given `string` with `range` and `segments` to return whether they describe a function pointer.'''
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        ignored = {'', ' '}
-
-        # strip any trailing exception information from the function pointer.
-        (point, _), _ = extract.exception({}, string, (start, stop), segments)
-        segments = [(left, right) for left, right in segments if right <= point]
-
-        # a function-pointer parameter list can only have trailing whitespace.
-        iterable = (1 + index for index, (left, right) in enumerate(segments[::-1]) if string[left] + string[left : right][-1] == '()')
-        parameters_index = next(iterable, 0)
-        if not parameters_index:
-            return False
-        elif not all(string[left : right] in ignored for left, right in segments[-parameters_index:][1:]):
-            return False
-
-        # an optional pointer group may precede it, separated by whitespace.
-        pointer_index = next(iterable, 0)
-        if not pointer_index:
-            return False
-
-        # the pointer group has to actually carry a pointer or reference.
-        pointer_left, pointer_right = segments[-pointer_index]
-        pointer_decorations = {decoration for decoration in string[pointer_left : pointer_right]}
-        if {'*', '&'} & pointer_decorations:
-            return all(string[left : right] in ignored for left, right in segments[-pointer_index : -parameters_index:][1:])
-        return False
-
-    @classmethod
-    def __function_pointer(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` with `range` to return the result, convention, name, parameters, and qualifiers of its function-pointer declaration.'''
-        empty = (0, 0), (0, 0), (0, 0), [], []
-        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        top = tree.get(None, [])
-
-        # only a genuine function pointer decomposes without any issues.
-        if not string:
-            return empty
-        elif not cls.__has_function_pointer(string, (start, stop), top):
-            return empty
-
-        # decompose the function pointer into its result, convention, and
-        # parameter selections, then take the parenthesized convention.
-        result, segment, parameters = extract.function_pointer(string, (start, stop), top)
-        left, right = segment
-
-        # default to no convention unless the pointer group is actually present.
-        convention, qualifiers, fname = (left, left), [], (left, left)
-        if left < right:
-            conventions, segments, name = extract.function_pointer_convention(string, segment, tree.get(left, []))
-            if conventions:
-                start, _ = conventions[0]
-                _, stop = conventions[-1]
-                convention = cls.__trim_segment(string, (start, stop))
-
-            # keep the qualifier segments from inside the parenthesized
-            # convention, and then trim the pointer's name from its selection.
-            qualifiers = [(left, right) for left, right in segments if string[left : right].strip()]
-            (start, stop), _ = name
-            fname = cls.__trim_segment(string, (start, stop))
-
-        # a pointer-to-member function can have trailing "const" or "volatile"
-        # qualifiers after its parameters, so collect them up to the exception.
-        (epoint, _), _ = extract.exception({}, string, range, top)
-        _, ppoint = parameters
-        trailing = [(left, right) for left, right in token.segments((0, epoint), top) if left >= ppoint]
-        for left, right in trailing:
-            point = left
-            for word in string[left : right].split(' '):
-                qualifiers += [(point, point + len(word))] if word in {'const', 'volatile'} else []
-                point += len(word) + 1
-            continue
-
-        # trim the result type and collect the parameters.
-        (start, stop), _ = result
-        trimmed = cls.__trim_segment(string, (start, stop))
-        parameters = [cls.__trim_segment(string, parameter) for parameter, _ in extract.parameters(tree, string, parameters)]
-        if len(parameters) != 1:
-            return trimmed, convention, fname, parameters, qualifiers
-
-        # a single empty or "void" parameter means the function pointer takes
-        # no parameters, and so we can just drop that parameter entirely.
-        left, right = parameters[0]
-        if string[left : right] in {'', 'void'}:
-            return trimmed, convention, fname, [], qualifiers
-        return trimmed, convention, fname, parameters, qualifiers
-
-    @classmethod
     def __operator(cls, string, tree, range=()):
         '''Use the given `string` and `tree` with `range` to return the span of its operator component.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
@@ -20476,7 +20684,43 @@ class unmangled(object):
         keyword = 'operator()'
         if string[left : left + len(keyword)] == keyword:
             return left, left + len(keyword)
-        return left, right
+
+        # any other operator ends before its template, but a conversion is
+        # named by its type, so the template of that type remains a part of it.
+        (template_start, _), (target_start, target_stop) = cls.__operator_parts(string, tree, (left, right))
+        return (left, right) if target_start < target_stop else (left, template_start)
+
+    @classmethod
+    def __operator_parts(cls, string, tree, range):
+        '''Use the `tree` to return the template and the target type of the operator within `range` of the specified `string`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        point = start + len('operator')
+        iterable = ((left, right) for left, right in tree.get(None, []) if start <= left and right <= stop)
+        groups = [(left, right) for left, right in iterable if string[left : left + 1] + string[right - 1 : right] == '<>']
+
+        # a conversion is followed by the type that it converts to, and its
+        # template is cuddled to the keyword because it precedes that type.
+        cuddled = [(left, right) for left, right in groups if left == point]
+        [(_, resume)] = cuddled if cuddled else [(point, point)]
+        word, _, _ = string[resume : stop].strip().partition('<')
+        conversion = string[resume : resume + 1].isspace() and word not in cls.__operator_keywords
+        if conversion and resume > point:
+            return (point, resume), cls.__trim_segment(string, (resume, stop))
+
+        # an itanium conversion follows its type with its template, which is
+        # told from a specialization by a type that cannot be specialized.
+        elif conversion:
+            left, right = cls.__trim_segment(string, (resume, stop))
+            trailing = [(gleft, gright) for gleft, gright in groups if gright == right and gleft > left]
+            [(gleft, gright)] = trailing[-1:] if trailing else [(right, right)]
+            target = string[left : gleft].rstrip()
+            owned = target[-1:] in {'*', '&', ')', ']', '>'} or target == string[gleft + 1 : gright - 1].strip()
+            return ((gleft, gright), cls.__trim_segment(string, (left, gleft))) if gleft < gright and owned else ((stop, stop), (left, right))
+
+        # any other operator is ended by its template when it has one.
+        trailing = [(left, right) for left, right in groups if right == stop]
+        [template] = trailing[-1:] if trailing else [(stop, stop)]
+        return template, (stop, stop)
 
     @classmethod
     def __template(cls, string, tree, range=()):
@@ -20488,21 +20732,29 @@ class unmangled(object):
         # its components, which are the name and its template arguments.
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         selection = cls.__name_selection(string, tree, (start, stop))
-        iterable = extract.name_and_template(string, *selection)
-        components = [(name, parameters) for name, parameters in iterable]
-        if not components:
-            return []
+        name, _ = selection
 
-        # take the template interval of the innermost component, which owns it.
-        _, template = components[-1]
+        # an operator is found as it is for the components of the name, and
+        # then we retry over the whole range when the selection breaks it.
+        operatorrange = extract.operator(tree, string, name)
+        if operator.ge(*operatorrange):
+            operatorrange = extract.operator(tree, string, (start, stop))
+
+        # an operator owns its template, which is never the one of the type
+        # that a conversion targets, and any other name has a leaf that does.
+        if operator.lt(*operatorrange):
+            template, _ = cls.__operator_parts(string, tree, cls.__trim_segment(string, operatorrange))
+        else:
+            components = [(name, parameters) for name, parameters in extract.name_and_template(string, *selection)]
+            [(_, template)] = components[-1:] if components else [((start, start), (start, start))]
         left, right = template
 
         # if the interval is a "<>" group, then break it up into its argument
-        # intervals. if we can't do that, then there's no template arguments.
+        # intervals, without the empty ones that an empty pack is printed as.
         iterable = extract.parameters(tree, string, template, assertion={'<>'})
         if left < right and string[left : left + 1] + string[right - 1 : right] == '<>':
-            iterable = (parameter for parameter, _ in iterable)
-            return [cls.__trim_segment(string, parameter) for parameter in iterable]
+            iterable = (cls.__trim_segment(string, parameter) for parameter, _ in iterable)
+            return [segment for segment in iterable if operator.lt(*segment)]
         return []
 
     @classmethod
@@ -20565,37 +20817,113 @@ class unmangled(object):
 
     # public accessors for the user of this namespace
     @classmethod
-    def name(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return a list containing the name and template selection for each component of its qualified name.'''
-        return cls.__qualified_components(string, tree, range)
+    def name(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return a list of the name-components from the specified `string` in the given `scheme`.'''
+        return cls.__declarator_components(string, tree, range, scheme)
 
     @classmethod
-    def template(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of template-argument intervals of its leaf.'''
-        return cls.__template(string, tree, range)
+    def template(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the list of template spans from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__template(string, tree, (start, stop))
+
+        # the template of a buried name is read from the text of that name.
+        offset, substring, subtree = buried
+        return [(left + offset, right + offset) for left, right in cls.__template(substring, subtree)]
 
     @classmethod
-    def prototype(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the result, convention, name, parameters, qualifiers, and exception of its prototype.'''
-        return cls.__prototype(string, tree, range)
+    def prototype(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the prototype information from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = [(index, name) for index, name in cls.__declarator_names(levels) if cls.__declarator_called(string, index, levels)]
+        if not names:
+            return cls.__prototype(string, tree, (start, stop))
+
+        # a prototype whose name is buried in the deepest core has a result
+        # that is not a slice, so it is empty at the start of the prototype.
+        [(index, name)] = names[-1:]
+        _, layout = levels[index]
+        (_, _, _, conventions), _, (suffixes, _, _, _) = layout
+        [(group, qualifiers)] = suffixes[:1]
+        (nleft, _), (_, closing) = name, group
+        [(cleft, _)] = conventions[:1] if conventions else [(nleft, nleft)]
+        [(_, cright)] = conventions[-1:] if conventions else [(nleft, nleft)]
+
+        # the components of the buried name are decomposed in their own text.
+        _, substring, subtree = cls.__declarator_text(string, tree, index, levels)
+        components = cls.__qualified_components(substring, subtree)
+        shifted = [tuple((left + nleft, right + nleft) for left, right in component) for component in components]
+
+        # the exception specification is not one of the qualifiers.
+        exceptions = [item for item in qualifiers if cls.__declarator_exceptional(string, item)]
+        others = [item for item in qualifiers if not cls.__declarator_exceptional(string, item)]
+        [exception] = exceptions[-1:] if exceptions else [(closing, closing)]
+        return (resume, resume), (cleft, cright), shifted, cls.__declarator_items(string, tree, group), others, exception
 
     @classmethod
-    def parameters(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of parameter intervals of its prototype.'''
-        return cls.__parameters(string, tree, range)
+    def parameters(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the list of parameters in its prototype from the specified `string` in the given `scheme`.'''
+        _, _, _, parameters, _, _ = cls.prototype(string, tree, range, scheme)
+        return parameters
 
     @classmethod
-    def function_pointer(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the result, convention, name, parameters, and qualifiers of its function-pointer declaration.'''
-        return cls.__function_pointer(string, tree, range)
+    def function_pointer(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the function-pointer declaration from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        found = cls.__declarator_outermost(string, levels) if levels else ()
+        index, pointer, _ = found if found else (0, (), [])
+        if index < 1 or not pointer:
+            return cls.__empty_function_pointer
+
+        # the pointer must be the only operator of its core, and the level that
+        # encloses the core must begin its suffixes with a list of parameters.
+        decorations, _ = pointer
+        [glyph] = [(left, right) for left, right in decorations if string[left : right] in cls.__declarator_glyphs]
+        (_, layout), (_, enclosing) = levels[index], levels[index - 1]
+        (prefix, middle, _), (outside, around, ending) = layout, enclosing
+        (_, leading, operators, conventions), (_, name) = prefix, middle
+        (_, _, _, outer), (core, _), (suffixes, _, _, _) = outside, around, ending
+        if string[slice(*glyph)] not in {'*', '::*'} or len(operators) != 1 or not cls.__declarator_called(string, index - 1, levels):
+            return cls.__empty_function_pointer
+        [(group, fqualifiers)] = suffixes[:1]
+
+        # the result is a slice only when the enclosing level is the top one,
+        # and the conventions of the core and its enclosing level are joined.
+        _, top = levels[0]
+        (base, _, _, _), _, (_, _, appended, _) = top
+        cleft, _ = core
+        result = base if index == 1 else (resume, resume)
+        tokens = sorted(itertools.chain(outer, leading, conventions))
+        [(conventionleft, _)] = tokens[:1] if tokens else [(cleft, cleft)]
+        [(_, conventionright)] = tokens[-1:] if tokens else [(cleft, cleft)]
+
+        # the qualifiers are those of the pointer, then those of the function.
+        pointers = (item for item in decorations if item != glyph)
+        iterable = itertools.chain(pointers, appended, (item for item in fqualifiers if not cls.__declarator_exceptional(string, item)))
+        qualifiers = [item for item in iterable]
+        nleft, nright = name
+        name = name if nleft < nright else (cleft, cleft)
+        return result, (conventionleft, conventionright), name, cls.__declarator_items(string, tree, group), qualifiers
 
     @classmethod
-    def operator(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span of its operator component.'''
-        return cls.__operator(string, tree, range)
+    def operator(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the span of its operator component from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__operator(string, tree, (start, stop))
+
+        # the operator of a buried name is read from the text of that name.
+        offset, substring, subtree = buried
+        left, right = cls.__operator(substring, subtree)
+        return left + offset, right + offset
 
     @classmethod
-    def cast(cls, string, tree, range=()):
+    def __cast(cls, string, tree, range=()):
         '''Use the given `string` and `tree` with `range` to return the span for the target type of its conversion operator.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         left, right = cls.__operator(string, tree, (start, stop))
@@ -20608,8 +20936,16 @@ class unmangled(object):
         if string[left : left + len(keyword)] != keyword:
             return left, right
 
-        # now we can skip the following whitespace.
+        # a conversion has a target type that is never part of its template.
+        _, (target_start, target_stop) = cls.__operator_parts(string, tree, (left, right))
+        if target_start < target_stop:
+            return target_start, target_stop
+
+        # a template cuddled to the keyword belongs to a conversion operator,
+        # so we skip it and then the whitespace that precedes the type.
         point = left + len(keyword)
+        cuddled = [(tleft, tright) for tleft, tright in tree.get(None, []) if tleft == point and string[tleft : tleft + 1] == '<']
+        [(_, point)] = cuddled if cuddled else [(point, point)]
         while point < right and string[point : point + 1].isspace():
             point += 1
 
@@ -20619,7 +20955,20 @@ class unmangled(object):
         return left, right
 
     @classmethod
-    def classify(cls, string, tree, range=()):
+    def cast(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` with `range` to return the target type of its conversion operator from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__cast(string, tree, (start, stop))
+
+        # the conversion of a buried name is read from the text of that name.
+        offset, substring, subtree = buried
+        left, right = cls.__cast(substring, subtree)
+        return left + offset, right + offset
+
+    @classmethod
+    def __classify(cls, string, tree, range=()):
         '''Use the given `string` and `tree` to classify its leaf as a conversion, operator, constructor, or destructor and return its kind.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
         components = cls.__qualified_components(string, tree, (start, stop))
@@ -20650,17 +20999,42 @@ class unmangled(object):
         elif leaf[len(keyword):] and leaf[len(keyword)].isalnum():
             return ()
 
-        # a conversion renders as the operator keyword followed by a type. the
-        # allocation operators are the only space-separated non-conversions.
-        rest = leaf[len(keyword):]
-        if rest[:1] == ' ' and rest.strip() not in cls.__operator_keywords:
-            return 'cast', cls.cast(string, tree, (start, stop))
+        # a conversion renders as the operator keyword followed by a type.
+        _, (target_start, target_stop) = cls.__operator_parts(string, tree, (leaf_left, leaf_right))
+        if target_start < target_stop:
+            return 'cast', cls.__cast(string, tree, (start, stop))
         return 'operator', cls.__operator(string, tree, (start, stop))
 
     @classmethod
-    def host(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the span of the type that owns its special-name.'''
-        return cls.__host(string, tree, range)
+    def classify(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to classify the leaf of the specified `string` from the given `scheme` and return its kind.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__classify(string, tree, (start, stop))
+
+        # the leaf of a buried name is classified in the text of that name.
+        offset, substring, subtree = buried
+        verdict = cls.__classify(substring, subtree)
+        if not verdict:
+            return ()
+
+        # the span of the leaf is moved back to where the name was buried.
+        kind, (left, right) = verdict
+        return kind, (left + offset, right + offset)
+
+    @classmethod
+    def host(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` and `range` to return the type that owns its special-name from the specified `string` in the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        buried = cls.__declarator_buried(string, tree, (start, stop), scheme)
+        if not buried:
+            return cls.__host(string, tree, (start, stop))
+
+        # the host of a buried special name is read from the text of that name.
+        offset, substring, subtree = buried
+        left, right = cls.__host(substring, subtree)
+        return left + offset, right + offset
 
     @classmethod
     def pointer(cls, string, tree, range=()):
@@ -20668,14 +21042,35 @@ class unmangled(object):
         return cls.__pointer(string, tree, range)
 
     @classmethod
-    def declaration(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the type and name spans from its data declaration.'''
-        return cls.__declaration(string, tree, range)
+    def declaration(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the type and name spans from the data declaration in the specified `string` for the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        resume, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        names = cls.__declarator_names(levels)
+        if names:
+            [(_, name)] = names[-1:]
+            return (resume, resume), name
+        return cls.__declaration(string, tree, (start, stop))
 
     @classmethod
-    def array(cls, string, tree, range=()):
-        '''Use the given `string` and `tree` to return the list of spans inside each dimension of its array declarator.'''
-        return cls.__array(string, tree, range)
+    def array(cls, string, tree, range=(), scheme=''):
+        '''Use the `tree` to return the list of spans inside each dimension the array declarator from `string` for the given `scheme`.'''
+        start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+        _, levels = cls.__declarator_chain(string, tree, (start, stop), scheme)
+        found = cls.__declarator_outermost(string, levels) if levels else ()
+        if not levels:
+            return cls.__array(string, tree, (start, stop))
+        elif not found:
+            return []
+
+        # the bounds are the consecutive array suffixes that are outermost.
+        index, pointer, suffixes = found
+        bounds = []
+        for (left, right), _ in ([] if pointer else suffixes):
+            if string[left : left + 1] != '[':
+                break
+            bounds.append((left + 1, right - 1))
+        return bounds
 
     @classmethod
     def _type_(cls, string, tree, range=(), scheme=''):
@@ -20683,7 +21078,7 @@ class unmangled(object):
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
         # the value is what the type has been decoded as.
-        function_pointer, array = cls.__function_pointer(string, tree, (start, stop)), cls.__array(string, tree, (start, stop))
+        function_pointer, array = cls.function_pointer(string, tree, (start, stop), scheme), cls.array(string, tree, (start, stop), scheme)
         (left, right), decorations = pointer = cls.__pointer(string, tree, (start, stop))
         if function_pointer != cls.__empty_function_pointer:
             value = function_pointer
@@ -20702,10 +21097,23 @@ class unmangled(object):
         keyword, (name, _) = extract.keyword(string, (left, right), tree.get(None, []), keywords=cls.__type_keywords)
         children = [cls.__child_leaf(string, (left, left + len(keyword)), 'keyword')] if keyword else []
         _, branch = cls._name_(string, tree, name, scheme)
+
+        # a type such as "long long" gets read as a declaration that has a name
+        # which is a keyword, so everything within it is only one component.
+        nleft, nright = cls.__trim_segment(string, name)
+        [leaf] = [child.value for child in branch.children] if len(branch.children) == 1 else [string[nleft : nright]]
+        if leaf != string[nleft : nright] and leaf in cls.__type_unnamed:
+            component = cls.__child_leaf(string, (nleft, nright), 'name-component')
+            branch = cls.branch((nleft, nright), 'name', string[nleft : nright], tuple([component]))
         children.append(branch)
         children.extend(cls.__child_leaf(string, decoration, 'decoration') for decoration in decorations)
         kind = cls.__declarator_kind(string[start : stop], children)
         return value, cls.branch((start, stop), kind, string[start : stop], tuple(children))
+
+    @classmethod
+    def untagged(cls, string):
+        '''Return the given `string` without the elaborated-type keyword in front of any of its names.'''
+        return cls.__regex_keywords.sub('', string)
 
     @classmethod
     def literal(cls, payload, codepage='cp437'):
