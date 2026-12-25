@@ -4048,12 +4048,24 @@ class snippet(object):
             external = predecessor.type == ida_hexrays.BLT_XTRN
 
             # The excluded block is split later, and the tail keeps its edge.
+            # The entry block must stay empty, so it never gets an edge either.
             excluded = selected.serial if isinstance(selected, ida_hexrays.mblock_t) else selected
-            if predecessor.serial == excluded:
+            if predecessor.serial in {excluded, 0}:
                 return None
 
-            # A block that ends without a terminator connects into the exit.
-            elif not any([closing, external, not predecessor.tail]):
+            # A block without a successor, such as one that ends in a call that
+            # does not return, has no edge into the exit that needs keeping.
+            elif predecessor.type == ida_hexrays.BLT_0WAY:
+                return None
+
+            # Before calls, an unknown call must close its block and may not be
+            # followed by a goto (INTERR 50864), so it gets a trampoline.
+            elif not any([closing, external]) and predecessor.tail and ida_hexrays.must_mcode_close_block(predecessor.tail.opcode, predecessor.tail.d.empty()):
+                return snippet.block.trampoline(predecessor, stop, predecessor.tail.ea)
+
+            # A block that ends without a terminator connects into the exit,
+            # and so does an empty block, since it falls into the exit too.
+            elif not any([closing, external]):
                 return snippet.block.connect(predecessor, stop)
 
             # A conditional branch falls into the exit when it is not taken, so
