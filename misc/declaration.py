@@ -15209,11 +15209,17 @@ class mangled(object):
 
             # template arguments decode in a scope of their own that begins
             # with the basename, which leaves the tables around them alone.
-            names, types = ["{:s}@".format(basename)], []
+            names, types, parameters = ["{:s}@".format(basename)], [], []
             pieces = ['?$', basename, '@']
             for argument in children[1:]:
                 inner = argument.children[0] if argument.children else ()
-                piece = cls.__resolve_type(string, inner, names, types, resolved, sites) if inner else ''
+
+                # a back-reference is an earlier argument, while the parameters
+                # of a function in an argument share a separate table of types.
+                if inner and inner.kind == 'type-backref':
+                    piece = cls.__resolve_type(string, inner, names, types, resolved, sites)
+                else:
+                    piece = cls.__resolve_type(string, inner, names, parameters, resolved, sites) if inner else ''
 
                 # register each multi-character template argument as a type.
                 start, stop = argument.range
@@ -15298,14 +15304,89 @@ class mangled(object):
 
         @classmethod
         def __resolve_pointer(cls, string, node, names, types, resolved, sites):
-            '''Resolve the data pointer type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            '''Resolve the pointer or reference type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
             children = node.children
             start, stop = children[0].range
             if len(children) >= 3 and children[1].kind == 'cv-class':
                 cv_start, cv_stop = children[1].range
                 pointee = cls.__resolve_type(string, children[2], names, types, resolved, sites)
                 return "{:s}{:s}{:s}".format(string[start : stop], string[cv_start : cv_stop], pointee) if pointee else ''
-            raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'function-pointer'))
+
+            # a pointer or reference to a function has no cv-class, so only the
+            # text up to the function is kept before the function is resolved.
+            elif len(children) >= 2 and children[1].kind == 'function-pointer':
+                left, _ = children[1].range
+                function = cls.__resolve_function(string, children[1], names, types, resolved, sites)
+                return "{:s}{:s}".format(string[start : left], function) if function else ''
+            raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'pointer'))
+
+        @classmethod
+        def __resolve_function(cls, string, node, names, types, resolved, sites):
+            '''Resolve the function type `node` of `string` against the `names` and `types` tables, registering each parameter as a type when it is more than one character, recording usages in `sites` and the `resolved` forms.'''
+            start, stop = node.range
+            pieces, cursor = [], start
+
+            # the codes between the components, such as the function code, the
+            # terminators, and any modifiers, are kept exactly as they appear.
+            for child in sorted(node.children, key=operator.attrgetter('range')):
+                left, right = child.range
+                pieces.append(string[cursor : left])
+                inner = child.children[0] if child.children else ()
+
+                # the result and every parameter are types to be resolved, but
+                # only a parameter is registered, and only once it is resolved.
+                if child.kind == 'result':
+                    piece = cls.__resolve_type(string, inner, names, types, resolved, sites) if inner else ''
+                elif child.kind == 'parameter' and inner and inner.kind == 'ellipsis':
+                    piece = child.value
+                elif child.kind == 'parameter':
+                    piece = cls.__resolve_type(string, inner, names, types, resolved, sites) if inner else ''
+                    if piece and right - left > 1 and len(types) < cls.__backref_cap:
+                        types.append(piece)
+
+                # the class of a member function registers its own names, but
+                # a class that was kept as one leaf cannot, so it is refused.
+                elif child.kind == 'qualified-name':
+                    piece = cls.__resolve_qualified(string, child, names, types, resolved, sites)
+                elif child.kind == 'name':
+                    raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, left, 'member-class'))
+
+                # the modifiers, cv-qualifier, convention, and noexcept of the
+                # function are copied exactly as they appear in the string.
+                else:
+                    piece = child.value
+
+                # a component that could not be resolved spoils the function.
+                if not piece:
+                    return ''
+                pieces.append(piece)
+                cursor = right
+            return ''.join(pieces + [string[cursor : stop]])
+
+        @classmethod
+        def __resolve_member(cls, string, node, names, types, resolved, sites):
+            '''Resolve the pointer-to-member type `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
+            start, stop = node.range
+            pieces, cursor = [], start
+
+            # the class of the member registers its names, then the type of the
+            # member is resolved, and every code between them is kept as is.
+            for child in sorted(node.children, key=operator.attrgetter('range')):
+                left, right = child.range
+                pieces.append(string[cursor : left])
+                if child.kind == 'qualified-name':
+                    piece = cls.__resolve_qualified(string, child, names, types, resolved, sites)
+                elif child.kind in {'pointer', 'member-key', 'cv-class'}:
+                    piece = child.value
+                else:
+                    piece = cls.__resolve_type(string, child, names, types, resolved, sites)
+
+                # a component that could not be resolved spoils the member.
+                if not piece:
+                    return ''
+                pieces.append(piece)
+                cursor = right
+            return ''.join(pieces + [string[cursor : stop]])
 
         @classmethod
         def __resolve_array(cls, string, node, names, types, resolved, sites):
@@ -15327,10 +15408,9 @@ class mangled(object):
                 return string[start : stop]
 
             # an abstract-function-type NTTP, marked by "$$A6", registers its
-            # own signature's names and types into the surrounding tables, and
-            # this walk cannot replay them, so abort the symbol.
+            # signature's names and types into the tables that surround it.
             if node.kind == 'nttp-function-pointer':
-                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'nttp-function-pointer'))
+                return cls.__resolve_function(string, node, names, types, resolved, sites)
 
             # a reference or modified NTTP pairs a leading tag with an optional
             # inner value that is resolved and appended after the tag.
@@ -15373,7 +15453,7 @@ class mangled(object):
             elif kind.startswith('nttp'):
                 form = cls.__resolve_nttp(string, node, names, types, resolved, sites)
             elif kind == 'member-pointer-type':
-                raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'member-pointer'))
+                form = cls.__resolve_member(string, node, names, types, resolved, sites)
             else:
                 raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, "type:{:s}".format(kind)))
 
@@ -15397,7 +15477,7 @@ class mangled(object):
             # seeds the fresh scope of its arguments with its own basename.
             separator = string.find('@', 3)
             basename = '' if operator else string[3 : separator]
-            names, types = ["{:s}@".format(basename)] if basename else [], []
+            names, types, parameters = ["{:s}@".format(basename)] if basename else [], [], []
 
             # walk each argument with the type walker, refusing one that the
             # walker does not end at the same place as the template ends it.
@@ -15407,9 +15487,15 @@ class mangled(object):
                 if point != stop or not node:
                     raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'leaf-argument'))
 
-                # resolve the argument, registering it as a type when longer
-                # than one character in the same way a scope template does.
-                form = cls.__resolve_type(string, node, names, types, resolved, sites)
+                # a back-reference is an earlier argument, while the parameters
+                # of a function in an argument share a separate table of types.
+                if node.kind == 'type-backref':
+                    form = cls.__resolve_type(string, node, names, types, resolved, sites)
+                else:
+                    form = cls.__resolve_type(string, node, names, parameters, resolved, sites)
+
+                # register the argument as a type when it is longer than one
+                # character, the same way that a template in a scope does.
                 if form and stop - start > 1 and len(types) < cls.__backref_cap:
                     types.append(form)
                 continue
