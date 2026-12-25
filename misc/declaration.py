@@ -7507,12 +7507,12 @@ class mangled(object):
             if encoding[:2] == 'GV':
                 kind, entity = 'guard variable for', encoding[2:]
 
-            # a reference temporary backs a reference-bound temporary.
+            # a reference temporary backs a reference-bound temporary, and the
+            # name of its object is followed by a sequence id and an underscore.
             elif encoding[:2] == 'GR':
-                object_name, separator, discriminator = encoding[2:].rpartition('_')
-                entity = object_name if separator else encoding[2:]
+                entity = encoding[2 : 2 + cls.__itanium_name_extent(encoding[2:])]
                 kind = 'reference temporary for'
-                discriminator_span = (entity_start + len(entity), stop) if separator else ()
+                discriminator_span = (entity_start + len(entity), stop) if entity_start + len(entity) < stop else ()
 
             # a thread-local is reached through an initializer or wrapper.
             elif encoding[:1] == 'T' and encoding[1 : 2] in cls.__tls_wrapper_kinds:
@@ -8001,8 +8001,21 @@ class mangled(object):
             else:
                 leaf = ''
 
+            # a discriminator that is multiple digits and more than a single one
+            # begins with a "__", follows with some digits, and ends with "_".
+            scan = entity + 2 if encoding[entity : entity + 2] == '__' else len(encoding)
+
+            # scan through the all the numbers that are encoded.
+            while scan < len(encoding) and encoding[scan] in cls.__numeric_characters:
+                scan += 1
+
+            # now if we hit an underscore, then that's the discriminator.
+            if entity + 2 < scan < len(encoding) and encoding[scan] == '_':
+                value = 1 + int(encoding[entity + 2 : scan]), enclosing, leaf
+                return value, mangled.branch((prefix, prefix + scan + 1), 'local', value, ())
+
             # when there is no discriminator, report the entity with no index.
-            if encoding[entity : entity + 1] != '_':
+            elif encoding[entity : entity + 1] != '_':
                 value = 0, enclosing, leaf
                 return value, mangled.branch((prefix, prefix + entity), 'local', value, ())
 
@@ -8057,10 +8070,15 @@ class mangled(object):
         def __signature_arguments(cls, string):
             '''Return the argument-type branches decoded from the signature of the specified Itanium-mangled `string`.'''
             stripped = name.stripped(string)
+            special = stripped[3:5] if stripped.startswith('__Z') else stripped[2:4]
 
             # the entity encoding is the name followed by its argument types.
             encoding = cls.__itanium_entity_encoding(stripped)
             if not encoding:
+                return []
+
+            # a reference temporary is followed by its sequence id, not types.
+            elif special == 'GR':
                 return []
 
             # the name extent ends where the signature argument types begin.
@@ -8728,8 +8746,19 @@ class mangled(object):
             else:
                 index = cls.__skip_argument(encoding, index)
 
+            # if there's a discriminator of multiple digits, then the format is
+            # a double-underscore, some digits, and then an underscore. So, we
+            # start by scanning digits from the dunderscore.
+            scan = index + 2 if encoding[index : index + 2] == '__' else length
+            while scan < length and encoding[scan] in cls.__numeric_characters:
+                scan += 1
+
+            # after scanning the digits, we check if it terminated at an "_".
+            if index + 2 < scan < length and encoding[scan] == '_':
+                return scan + 1
+
             # if we do not have a discriminator, then we're done.
-            if encoding[index : index + 1] != '_':
+            elif encoding[index : index + 1] != '_':
                 return index
 
             # otherwise, we need to skip past the numeric discriminator.
