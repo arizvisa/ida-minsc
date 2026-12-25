@@ -2948,9 +2948,134 @@ class snippet(object):
             return cls.trampoline(block, destination, *ea)
 
         @classmethod
+        def expansion(cls, block, instruction):
+            '''Return the instructions from the microblock `block` that are at the address of the given `instruction` and adjacent.'''
+            block, mblock = block.serial, block
+
+            # Find the instruction in the block, since the instructions next to
+            # it are only adjacent if it belongs to the same block.
+            minsn = mblock.head
+            while minsn and int(minsn.this) != int(instruction.this):
+                minsn = minsn.next
+
+            # Refuse an instruction that does not belong to the block.
+            if not minsn:
+                raise exceptions.InvalidParameterError(u"{:s}.expansion({:d}, {:#x}) : Unable to return the expansion for the given instruction ({:#x}) as it does not belong to the specified microblock ({:d}).".format('.'.join([__name__, 'snippet', cls.__name__]), block, instruction.ea, instruction.ea, block))
+
+            # Step back over every instruction before it at the same address,
+            # and then collect each one at that address from the first.
+            while minsn.prev and minsn.prev.ea == instruction.ea:
+                minsn = minsn.prev
+
+            result = []
+            while minsn and minsn.ea == instruction.ea:
+                result.append(minsn)
+                minsn = minsn.next
+            return result
+
+        @classmethod
+        def temporaries(cls, block, instruction):
+            '''Return the operand for each part of a temporary register that the instructions from the specified `block` may read after the given `instruction`.'''
+            processor = processors.hexrays
+            mcode, mblock, block = block.mba, block, block.serial
+
+            # FIXME: There is a primitive for this.
+            listed, minsn = [], mblock.head
+            while minsn:
+                listed.append(minsn)
+                minsn = minsn.next
+
+            # Refuse an instruction that does not belong to the block.
+            positions = [position for position, minsn in enumerate(listed) if int(minsn.this) == int(instruction.this)]
+            if not positions:
+                raise exceptions.InvalidParameterError(u"{:s}.temporaries({:d}, {:#x}) : Unable to return the temporaries at an instruction ({:#x}) from a microblock ({:d}) that does contain it.".format('.'.join([__name__, 'snippet', cls.__name__]), block, instruction.ea, instruction.ea, block))
+            [index] = positions
+
+            # Collect what the instructions after the cut may read before they
+            # may write it, which is what a block holding them would need to
+            # receive from the blocks before it.
+            used, defined = ida_hexrays.mlist_t(), ida_hexrays.mlist_t()
+            for minsn in listed[index + 1:]:
+                uses = mblock.build_use_list(minsn, ida_hexrays.MAY_ACCESS)
+                uses.sub(defined)
+                used.add(uses)
+                defined.add(mblock.build_def_list(minsn, ida_hexrays.MAY_ACCESS))
+
+            # A temporary register must be dead at the end of a block. So to
+            # avoid it (INTERR 50920), we keep only the parts of temporaries.
+            # This is by byte, sop a part of a wider temporary is found too.
+            used.intersect(ida_hexrays.get_temp_regs())
+
+            # FIXME: indices
+            # Each variable that is used after the cut and located in one of
+            # those temporaries is returned in place of its register.
+            mops = processor.instruction.operands(minsn, lambda mop: mop.t == ida_hexrays.mop_l)
+            indices = sorted({mop.l.idx for minsn in listed[index + 1:] for mop in mops})
+            result, covered = [], ida_hexrays.mlist_t()
+            for number in indices:
+                variable = mcode.vars[number]
+                width = max(variable.width, 1)
+                if variable.location.is_reg1() and used.has_any(variable.location.reg1(), width):
+                    result.append(processor.operand.variable(mcode, number, 0, variable.width))
+                    covered.add(variable.location.reg1(), width)
+                continue
+
+            # Every other run of bytes is returned as registers of the sizes
+            # that an operand can have.
+            remaining = ida_hexrays.mlist_t()
+            remaining.add(used)
+            remaining.sub(covered)
+            last, start = remaining.reg.last(), None
+            for number in range(last + 2):
+                inside = number <= last and remaining.reg.has(number)
+                if inside and start is None:
+                    start = number
+                elif not inside and start is not None:
+                    for offset, size in processor.operand.partition(number - start, processor.operand.representable):
+                        result.append(processor.operand.register(start + offset, size))
+                    start = None
+                continue
+            return result
+
+        @classmethod
+        def carry(cls, block, instruction):
+            '''Carry each temporary register that is live across a cut of the specified `block` after the given `instruction` through a location that can cross blocks, and return the instruction to cut after.'''
+            processor = processors.hexrays
+            mcode, mblock, block = block.mba, block, block.serial
+
+            # FIXME: needs a comment
+            live = cls.temporaries(mblock, instruction)
+            if not live:
+                return instruction
+
+            # FIXME: exception fixes
+            # A variable that is located in a temporary register moves to the
+            # frame, since a copy through a kernel register does not pass the
+            # verifier if the microcode is mature (INTERR 50775).
+            if not snippet.immature(mcode):
+                registers = [ida_hexrays.get_mreg_name(mop.r, mop.size) for mop in live if mop.t == ida_hexrays.mop_r]
+                if registers:
+                    raise exceptions.InvalidParameterError(u"{:s}.carry({:d}, {:#x}) : Unable to carry the temporary register{:s} ({:s}) across a cut of the given microblock ({:d}) after the instruction ({:#x}) once the variables are allocated.".format('.'.join([__name__, 'snippet', cls.__name__]), block, instruction.ea, '' if len(registers) == 1 else 's', ', '.join(registers), block, instruction.ea))
+                snippet.frame_rehome(mcode, [mop.l.idx for mop in live])
+                return instruction
+
+            # Only a kernel register can carry a value from one block to another
+            # (INTERR 50920), so each temporary is saved into a block before the
+            # cut and then we restore from it after the cut.
+            saves, restores = [], []
+            for mop in live:
+                register = processor.register.allocate(mcode, mop.size)
+                kernel = processor.operand.register(register.id, mop.size)
+                saves.append(processor.instruction.new(instruction.ea, ida_hexrays.m_mov, left=processor.operand.copy(mop), destination=kernel))
+                restores.append(processor.instruction.new(instruction.ea, ida_hexrays.m_mov, left=processor.operand.copy(kernel), destination=processor.operand.copy(mop)))
+            cls.insert(block, saves + restores, instruction.next)
+            mcode.mark_chains_dirty()
+            return saves.pop(-1)
+
+        @classmethod
         def sever(cls, block, instruction):
             '''Split the specified `block` after the given `instruction` into a new tail that has the same range and continues to the block that follows returning the tail.'''
-            minsn = block.head
+            mblock, block, minsn, processor = block, block.serial, block.head, processors.hexrays
 
             # Find the instruction in the block, as splitting a block after an
             # instruction from another block would corrupt both of the blocks.
@@ -2961,16 +3086,54 @@ class snippet(object):
             if not minsn:
                 raise exceptions.InvalidParameterError(u"{:s}.sever({:d}, {:#x}) : Unable to sever the given microblock ({:d}) after an instruction ({:#x}) that does not belong to it.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, block.serial, instruction.ea))
 
+            # A temporary register of the decompiler may not pass a value from
+            # one block to another (INTERR 50920). So, we refuse a cut that
+            # leaves one live, and the caller can carry it across the cut.
+            live = cls.temporaries(block, instruction)
+            if live:
+                names = [ida_hexrays.get_mreg_name(mop.r, mop.size) if mop.t == ida_hexrays.mop_r else "{!s}".format(block.mba.vars[mop.l.idx].name) for mop in live]
+                raise exceptions.InvalidParameterError(u"{:s}.sever({:d}, {:#x}) : Unable to sever the given microblock ({:d}) after the instruction ({:#x}) due to {:d} temporary register{:s} ({:s}) being live across the cut.".format('.'.join([__name__, 'snippet', cls.__name__]), block.serial, instruction.ea, block.serial, instruction.ea, len(live), '' if len(live) == 1 else 's', ', '.join(names)))
+
+            # The tail is put in front of the exit, so a block that falls into
+            # the exit would fall into the tail instead. So, we make that edge
+            # explicit first, unless it belongs to the block being severed.
+            snippet.blocks.seal(block.mba, block)
+
             # Remember the block that followed before the split moves the exit,
-            # and then move the instructions afterwards into a tail.
+            # and whether the block has no successor, such as when it ends in a
+            # call that does not return. Then move the instructions afterwards
+            # into a tail.
             continuation = block.mba.get_mblock(block.serial + 1)
+            terminal = block.type == ida_hexrays.BLT_0WAY
             tail = cls.split(block, instruction)
 
             # Merging a tail without a range can add a branch with no address
-            # (INTERR 50795). So, we give it the range of the instruction and
-            # then make it continue to the block following the original block.
+            # (INTERR 50795). So, we give it the range of the instruction.
             tail.start, tail.end = instruction.ea, instruction.ea + 1
-            cls.fallthrough(tail, continuation, instruction.ea)
+
+            # A push or a pop may only be in a block that still needs them to
+            # be converted (INTERR 50865), so the tail keeps the MBL_PUSH flag
+            # of the block that its instructions were moved from.
+            tail.flags |= block.flags & ida_hexrays.MBL_PUSH
+
+            # A tail taken from a block without a successor has none either, so
+            # it is not connected to the block that followed.
+            last = tail.tail
+            if terminal:
+                return tail
+
+            # An instruction that must close its block without referring to
+            # one, such as a call without its argument list or a jump whose
+            # target is still an address, cannot be followed by a goto
+            # (INTERR 50864). So, the tail falls through to a trampoline that
+            # continues to the block that followed the original block.
+            elif last and not processor.instruction.branches(last) and ida_hexrays.must_mcode_close_block(last.opcode, last.d.empty()):
+                cls.trampoline(tail, continuation, instruction.ea)
+
+            # Otherwise, we make it continue to the block following the
+            # original block.
+            else:
+                cls.fallthrough(tail, continuation, instruction.ea)
             return tail
 
         @classmethod
