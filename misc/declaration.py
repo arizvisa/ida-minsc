@@ -6775,8 +6775,10 @@ class mangled(object):
     @classmethod
     def _declarator_qualified(cls, position, qualifiers):
         '''Return the declarator `position` with each of the `qualifiers` that it lacks added to its own, where those of an array are given to its element.'''
+        kind = position.kind
+
         # an array has no qualifiers of its own, so they go to its element.
-        if position.kind == 'array' and position.target:
+        if kind == 'array' and position.target:
             target = cls._declarator_qualified(position.target, qualifiers)
             return position._replace(target=target)
 
@@ -6786,7 +6788,7 @@ class mangled(object):
 
     @classmethod
     def access(cls, string):
-        '''Decode the member access-scope from the specified mangled `string`.'''
+        '''Decode the member access-scope of a method or static data member from the specified mangled `string`.'''
         undecorated = name.stripped(string)
         if not undecorated:
             return ''
@@ -6798,7 +6800,7 @@ class mangled(object):
 
     @classmethod
     def storage(cls, string):
-        '''Decode the member storage-class from the specified mangled `string`.'''
+        '''Decode the member storage-class of a method or static data member from the specified mangled `string`.'''
         undecorated = name.stripped(string)
         if not undecorated:
             return ''
@@ -7036,7 +7038,7 @@ class mangled(object):
 
     @classmethod
     def _access_(cls, string):
-        '''Decompose the member access-scope and its branch from the specified mangled `string`.'''
+        '''Decompose the member access-scope of a method or static data member and its branch from the specified mangled `string`.'''
         undecorated = name.stripped(string)
         if not undecorated:
             return '', ()
@@ -7048,7 +7050,7 @@ class mangled(object):
 
     @classmethod
     def _storage_(cls, string):
-        '''Decompose the member storage-class and its branch from the specified mangled `string`.'''
+        '''Decompose the member storage-class of a method or static data member and its branch from the specified mangled `string`.'''
         undecorated = name.stripped(string)
         if not undecorated:
             return '', ()
@@ -7094,7 +7096,9 @@ class mangled(object):
             'V': 'vtable',
             'T': 'VTT',
             'I': 'typeinfo for',
-            'S': 'typeinfo name for'
+            'S': 'typeinfo name for',
+            'C': 'construction vtable for',
+            'A': 'template parameter object for',
         }
 
         # labels for different itanium constructors/destructors/qualifiers.
@@ -7158,7 +7162,9 @@ class mangled(object):
         __cv_qualifier_characters = frozenset('rVK')
         __ref_qualifiers = {'R': '&', 'O': '&&'}
         __cvref_qualifiers = frozenset(itertools.chain(__cv_qualifier_characters, __ref_qualifiers))
-        __declarator_specifications = {'noexcept': 'noexcept', 'computed-noexcept': 'noexcept', 'exception-spec': 'throw'}
+        __nested_name_qualifiers = frozenset(itertools.chain(__cvref_qualifiers, ['H']))
+
+        __declarator_specifications = {'noexcept': 'noexcept', 'computed-noexcept': 'noexcept', 'exception-spec': 'throw', 'transaction-safe': 'transaction_safe'}
         __declarator_cv_qualifiers = {'K': 'const', 'V': 'volatile', 'r': 'restrict'}
 
         __itanium_thunk_introducers = frozenset('hv')
@@ -7215,6 +7221,9 @@ class mangled(object):
             'aN': '&=', 'oR': '|=', 'eO': '^=',
             'lS': '<<=', 'rS': '>>=',
         }
+
+        # the number of operands of each operator that has a fixed arity.
+        __expression_arity = name.__itanium_expression_arity__
 
         # cast operators that name a target type before the expression.
         __expression_casts = {
@@ -7565,13 +7574,14 @@ class mangled(object):
             # thunk-family special name that precedes the type which it owns.
             if encoding[:1] == 'T' and encoding[1 : 2] in cls.__itanium_host_kinds:
                 kind, base = cls.__itanium_host_kinds[encoding[1]], prefix + 2
+                described = cls.__host_type(encoding)
 
                 # a host nests its owning type when the walker recognizes it.
-                if encoding[2:]:
-                    value = kind, ('type', encoding[2:]), ()
-                    type_branch = cls._skip_encoding_name_(encoding[2:], 0)
+                if described:
+                    value = kind, ('type', described), ()
+                    type_branch = cls._skip_encoding_name_(described, 0)
                     left, right = type_branch.range if type_branch else (len(string), len(string))
-                    branch = mangled.branch((base, base + right), 'type', encoding[2 : 2 + right], ())
+                    branch = mangled.branch((base, base + right), 'type', described[:right], ())
                     if type_branch:
                         return value, mangled.branch((prefix, len(undecorated)), 'host', value, tuple([branch]))
                     return value, mangled.branch((prefix, len(undecorated)), 'host', value, ())
@@ -7582,6 +7592,20 @@ class mangled(object):
 
             # the name is not a recognized host-family special name.
             return (), nullbranch
+
+        @classmethod
+        def __host_type(cls, encoding):
+            '''Return the encoding of the type that owns the special name in the specified Itanium-mangled `encoding`.'''
+            kind = encoding[1 : 2]
+            if kind == 'C':
+                point, _ = cls._skip_argument_(encoding, 2)
+                return encoding[2 : point]
+            elif kind == 'A' and encoding[2 : 5] == 'Xtl':
+                point, _ = cls._skip_argument_(encoding, 5)
+                return encoding[5 : point]
+            elif kind == 'A':
+                return ''
+            return encoding[2:]
 
         @classmethod
         def host(cls, string):
@@ -7693,11 +7717,53 @@ class mangled(object):
                 return ('anonymous namespace', ('name', anonymous.pop(0)), ())
             return ()
 
+        __regex_module_text = re.compile(r'[A-Za-z0-9_$]*$')
+        @classmethod
+        def __module_attached(cls, string):
+            '''Return whether the specified Itanium-mangled `string` holds the name of a module, which is refused rather than read.'''
+            encoding = string[3:] if string.startswith('__Z') else string[2:]
+            encoding, _, _ = encoding.partition('.')
+            index, length = 2 if encoding[:1] == 'T' and encoding[1 : 2] in {'W', 'H'} else 0, len(encoding)
+
+            # the initializer of a module is named by the module alone.
+            if encoding[:2] == 'GI':
+                return True
+
+            # a "W" is only part of a source name, of the number of a template
+            # parameter or a substitution, or else the start of a module name.
+            while index < length:
+                character, scan = encoding[index], index + 1
+
+                # a number and that many characters of a name are skipped.
+                if character in cls.__numeric_characters:
+                    scan = index
+                    while scan < length and encoding[scan] in cls.__numeric_characters:
+                        scan += 1
+                    count = int(encoding[index : scan])
+                    text = encoding[scan : scan + count]
+                    scan = scan + count if 0 < count == len(text) and cls.__regex_module_text.match(text) else scan
+
+                # a template parameter or a substitution is closed by its "_".
+                elif character in {'S', 'T'}:
+                    while scan < length and encoding[scan] in cls.__itanium_characters:
+                        scan += 1
+                    scan = scan + 1 if encoding[scan : scan + 1] == '_' else index + 1
+
+                # a module name follows its "W" with a source name or a "P".
+                elif character == 'W' and (encoding[index + 1 : index + 2] in cls.__numeric_characters or encoding[index + 1 : index + 2] == 'P'):
+                    return True
+                index = scan
+            return False
+
         @classmethod
         def __itanium_entity_encoding(cls, string):
             '''Return the described-entity encoding from the specified Itanium-mangled `string`.'''
             encoding = string[3:] if string.startswith('__Z') else string[2:]
-            if encoding[:1] == 'T' and encoding[1 : 2] in {'V', 'T', 'I', 'S', 'C'}:
+
+            # a name that is attached to a module is refused, so it has none.
+            if cls.__module_attached(string):
+                return ''
+            elif encoding[:1] == 'T' and encoding[1 : 2] in {'V', 'T', 'I', 'S', 'C'}:
                 return encoding[2:]
             elif encoding[:2] in {'GV', 'GR'}:
                 return encoding[2:]
@@ -7721,8 +7787,12 @@ class mangled(object):
 
             # an unscoped name, possibly in "std", is an operator or a source
             # name, and it is skipped along with all of its template arguments.
-            elif character == 'S' or character in cls.__numeric_characters or encoding[index : index + 2] in cls.__operator_itanium:
+            elif character == 'S' or character in cls.__numeric_characters or cls.__skip_operator_name(encoding, index) > index:
                 return cls.__skip_encoding_name(encoding, index)
+
+            # an unnamed type is an unscoped name that is never a template.
+            elif encoding[index : index + 2] == 'Ut':
+                return cls.__skip_unnamed_type(encoding, index)
             return len(encoding)
 
         @classmethod
@@ -7839,8 +7909,8 @@ class mangled(object):
                     index += 2
                 elif character in {'C', 'D'} and encoding[index + 1 : index + 2] == 'I':
                     index += 2
-                elif encoding[index : index + 2] in cls.__operator_itanium:
-                    index += 2
+                elif cls.__skip_operator_name(encoding, index) > index:
+                    index = cls.__skip_operator_name(encoding, index)
                 else:
                     index += 1
                 continue
@@ -7848,13 +7918,17 @@ class mangled(object):
 
         @classmethod
         def __function_type(cls, branch):
-            '''Return the function type that the Itanium `branch` holds under any cv-qualifiers, or an empty tuple when it holds none.'''
+            '''Return the function type that the Itanium `branch` holds under any cv-qualifiers or vendor qualifiers, or an empty tuple when it holds none.'''
             kind, children = (branch.kind, branch.children) if branch else ('', ())
             if kind == 'function-type':
                 return branch
             elif kind == 'qualified-argument' and len(children) == 2:
                 qualifier, target = children
                 return cls.__function_type(target) if qualifier.value in cls.__declarator_cv_qualifiers else ()
+
+            # a vendor qualifier, such as a calling convention, keeps its type.
+            elif kind == 'vendor-type' and len(children) > 2:
+                return cls.__function_type(children[-1])
             return ()
 
         @classmethod
@@ -7869,9 +7943,6 @@ class mangled(object):
             elif kind == 'qualified-argument' and len(children) == 2:
                 qualifier, target = children
                 code = qualifier.value
-
-                # a pointer to a function is a function pointer, and any other
-                # code is a pointer, reference, or cv-qualifier of the type.
                 if code == 'P' and cls.__function_type(target):
                     function = cls.declarator(target)
                     return empty._replace(kind='function-pointer', convention=function.convention, target=function, result=function.result, parameters=function.parameters)
@@ -7883,18 +7954,12 @@ class mangled(object):
                     position = mangled._declarator_qualified(cls.declarator(target), [cls.__declarator_cv_qualifiers[code]])
                     return position._replace(branch=branch)
                 return empty._replace(kind='named')
-
-            # a pointer to a member is hosted by its class, and it points to a
-            # member function when its member type is itself a function type.
             elif kind == 'pointer-to-member' and len(children) == 3:
                 _, host, member = children
                 target, host = map(cls.declarator, [member, host])
                 if cls.__function_type(member):
                     return empty._replace(kind='function-pointer', convention=target.convention, target=target, host=host, result=target.result, parameters=target.parameters)
                 return empty._replace(kind='member-pointer', target=target, host=host)
-
-            # an array holds its element and the bound of every dimension, and
-            # an array that it directly holds is one more dimension of itself.
             elif kind == 'array-type' and len(children) == 2:
                 dimensions, node = [], branch
                 while node and node.kind == 'array-type' and len(node.children) == 2:
@@ -7903,18 +7968,12 @@ class mangled(object):
                     dimensions.append(int(bound) if bound.isdigit() else Ellipsis)
                     node = element
                 return empty._replace(kind='array', target=cls.declarator(node), dimensions=tuple(dimensions))
-
-            # a function type with an exception specification wraps the plain
-            # function type, which then carries the specification as its own.
             elif kind == 'function-type' and any(child.kind in cls.__declarator_specifications for child in children):
                 specifications = [cls.__declarator_specifications[child.kind] for child in children if child.kind in cls.__declarator_specifications]
                 functions = [child for child in children if child.kind == 'function-type']
                 [function] = functions if functions else [()]
                 position = cls.declarator(function) if function else empty._replace(kind='function')
                 return position._replace(branch=branch, qualifiers=tuple(itertools.chain(position.qualifiers, specifications)))
-
-            # a function type has its result, its parameters (none for a lone
-            # "v"), and a ref-qualifier as the only qualifier of its own.
             elif kind == 'function-type':
                 results = [inner for child in children if child.kind == 'result' for inner in child.children]
                 parameters = [inner for child in children if child.kind == 'parameter' for inner in child.children]
@@ -7923,33 +7982,26 @@ class mangled(object):
                 qualifiers = tuple(cls.__ref_qualifiers[child.value] for child in children if child.kind == 'ref-qualifier')
                 iterable = () if void else map(cls.declarator, parameters)
                 return empty._replace(kind='function', qualifiers=qualifiers, result=cls.declarator(result) if result else (), parameters=tuple(iterable))
-
-            # a numbered substitution, which ends with "_" unlike a standard
-            # abbreviation, refers to an earlier type that is not followed.
             elif kind == 'substitution-type' and len(children) < 2 and branch.value.endswith('_'):
                 return empty._replace(kind='back-reference')
-
-            # a template parameter also refers to a type that is not followed.
             elif kind == 'template-parameter-type' and len(children) < 2:
                 return empty._replace(kind='back-reference')
-
-            # the "z" builtin stands for the ellipsis of a function.
             elif kind == 'builtin' and branch.value == 'z':
                 return empty._replace(kind='ellipsis')
-
-            # the expansion of a pack has the structure of what it expands.
             elif kind == 'pack-expansion' and len(children) == 2:
                 _, pattern = children
                 return cls.declarator(pattern)._replace(branch=branch)
-
-            # a "std" type names the type that follows the prefix of it.
+            elif kind == 'declared-argument' and len(children) == 2:
+                _, argument = children
+                return cls.declarator(argument)._replace(branch=branch)
             elif kind == 'std-type' and len(children) == 2:
                 _, inner = children
                 return cls.declarator(inner)._replace(branch=branch)
-
-            # a vendor qualifier, named by its source name, qualifies its type.
-            elif kind == 'vendor-type' and len(children) == 3:
-                _, source, inner = children
+            elif kind == 'described-type' and len(children) == 1:
+                [inner] = children
+                return cls.declarator(inner)._replace(branch=branch)
+            elif kind == 'vendor-type' and len(children) > 2 and children[-1].kind != 'template-arguments':
+                source, inner = children[1], children[-1]
                 position = mangled._declarator_qualified(cls.declarator(inner), [source.value.lstrip(_string.digits)])
                 return position._replace(branch=branch)
 
@@ -8014,18 +8066,14 @@ class mangled(object):
                 value = 1 + int(encoding[entity + 2 : scan]), enclosing, leaf
                 return value, mangled.branch((prefix, prefix + scan + 1), 'local', value, ())
 
-            # when there is no discriminator, report the entity with no index.
-            elif encoding[entity : entity + 1] != '_':
-                value = 0, enclosing, leaf
-                return value, mangled.branch((prefix, prefix + entity), 'local', value, ())
+            # a discriminator below 10 is a single digit following an "_".
+            elif encoding[entity : entity + 1] == '_' and encoding[entity + 1 : entity + 2] in cls.__numeric_characters:
+                value = 1 + int(encoding[entity + 1]), enclosing, leaf
+                return value, mangled.branch((prefix, prefix + entity + 2), 'local', value, ())
 
-            # scan across the digits for the local-entity discriminator index.
-            scan = entity + 1
-            while scan < len(encoding) and encoding[scan] in cls.__numeric_characters:
-                scan += 1
-            digits = encoding[entity + 1 : scan]
-            value = (1 + int(digits) if digits else 0), enclosing, leaf
-            return value, mangled.branch((prefix, prefix + scan), 'local', value, ())
+            # when there is no discriminator, report the entity with no index.
+            value = 0, enclosing, leaf
+            return value, mangled.branch((prefix, prefix + entity), 'local', value, ())
 
         @classmethod
         def local(cls, string):
@@ -8077,8 +8125,9 @@ class mangled(object):
             if not encoding:
                 return []
 
-            # a reference temporary is followed by its sequence id, not types.
-            elif special == 'GR':
+            # a reference temporary is followed by its sequence id, and a
+            # construction vtable by an offset and a base, which are not types.
+            elif special in {'GR', 'TC'}:
                 return []
 
             # the name extent ends where the signature argument types begin.
@@ -8165,6 +8214,11 @@ class mangled(object):
             references, children = [], branch.children if branch else []
             for argument, child in enumerate(children or []):
                 inner = child.children[0] if getattr(child, 'children', []) else child
+
+                # the declaration of a template parameter is not referenced, so
+                # only the argument that follows the declaration is referenced.
+                if inner.kind == 'declared-argument' and len(inner.children) == 2:
+                    _, inner = inner.children
                 record = cls.__integer_reference(stripped, inner, tuple([argument]))
 
                 # an integer literal is referenced with its value, while any
@@ -8274,9 +8328,10 @@ class mangled(object):
             else:
                 encoding = remaining[1:] if remaining[:1] == 'L' else remaining
 
-            # anything left after the name marks a function, otherwise data.
+            # anything after the name, but before a suffix, marks a function.
             index = cls.__skip_encoding_name(encoding, 0)
-            if encoding[index:].strip('E'):
+            rest, _, _ = encoding[index:].partition('.')
+            if rest.strip('E'):
                 return 'itanium', idaapi.FF_CODE, 'function'
             return 'itanium', idaapi.FF_DATA, 'data'
 
@@ -8295,8 +8350,8 @@ class mangled(object):
             encoding = string[3:] if string.startswith('__Z') else string[2:]
             if encoding[:2] in {'GV', 'GR'}:
                 return ''
-
-            # a transactional clone is followed by the encoding that it clones.
+            elif cls.__module_attached(string):
+                return ''
             elif encoding[:3] in {'GTt', 'GTn'}:
                 encoding = encoding[3:]
 
@@ -8335,7 +8390,9 @@ class mangled(object):
         def __itanium_template_extent(cls, encoding):
             '''Return a 2-tuple containing the segment for the template-arguments from the specified Itanium-mangled name `encoding`.'''
             index, terminal_only = (1, False) if encoding.startswith('N') else (0, True)
-            while encoding[index : index + 1] in {'r', 'V', 'K', 'R', 'O'}:
+
+            # a nested name skips the member qualifiers before its components.
+            while encoding[index : index + 1] in cls.__nested_name_qualifiers:
                 index += 1
 
             # skip the "std" abbreviation that leads a nested or unscoped name.
@@ -8354,19 +8411,21 @@ class mangled(object):
                     if terminal_only:
                         break
                     continue
-
-                # an operator name is a two-char code with optional abi tags.
-                elif encoding[index : index + 2] in cls.__operator_itanium:
-                    following = cls.__skip_abi_tags(encoding, index + 2)
+                elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                    following = cls.__skip_unnamed_type(encoding, index)
+                elif encoding[index : index + 2] == 'cv':
+                    following = cls.__skip_conversion(encoding, index)
+                elif cls.__skip_operator_name(encoding, index) > index:
+                    following = cls.__skip_abi_tags(encoding, cls.__skip_operator_name(encoding, index))
                 elif character in {'C', 'D'} and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                     following = index + 2
-                elif character in {'C', 'D'} and encoding[index + 1 : index + 2] == 'I':
+                elif character == 'C' and encoding[index + 1 : index + 2] == 'I':
+                    following = cls.__skip_encoding_name(encoding, index + 3)
+                elif character == 'D' and encoding[index + 1 : index + 2] == 'I':
                     following = index + 2
                 elif character == 'I':
                     index, extent = cls.__skip_template_group(encoding, index), ()
                     continue
-
-                # an unrecognized component advances a single character.
                 else:
                     index, extent = index + 1, ()
                     if terminal_only:
@@ -8420,7 +8479,7 @@ class mangled(object):
             # if the name is nested, then skip any qualifiers it may have.
             is_nested = True if encoding.startswith('N') else False
             nested = encoding[1:] if is_nested else ''
-            while nested[:1] in {'r', 'V', 'K', 'R', 'O'}:
+            while nested[:1] in cls.__nested_name_qualifiers:
                 nested = nested[1:]
             encoding = nested if is_nested else encoding
 
@@ -8456,6 +8515,11 @@ class mangled(object):
                     if is_nested:
                         continue
                     break
+                elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                    index = cls.__skip_unnamed_type(encoding, index)
+                    if is_nested:
+                        continue
+                    break
                 elif character == 'C' and index + 1 < length and encoding[index + 1] in cls.__numeric_characters:
                     return 'constructor', 'constructor', encoding, index
                 elif character == 'C' and index + 1 < length and encoding[index + 1] == 'I':
@@ -8470,7 +8534,7 @@ class mangled(object):
 
                     # skip the abi-tags after the operator, since a template
                     # introducer that follows them makes a template-operator.
-                    following = cls.__skip_abi_tags(encoding, index + 2)
+                    following = cls.__skip_abi_tags(encoding, cls.__skip_operator_name(encoding, index))
                     if encoding[following : following + 1] == 'I':
                         return 'template-operator', operator, encoding, index
                     return 'operator', operator, encoding, index
@@ -8557,8 +8621,15 @@ class mangled(object):
             # walk past each argument until the group terminator.
             index += 1
             while index < length and encoding[index] != 'E':
+
+                # a requires-clause is an expression that the "E" also closes.
+                if encoding[index] == 'Q':
+                    return cls.__skip_enclosed_expression(encoding, index + 1)
+
+                # otherwise each argument of the group is skipped in turn.
                 skip = cls.__skip_argument(encoding, index)
                 index = index + 1 if skip <= index else skip
+                continue
             return index + 1 if index < length else index
 
         @classmethod
@@ -8571,10 +8642,243 @@ class mangled(object):
             return index + 1 if index < length else index
 
         @classmethod
+        def __skip_enclosed_expression(cls, encoding, index):
+            '''Skip the expression in the specified `encoding` from the given `index` up to and including the "E" that closes it.'''
+            point = cls.__skip_expression(encoding, index)
+
+            # an expression of a known form is followed by its terminator.
+            if point > index and encoding[point : point + 1] == 'E':
+                return point + 1
+
+            # an expression of an unknown form is skipped up to the next "E".
+            return cls.__skip_to_expression_sentinel(encoding, index)
+
+        @classmethod
+        def __skip_expression(cls, encoding, index):
+            '''Skip the expression in the specified `encoding` from the given `index`, or return -1 when its form is not one that is known.'''
+            character, code = encoding[index : index + 1], encoding[index : index + 2]
+
+            # a literal is skipped like an argument, and a template parameter
+            # or a parameter of the function is a reference closed by an "_".
+            if character == 'L':
+                return cls.__skip_argument(encoding, index)
+            elif character == 'T':
+                return cls.__skip_template_parameter(encoding, index)
+            elif code == 'fp' and encoding[index + 2 : index + 3] == 'T':
+                return index + 3
+            elif code == 'fp' or code == 'fL' and encoding[index + 2 : index + 3] in cls.__numeric_characters:
+                point = encoding.find('_', index + 2)
+                return point + 1 if point > index else -1
+            elif code in {'fl', 'fr'}:
+                return cls.__skip_expressions(encoding, index + 4, 1)
+            elif code in {'fL', 'fR'}:
+                return cls.__skip_expressions(encoding, index + 4, 2)
+            elif code in {'pp', 'mm'} and encoding[index + 2 : index + 3] == '_':
+                return cls.__skip_expressions(encoding, index + 3, 1)
+            elif code in cls.__expression_arity:
+                return cls.__skip_expressions(encoding, index + 2, cls.__expression_arity[code])
+            elif code in {'st', 'at', 'ti'}:
+                return cls.__skip_argument(encoding, index + 2)
+            elif code in cls.__expression_casts:
+                point = cls.__skip_argument(encoding, index + 2)
+                if code == 'cv' and encoding[point : point + 1] == '_':
+                    return cls.__skip_expression_list(encoding, point + 1)
+                return cls.__skip_expressions(encoding, point, 1)
+            elif code in {'cl', 'il'}:
+                return cls.__skip_expression_list(encoding, index + 2)
+            elif code == 'tl':
+                return cls.__skip_expression_list(encoding, cls.__skip_argument(encoding, index + 2))
+            elif code in {'nw', 'na'}:
+                return cls.__skip_new_expression(encoding, index + 2)
+            elif code == 'so':
+                return cls.__skip_subobject(encoding, index + 2)
+            elif code == 'sP':
+                point = cls.__skip_to_expression_sentinel(encoding, index + 2)
+                return point if encoding[point - 1 : point] == 'E' else -1
+            elif code == 'cp':
+                return cls.__skip_expression_list(encoding, index + 2)
+            elif code == 'di':
+                return cls.__skip_expressions(encoding, cls.__skip_source_name(encoding, index + 2), 1)
+            elif code == 'mc':
+                point = cls.__skip_expression(encoding, cls.__skip_argument(encoding, index + 2))
+                point += 1 if point >= 0 and encoding[point : point + 1] == 'n' else 0
+                while 0 <= point < len(encoding) and encoding[point] in cls.__numeric_characters:
+                    point += 1
+                return point + 1 if point >= 0 and encoding[point : point + 1] == 'E' else -1
+            elif code == 'rq':
+                return cls.__skip_requirements(encoding, index + 2)
+            elif code == 'rQ':
+                point = index + 2
+                while 0 <= point < len(encoding) and encoding[point] != '_':
+                    skip = cls.__skip_argument(encoding, point)
+                    point = skip if skip > point else -1
+                return cls.__skip_requirements(encoding, point + 1) if point >= 0 else -1
+            elif character == 'u':
+                point = cls.__skip_to_expression_sentinel(encoding, cls.__skip_source_name(encoding, index + 1))
+                return point if encoding[point - 1 : point] == 'E' else -1
+            elif code in {'dt', 'pt'}:
+                point = cls.__skip_expression(encoding, index + 2)
+                return cls.__skip_unresolved_name(encoding, point) if point > index else -1
+            elif code == 'tr':
+                return index + 2
+            elif code == 'sr':
+                return cls.__skip_unresolved_scope(encoding, index + 2)
+            elif character in cls.__numeric_characters or code in {'on', 'dn'}:
+                return cls.__skip_unresolved_name(encoding, index)
+            return -1
+
+        @classmethod
+        def __skip_requirements(cls, encoding, index):
+            '''Skip the requirements of a "requires" expression in the specified `encoding` from the given `index` up to and including the "E" that closes them, or return -1 when one of them cannot be skipped.'''
+            length = len(encoding)
+
+            # each requirement is skipped until the "E" or an unknown one.
+            while 0 <= index < length and encoding[index] != 'E':
+                character = encoding[index]
+
+                # an expression may have "N" and then "R" with a concept name.
+                if character == 'X':
+                    index = cls.__skip_expression(encoding, index + 1)
+                    index += 1 if index >= 0 and encoding[index : index + 1] == 'N' else 0
+                    index = cls.__skip_encoding_name(encoding, index + 1) if index >= 0 and encoding[index : index + 1] == 'R' else index
+
+                # a type requirement is a type; a nested one is an expression.
+                elif character == 'T':
+                    index = cls.__skip_argument(encoding, index + 1)
+                elif character == 'Q':
+                    index = cls.__skip_expression(encoding, index + 1)
+
+                # anything else is not a requirement.
+                else:
+                    return -1
+                continue
+            return index + 1 if 0 <= index < length else -1
+
+        @classmethod
+        def __skip_expressions(cls, encoding, index, count):
+            '''Skip the given `count` of expressions in the specified `encoding` from the given `index`, or return -1 when one of them cannot be skipped.'''
+            for _ in range(count):
+                index = cls.__skip_expression(encoding, index) if index >= 0 else -1
+            return index
+
+        @classmethod
+        def __skip_expression_list(cls, encoding, index):
+            '''Skip the expressions in the specified `encoding` from the given `index` up to and including the "E" that closes them, or return -1 when one of them cannot be skipped.'''
+            length = len(encoding)
+            while 0 <= index < length and encoding[index] != 'E':
+                index = cls.__skip_expression(encoding, index)
+            return index + 1 if 0 <= index < length else -1
+
+        @classmethod
+        def __skip_new_expression(cls, encoding, index):
+            '''Skip the placements, the type, and the initializer of a "new" expression in the specified `encoding` from the given `index`, or return -1 when they cannot be skipped.'''
+            length = len(encoding)
+
+            # the placements are expressions that are listed up to the "_".
+            while 0 <= index < length and encoding[index] != '_':
+                index = cls.__skip_expression(encoding, index)
+
+            # a missing "_" means that one of the placements was not skipped.
+            if not 0 <= index < length:
+                return -1
+
+            # the type follows the "_", and is followed by its initializer.
+            point = cls.__skip_argument(encoding, index + 1)
+
+            # an initializer that "pi" begins lists its operands up to an "E".
+            if encoding[point : point + 2] == 'pi':
+                return cls.__skip_expression_list(encoding, point + 2)
+            return point + 1 if encoding[point : point + 1] == 'E' else -1
+
+        @classmethod
+        def __skip_subobject(cls, encoding, index):
+            '''Skip the type, the operand, the offset, and the selectors of a subobject expression in the specified `encoding` from the given `index`, or return -1 when they cannot be skipped.'''
+            length = len(encoding)
+            point = cls.__skip_expressions(encoding, cls.__skip_argument(encoding, index), 1)
+
+            # a subobject without its operand cannot be skipped any further.
+            if point < 0:
+                return -1
+
+            # the offset may be negative, and each selector follows an "_".
+            while point < length and (encoding[point] in cls.__numeric_characters or encoding[point] in {'n', '_'}):
+                point += 1
+
+            # a subobject that is one past the end is marked before the "E".
+            point = point + 1 if encoding[point : point + 1] == 'p' else point
+            return point + 1 if encoding[point : point + 1] == 'E' else -1
+
+        @classmethod
+        def __skip_unresolved_name(cls, encoding, index):
+            '''Skip the unresolved name and its template arguments in the specified `encoding` from the given `index`, or return -1 when it is not a name.'''
+            character, code = encoding[index : index + 1], encoding[index : index + 2]
+
+            # a simple name is a source name with its optional arguments.
+            if character in cls.__numeric_characters:
+                point = cls.__skip_source_name(encoding, index)
+
+            # a destructor names a source name or a type after its "dn".
+            elif code == 'dn':
+                return cls.__skip_argument(encoding, index + 2)
+
+            # an operator name is introduced by "on" and is a code, a
+            # conversion to a type, or a literal operator named by its suffix.
+            elif code == 'on' and encoding[index + 2 : index + 4] == 'cv':
+                point = cls.__skip_argument(encoding, index + 4)
+            elif code == 'on' and encoding[index + 2 : index + 4] == 'li':
+                point = cls.__skip_source_name(encoding, index + 4)
+            elif code == 'on':
+                point = cls.__skip_abi_tags(encoding, index + 4)
+            else:
+                return -1
+            return cls.__skip_template_group(encoding, point)
+
+        @classmethod
+        def __skip_unresolved_scope(cls, encoding, index):
+            '''Skip the scope of an unresolved name and then the name in the specified `encoding` from the given `index`, or return -1 when it cannot be skipped.'''
+            length, character = len(encoding), encoding[index : index + 1]
+
+            # an "N" or anything that is not a name begins with a type.
+            if character == 'N':
+                point = cls.__skip_argument(encoding, index + 1)
+            elif character not in cls.__numeric_characters:
+                point = cls.__skip_argument(encoding, index)
+            else:
+                point = index
+
+            # an "N" or a name begins the list of names that "E" closes.
+            qualified, names = character == 'N' or character in cls.__numeric_characters, []
+
+            # the start of each name is kept for the forms that lack the "E".
+            while qualified and index <= point < length and encoding[point] != 'E':
+                names.append(point)
+                point = cls.__skip_unresolved_name(encoding, point)
+
+            # the list is closed when its names are followed by an "E".
+            closed = qualified and index < point < length and encoding[point] == 'E'
+
+            # gcc writes a type and then the name without an "E", so the list
+            # is left unclosed, or it is closed after a plain second name.
+            if character in cls.__numeric_characters and len(names) > 1 and not closed:
+                return cls.__skip_unresolved_name(encoding, names[1])
+            elif character in cls.__numeric_characters and len(names) == 2 and cls.__skip_source_name(encoding, names[1]) == point:
+                return point
+
+            # otherwise the qualified name follows the "E" of its scope.
+            elif closed:
+                return cls.__skip_unresolved_name(encoding, point + 1)
+            elif qualified:
+                return -1
+            return cls.__skip_unresolved_name(encoding, point)
+
+        @classmethod
         def __skip_nested(cls, encoding, index):
             '''Skip the nested name in the specified `encoding` from the given `index`.'''
+
+            # the qualifiers of a member function (and the "H" of an explicit
+            # object parameter) come before the first component of the name.
             length, index = len(encoding), index + 1
-            while index < length and encoding[index] in {'r', 'V', 'K', 'R', 'O'}:
+            while index < length and encoding[index] in cls.__nested_name_qualifiers:
                 index += 1
 
             # walk past each component of the nested-name until its terminator.
@@ -8590,12 +8894,18 @@ class mangled(object):
                     index = cls.__skip_template_group(encoding, index)
                 elif character == 'U' and encoding[index + 1 : index + 2] == 'l':
                     index = cls.__skip_closure(encoding, index)
-                elif character == 'C' and encoding[index + 1 : index + 2] and encoding[index + 1] in ({'I'} | cls.__numeric_characters):
+                elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                    index = cls.__skip_unnamed_type(encoding, index)
+                elif character == 'C' and encoding[index + 1 : index + 2] == 'I':
+                    index = cls.__skip_encoding_name(encoding, index + 3)
+                elif character == 'C' and encoding[index + 1 : index + 2] and encoding[index + 1] in cls.__numeric_characters:
                     index += 2
                 elif character == 'D' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                     index += 2
-                elif encoding[index : index + 2] in cls.__operator_itanium:
-                    index += 2
+                elif encoding[index : index + 2] == 'cv':
+                    index = cls.__skip_conversion(encoding, index)
+                elif cls.__skip_operator_name(encoding, index) > index:
+                    index = cls.__skip_operator_name(encoding, index)
                 else:
                     index += 1
                 continue
@@ -8609,8 +8919,15 @@ class mangled(object):
                 mangled.branch((start, start + 2), 'lambda', encoding[start : start + 2], ()),
             ]
 
-            # then each parameter type up to the closure terminator.
+            # the declarations of the template parameters of a generic lambda
+            # come first, and they are not the types of any of its parameters.
             cursor = start + 2
+            while cursor < stop and encoding[cursor] == 'T' and encoding[cursor + 1 : cursor + 2] in cls.__template_parameter_declarations:
+                following = cls.__skip_parameter_declaration(encoding, cursor)
+                children.append(cls.__parameter_declaration_branch(encoding, (cursor, following)))
+                cursor = following if following > cursor else stop
+
+            # then each parameter type up to the closure terminator.
             while cursor < stop:
                 following, parameter = cls._skip_argument_(encoding, cursor)
                 if parameter and cursor < following:
@@ -8622,6 +8939,29 @@ class mangled(object):
             # now return the branch for the closure-type.
             value, nodes = encoding[start : stop], tuple(children)
             return mangled.branch((start, stop), 'closure-type', value, nodes)
+
+        @classmethod
+        def __skip_unnamed_type(cls, encoding, index):
+            '''Skip the unnamed type ("Ut", its number, and "_") in the specified `encoding` from the given `index`.'''
+            length, index = len(encoding), index + 2
+            while index < length and encoding[index] in cls.__numeric_characters:
+                index += 1
+            return index + 1 if encoding[index : index + 1] == '_' else index
+
+        @classmethod
+        def __skip_operator_name(cls, encoding, index):
+            '''Skip the operator name in the specified `encoding` from the given `index`.'''
+            code = encoding[index : index + 2]
+
+            # a literal operator, or the operator of a vendor that is numbered
+            # by its arity, is followed by the name that it is spelled with.
+            if code == 'li':
+                return cls.__skip_source_name(encoding, index + 2)
+            elif code[:1] == 'v' and code[1:] in cls.__numeric_characters:
+                return cls.__skip_source_name(encoding, index + 2)
+            elif code in cls.__operator_itanium:
+                return index + 2
+            return index
 
         @classmethod
         def __skip_closure(cls, encoding, index):
@@ -8685,13 +9025,34 @@ class mangled(object):
                 value = encoding[start : stop]
                 return mangled.branch((start, stop), 'local-name', value, ())
 
-            # the enclosing scope sits between the "Z" and its "E".
+            # the enclosing scope sits between the "Z" and its "E", and it is
+            # an encoding whose name may follow an "L" and precede a signature.
             left, right = start + 1, boundary - 1
-            enclosing = encoding[left : right]
-            entity = encoding[boundary : stop]
+            point = left + 1 if encoding[left : left + 1] == 'L' else left
+            name = cls._skip_encoding_name_(encoding, point)
+            _, cursor = name.range if name else (right, right)
+            scope = [name] if name else []
+
+            # each type of the signature is decomposed up to the scope's "E".
+            while left < cursor < right:
+                following, argument = cls._skip_argument_(encoding, cursor)
+                scope.append(argument)
+                cursor = following if argument and following > cursor else right + 1
+            scope = scope if cursor == right else []
+
+            # the entity is a string literal, or a name that may follow the "d"
+            # of a default argument and that may precede its own discriminator.
+            point = boundary
+            if encoding[point : point + 1] == 'd' and encoding[point + 1 : point + 2] in cls.__numeric_characters | {'_'}:
+                point = encoding.find('_', point) + 1
+            entity = cls._skip_encoding_name_(encoding, point) if encoding[point : point + 1] != 's' else ()
+            _, last = entity.range if entity else (stop, stop)
+            discriminator = encoding[last : stop]
+            valid = discriminator == '' or discriminator[:1] == '_' and discriminator[1:2] in cls.__numeric_characters or discriminator[:2] == '__'
+
             children = [
-                mangled.branch((left, right), 'enclosing', enclosing, ()),
-                mangled.branch((boundary, stop), 'entity', entity, ()),
+                mangled.branch((left, right), 'enclosing', encoding[left : right], tuple(scope)),
+                mangled.branch((boundary, stop), 'entity', encoding[boundary : stop], tuple([entity] if entity and valid else [])),
             ]
             value = encoding[start : stop]
             return mangled.branch((start, stop), 'local-name', value, tuple(children))
@@ -8743,36 +9104,39 @@ class mangled(object):
             length, index = len(encoding), cls.__skip_local_scope(encoding, index)
             if encoding[index : index + 1] == 's':
                 index = index + 1
+
+            # a default argument ("d", its number, and "_") holds the entity
+            # declared within it, which is never followed by a discriminator.
+            elif encoding[index : index + 1] == 'd' and encoding[index + 1 : index + 2] in cls.__numeric_characters | {'_'}:
+                index += 1
+                while index < length and encoding[index] in cls.__numeric_characters:
+                    index += 1
+                return cls.__skip_argument(encoding, index + 1) if encoding[index : index + 1] == '_' else index
             else:
                 index = cls.__skip_argument(encoding, index)
 
-            # if there's a discriminator of multiple digits, then the format is
-            # a double-underscore, some digits, and then an underscore. So, we
-            # start by scanning digits from the dunderscore.
-            scan = index + 2 if encoding[index : index + 2] == '__' else length
-            while scan < length and encoding[scan] in cls.__numeric_characters:
-                scan += 1
+            # a discriminator below 10 is a single digit following an "_".
+            if encoding[index : index + 1] == '_' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
+                return index + 2
 
-            # after scanning the digits, we check if it terminated at an "_".
-            if index + 2 < scan < length and encoding[scan] == '_':
-                return scan + 1
-
-            # if we do not have a discriminator, then we're done.
-            elif encoding[index : index + 1] != '_':
+            # any other discriminator is a number between "__" and "_", and a
+            # local name without one ends where its discriminator would start.
+            elif encoding[index : index + 2] != '__':
                 return index
 
-            # otherwise, we need to skip past the numeric discriminator.
-            index += 1
-            while index < length and encoding[index] in cls.__numeric_characters:
-                index += 1
-            return index
+            # a discriminator of 10 or more must be terminated by an "_".
+            scan = index + 2
+            while scan < length and encoding[scan] in cls.__numeric_characters:
+                scan += 1
+            return scan + 1 if scan > index + 2 and encoding[scan : scan + 1] == '_' else index
 
         @classmethod
         def __skip_array_dimension(cls, encoding, index):
             '''Skip the dimension of an array type in the specified `encoding` from the given `index`, and return the index of the separator that ends it.'''
             length = len(encoding)
-            if encoding[index : index + 1] in {'T', 'L'}:
-                index = cls.__skip_argument(encoding, index)
+            if encoding[index : index + 1] not in cls.__numeric_characters and encoding[index : index + 1] != '_':
+                point = cls.__skip_expression(encoding, index)
+                index = point if point > index else cls.__skip_argument(encoding, index)
             while index < length and encoding[index] != '_':
                 index += 1
             return index
@@ -8782,10 +9146,13 @@ class mangled(object):
             '''Skip the template-argument in the specified `encoding` from the given `index`.'''
             length, character = len(encoding), encoding[index : index + 1]
 
-            # an exhausted or terminated encoding has no argument to skip.
+            # an exhausted or terminated encoding has no argument to skip, and
+            # neither has a vendor suffix, which follows a "." after the name.
             if character == '':
                 return index
             elif character == 'E':
+                return index
+            elif character == '.':
                 return index
             elif character in {'P', 'R', 'O', 'K', 'V', 'r', 'C', 'G'}:
                 return cls.__skip_argument(encoding, index + 1)
@@ -8801,6 +9168,10 @@ class mangled(object):
                 return cls.__skip_local_name(encoding, index)
             elif character == 'U' and encoding[index + 1 : index + 2] == 'l':
                 return cls.__skip_closure(encoding, index)
+            elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                return cls.__skip_unnamed_type(encoding, index)
+            elif character == 'T' and encoding[index + 1 : index + 2] in cls.__template_parameter_declarations:
+                return cls.__skip_argument(encoding, cls.__skip_parameter_declaration(encoding, index))
             elif character == 'T':
                 return cls.__skip_template_group(encoding, cls.__skip_template_parameter(encoding, index))
             elif character == 'L':
@@ -8820,7 +9191,7 @@ class mangled(object):
                     index += 1
                 return index + 1 if index < length else index
             elif character == 'X':
-                return cls.__skip_to_expression_sentinel(encoding, index + 1)
+                return cls.__skip_enclosed_expression(encoding, index + 1)
             elif character == 'J':
                 return cls.__skip_to_expression_sentinel(encoding, index + 1)
             elif character == 'F':
@@ -8833,11 +9204,13 @@ class mangled(object):
             elif character == 'M':
                 return cls.__skip_argument(encoding, cls.__skip_argument(encoding, index + 1))
             elif character == 'U':
-                return cls.__skip_argument(encoding, cls.__skip_source_name(encoding, index + 1))
+                return cls.__skip_argument(encoding, cls.__skip_template_group(encoding, cls.__skip_source_name(encoding, index + 1)))
+            elif character == 'u':
+                return cls.__skip_template_group(encoding, cls.__skip_source_name(encoding, index + 1))
             elif character == 'D' and encoding[index + 1 : index + 2] == 'p':
                 return cls.__skip_argument(encoding, index + 2)
             elif character == 'D' and encoding[index + 1 : index + 2] in 'tT':
-                return cls.__skip_to_expression_sentinel(encoding, index + 2)
+                return cls.__skip_enclosed_expression(encoding, index + 2)
             elif character == 'D' and encoding[index + 1 : index + 2] == 'v':
                 index += 2
                 if encoding[index : index + 1] == '_':
@@ -8845,17 +9218,123 @@ class mangled(object):
                     index += 1 if encoding[index : index + 1] == '_' else 0
                     return cls.__skip_argument(encoding, index)
 
+                # a dimension that isn't a number is an expression before "_".
+                elif encoding[index : index + 1] not in cls.__numeric_characters:
+                    point = cls.__skip_expression(encoding, index)
+                    index = point if point > index else cls.__skip_argument(encoding, index)
+                    index += 1 if encoding[index : index + 1] == '_' else 0
+                    return cls.__skip_argument(encoding, index)
+
                 # skip the element count for the vector up to its separator.
                 while index < length and encoding[index] != '_':
                     index += 1
                 return cls.__skip_argument(encoding, index + 1)
-            elif character == 'D' and encoding[index + 1 : index + 2] == 'o':
+
+            # an extended floating-point type is a number and "_", "x", or "b",
+            # and a bit-precise integer is closed by an "_" after its width.
+            elif character == 'D' and encoding[index + 1 : index + 2] == 'F':
+                scan = index + 2
+
+                # the bits of a floating-point type are digits before a suffix.
+                while scan < length and encoding[scan] in cls.__numeric_characters:
+                    scan += 1
+                return scan + 1 if encoding[scan : scan + 1] in {'_', 'x', 'b'} else scan
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'B', 'U'}:
+                scan = index + 2
+
+                # the width is a number, or else an expression that we skip.
+                while scan < length and encoding[scan] in cls.__numeric_characters:
+                    scan += 1
+
+                # a width without any digits is an expression before the "_".
+                point = cls.__skip_expression(encoding, scan) if scan == index + 2 else scan
+                scan = point if point > index + 2 else cls.__skip_argument(encoding, scan)
+                return scan + 1 if encoding[scan : scan + 1] == '_' else scan
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'o', 'x'}:
                 return cls.__skip_argument(encoding, index + 2)
-            elif character == 'D' and encoding[index + 1 : index + 2] in {'O', 'w'}:
+            elif character == 'D' and encoding[index + 1 : index + 2] == 'O':
+                return cls.__skip_argument(encoding, cls.__skip_enclosed_expression(encoding, index + 2))
+            elif character == 'D' and encoding[index + 1 : index + 2] == 'w':
                 return cls.__skip_argument(encoding, cls.__skip_to_expression_sentinel(encoding, index + 2))
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'k', 'K'}:
+                return cls.__skip_encoding_name(encoding, index + 2)
             elif character == 'D':
                 return index + 2
             return index + 1
+
+        @classmethod
+        def __skip_parameter_declaration(cls, encoding, index):
+            '''Skip the declaration of a template parameter in the specified `encoding` from the given `index`.'''
+            code, length = encoding[index + 1 : index + 2], len(encoding)
+
+            # a type parameter is declared by its code alone.
+            if code == 'y':
+                return index + 2
+
+            # a non-type parameter has a type, a constrained one names a
+            # concept, and a pack wraps the declaration of a parameter.
+            elif code == 'n':
+                return cls.__skip_argument(encoding, index + 2)
+            elif code == 'k':
+                return cls.__skip_encoding_name(encoding, index + 2)
+            elif code == 'p':
+                return cls.__skip_parameter_declaration(encoding, index + 2)
+
+            # anything other than a template template parameter isn't skipped.
+            elif code != 't':
+                return index
+
+            # a template template parameter declares parameters after its code.
+            index += 2
+
+            # each declaration is skipped up to the terminator, unless it is a
+            # requires-clause that ends the list before that terminator.
+            while index < length and encoding[index] != 'E':
+
+                # a requires-clause is an expression closed by the terminator.
+                if encoding[index] == 'Q':
+                    return cls.__skip_to_expression_sentinel(encoding, index + 1)
+
+                # otherwise we skip each declaration that is in the list.
+                skip = cls.__skip_parameter_declaration(encoding, index)
+                index = index + 1 if skip <= index else skip
+                continue
+            return index + 1 if index < length else index
+
+        @classmethod
+        def __parameter_declaration_branch(cls, encoding, range=()):
+            '''Decompose the declaration of a template parameter at the given `range` of the specified Itanium-mangled `encoding` into what it declares.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(encoding))
+            code, children = encoding[start + 1 : start + 2], []
+
+            # a non-type parameter declares its type, and a constrained type
+            # parameter names the concept that is constraining the parameter.
+            if code == 'n':
+                _, inner = cls._skip_argument_(encoding, start + 2)
+                children.extend(filter(None, [inner]))
+            elif code == 'k':
+                children.extend(filter(None, [cls._skip_encoding_name_(encoding, start + 2)]))
+
+            # a pack wraps the declaration of the parameter that it expands.
+            elif code == 'p':
+                point = cls.__skip_parameter_declaration(encoding, start + 2)
+                children.append(cls.__parameter_declaration_branch(encoding, (start + 2, point)))
+
+            # a template template parameter declares its own parameters, which
+            # may be followed by a requires-clause that ends the declaration.
+            elif code == 't':
+                cursor = start + 2
+
+                # its declarations come before a requires-clause or the end.
+                while cursor < stop and encoding[cursor] == 'T' and encoding[cursor + 1 : cursor + 2] in cls.__template_parameter_declarations:
+                    point = cls.__skip_parameter_declaration(encoding, cursor)
+                    children.append(cls.__parameter_declaration_branch(encoding, (cursor, point)))
+                    cursor = point
+
+                # the requires-clause is kept whole with its own terminator.
+                if encoding[cursor : cursor + 1] == 'Q':
+                    children.append(mangled.branch((cursor, stop), 'requires-clause', encoding[cursor : stop], ()))
+            return mangled.branch((start, stop), 'template-parameter-declaration', encoding[start : stop], tuple(children))
 
         @classmethod
         def __skip_encoding_name(cls, encoding, index):
@@ -8879,16 +9358,36 @@ class mangled(object):
             elif character == 'C' and encoding[index + 1 : index + 2] and encoding[index + 1] in cls.__numeric_characters:
                 index += 2
             elif character == 'C' and encoding[index + 1 : index + 2] and encoding[index + 1] == 'I':
-                index += 2
+                index = cls.__skip_encoding_name(encoding, index + 3)
             elif character == 'D' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                 index += 2
-            elif encoding[index : index + 2] == 'li':
-                index = cls.__skip_source_name(encoding, index + 2)
-            elif encoding[index : index + 2] in cls.__operator_itanium:
-                index = cls.__skip_abi_tags(encoding, index + 2)
+            elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                index = cls.__skip_unnamed_type(encoding, index)
+
+            # a conversion is followed by the type that it converts to.
+            elif encoding[index : index + 2] == 'cv':
+                index = cls.__skip_conversion(encoding, index)
+            elif cls.__skip_operator_name(encoding, index) > index:
+                index = cls.__skip_abi_tags(encoding, cls.__skip_operator_name(encoding, index))
             else:
                 return index
             return cls.__skip_template_group(encoding, index)
+
+        @classmethod
+        def __skip_conversion(cls, encoding, index):
+            '''Skip the conversion operator and the type that it converts to in the specified `encoding` from the given `index`.'''
+
+            # the qualifiers of the type that the operator converts to come
+            # first, since a template parameter can be found underneath them.
+            point = index + 2
+            while encoding[point : point + 1] in cls.__argument_qualifier_prefixes:
+                point += 1
+
+            # a template parameter under any qualifiers is skipped without the
+            # arguments after it, since those are the conversion operator's.
+            if encoding[point : point + 1] == 'T':
+                return cls.__skip_template_parameter(encoding, point)
+            return cls.__skip_argument(encoding, index + 2)
 
         @classmethod
         def _skip_argument_(cls, encoding, index):
@@ -8898,6 +9397,11 @@ class mangled(object):
             if not character:
                 return index, ()
             elif character == 'E':
+                return index, ()
+
+            # a vendor suffix follows a "." after the encoding, so it is not a
+            # part of the encoding and has no argument for us to decompose.
+            elif character == '.':
                 return index, ()
 
             # a cv or ref qualifier prefixes the argument it nests under.
@@ -8973,8 +9477,9 @@ class mangled(object):
                 left = cls.__skip_substitution(encoding, index)
                 right = cls.__skip_template_group(encoding, left)
                 children = [
-                    mangled.branch((start, left), 'substitution', encoding[start : left], ()),
+                    mangled.branch((start, point), 'substitution', encoding[start : point], ()),
                 ]
+                children.extend([mangled.branch((point, left), 'abi-tags', encoding[point : left], ())] if left > point else [])
 
                 # nest the group when it spans the argument list exactly. if it
                 # doesn't or is missing, then keep the arguments verbatim.
@@ -9015,6 +9520,20 @@ class mangled(object):
                 node = cls.__closure_branch(encoding, (start, stop))
                 return stop, node
 
+            # an unnamed type is only its number, which has nothing inside.
+            elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                stop = cls.__skip_unnamed_type(encoding, index)
+                return stop, mangled.branch((start, stop), 'unnamed-type', encoding[start : stop], ())
+
+            # the declaration of a template parameter precedes the argument it
+            # is given, and the two of them are decomposed as one argument.
+            elif character == 'T' and encoding[index + 1 : index + 2] in cls.__template_parameter_declarations:
+                point = cls.__skip_parameter_declaration(encoding, index)
+                declaration = cls.__parameter_declaration_branch(encoding, (start, point))
+                stop, argument = cls._skip_argument_(encoding, point)
+                children = [declaration, argument] if argument else [declaration]
+                return stop, mangled.branch((start, stop), 'declared-argument', encoding[start : stop], tuple(children))
+
             # a template parameter can precede a template-argument group.
             elif character == 'T':
                 point = cls.__skip_template_parameter(encoding, index)
@@ -9043,7 +9562,11 @@ class mangled(object):
                 scan = cls.__skip_array_dimension(encoding, index + 1)
                 stop, element = cls._skip_argument_(encoding, scan + 1)
                 point = min(scan + 1, length)
-                prefix = mangled.branch((start, point), 'array-prefix', encoding[start : point], ())
+
+                # a dimension that is not a number is decomposed as an operand.
+                character = encoding[index + 1 : index + 2]
+                _, dimension = cls.__expression_branch(encoding, index + 1) if character not in cls.__numeric_characters and character != '_' else (index, ())
+                prefix = mangled.branch((start, point), 'array-prefix', encoding[start : point], tuple([dimension] if dimension else []))
                 children = [prefix, element] if element else [prefix]
                 return stop, mangled.branch((start, stop), 'array-type', encoding[start : stop], tuple(children))
 
@@ -9056,14 +9579,28 @@ class mangled(object):
                 children = itertools.chain([key], filter(None, branches))
                 return stop, mangled.branch((start, stop), 'pointer-to-member', encoding[start : stop], tuple(children))
 
-            # a vendor extended type is a vendor name followed by its type.
+            # a vendor builtin type is a source name with its optional
+            # arguments, which are decomposed like those of any named type.
+            elif character == 'u':
+                source = cls.__skip_source_name(encoding, index + 1)
+                stop = cls.__skip_template_group(encoding, source)
+                group = cls._skip_template_group_(encoding, source) if stop > source else ()
+                children = [mangled.branch((start + 1, source), 'source-name', encoding[start + 1 : source], ())]
+                children.extend(filter(None, [group]))
+                return stop, mangled.branch((start, stop), 'vendor-builtin', encoding[start : stop], tuple(children))
+
+            # a vendor extended type is a vendor name with optional arguments,
+            # which are decomposed, and then the type that it qualifies.
             elif character == 'U':
                 source = cls.__skip_source_name(encoding, index + 1)
-                stop, type_branch = cls._skip_argument_(encoding, source)
+                point = cls.__skip_template_group(encoding, source)
+                group = cls._skip_template_group_(encoding, source) if point > source else ()
+                stop, type_branch = cls._skip_argument_(encoding, point)
                 key = mangled.branch((start, start + 1), 'vendor-key', encoding[start : start + 1], ())
                 extent = start + 1, source
                 source_name = mangled.branch(extent, 'source-name', encoding[start + 1 : source], ())
-                children = [key, source_name, type_branch] if type_branch else [key, source_name]
+                children = [key, source_name]
+                children.extend(filter(None, [group, type_branch]))
                 return stop, mangled.branch((start, stop), 'vendor-type', encoding[start : stop], tuple(children))
 
             # a pack expansion prefixes the argument that it expands.
@@ -9073,13 +9610,42 @@ class mangled(object):
                 children = [prefix, inner] if inner else [prefix]
                 return stop, mangled.branch((start, stop), 'pack-expansion', encoding[start : stop], tuple(children))
 
-            # an exception specification prefixes the function it applies to.
-            elif character == 'D' and encoding[index + 1 : index + 2] in {'o', 'O', 'w'}:
+            # a vector type is its dimension and then the type of its element,
+            # and the dimension is a number or an expression closed by "_".
+            elif character == 'D' and encoding[index + 1 : index + 2] == 'v':
+                if encoding[index + 2 : index + 3] == '_':
+                    point, dimension = cls._skip_argument_(encoding, index + 3)
+                    children = [dimension] if dimension else []
+                elif encoding[index + 2 : index + 3] not in cls.__numeric_characters:
+                    point, dimension = cls.__expression_branch(encoding, index + 2)
+                    children = [dimension] if dimension else []
+                else:
+                    point, children = index + 2, []
+
+                # the dimension is closed by an "_" before the element type.
+                while point < length and encoding[point] != '_':
+                    point += 1
+                point = min(point + 1, length)
+                prefix = mangled.branch((start, point), 'vector-prefix', encoding[start : point], tuple(children))
+                stop, element = cls._skip_argument_(encoding, point)
+                children = [prefix, element] if element else [prefix]
+                return stop, mangled.branch((start, stop), 'vector-type', encoding[start : stop], tuple(children))
+
+            # an exception specification, or the "Dx" of a transaction-safe
+            # type, is a prefix of the function type that it applies to.
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'o', 'O', 'w', 'x'}:
                 marker, thrown, cursor = encoding[index + 1], [], index + 2
 
-                # only a computed noexcept or a dynamic exception specification
-                # encloses an expression or type list closed by its terminator.
-                if marker in {'O', 'w'}:
+                # a computed noexcept encloses an expression, which is its
+                # operand only when that is a literal or a template parameter.
+                if marker == 'O':
+                    cursor = cls.__skip_enclosed_expression(encoding, index + 2)
+                    point, child = cls.__expression_branch(encoding, index + 2)
+                    expression = mangled.branch((index + 2, cursor - 1), 'expression', encoding[index + 2 : cursor - 1], ())
+                    thrown.append(child if child and point + 1 == cursor else expression)
+
+                # a dynamic exception specification encloses a list of types.
+                elif marker == 'w':
                     while cursor < length and encoding[cursor] != 'E':
                         point, child = cls._skip_argument_(encoding, cursor)
                         cursor = cursor + 1 if point <= cursor else point
@@ -9094,6 +9660,8 @@ class mangled(object):
                     kind = 'noexcept'
                 elif marker == 'O':
                     kind = 'computed-noexcept'
+                elif marker == 'x':
+                    kind = 'transaction-safe'
                 else:
                     kind = 'exception-spec'
 
@@ -9150,6 +9718,37 @@ class mangled(object):
                 stop = cls.__skip_argument(encoding, index)
                 return stop, cls.__function_type_branch(encoding, (start, stop))
 
+            # a bit-precise integer whose width is not a number has an
+            # expression for its width, which is decomposed as an operand.
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'B', 'U'} and encoding[index + 2 : index + 3] not in cls.__numeric_characters:
+                stop = cls.__skip_argument(encoding, index)
+                _, width = cls.__expression_branch(encoding, index + 2)
+                children = [width] if width else []
+                return stop, mangled.branch((start, stop), 'builtin2', encoding[start : stop], tuple(children))
+
+            # a constrained placeholder holds the name of its concept, which is
+            # decomposed as a name and not as the type that a name could be.
+            elif character == 'D' and encoding[index + 1 : index + 2] in {'k', 'K'}:
+                name = cls._skip_encoding_name_(encoding, index + 2)
+                _, stop = name.range if name else (index, index + 2)
+                children = [name] if name else []
+                return stop, mangled.branch((start, stop), 'constrained-placeholder', encoding[start : stop], tuple(children))
+
+            # an expression keeps the pieces that it is rebuilt from, and so
+            # does a "decltype", which is a type that holds an expression.
+            elif character == 'X' or character == 'D' and encoding[index + 1 : index + 2] in {'t', 'T'}:
+                pieces, offset = [], 1 if character == 'X' else 2
+                point = cls.__expression_pieces(encoding, index + offset, pieces)
+                stop = cls.__skip_argument(encoding, index)
+                kind = 'expression' if character == 'X' else 'decltype'
+
+                # an expression of an unknown form is kept as a leaf instead.
+                if index + offset < point and point + 1 == stop and encoding[point : point + 1] == 'E':
+                    expression = mangled.branch((index + offset, point), 'expression', encoding[index + offset : point], tuple(pieces))
+                    children = pieces if character == 'X' else [expression]
+                    return stop, mangled.branch((start, stop), kind, encoding[start : stop], tuple(children))
+                return stop, mangled.branch((start, stop), kind, encoding[start : stop], ()) if stop > index else nullbranch
+
             # the remaining forms are faithful leaves from the argument walker.
             stop = cls.__skip_argument(encoding, index)
             if stop <= index:
@@ -9160,8 +9759,6 @@ class mangled(object):
                 kind = 'expression'
             elif character == 'D' and encoding[index + 1 : index + 2] in 'tT':
                 kind = 'decltype'
-            elif character == 'D' and encoding[index + 1 : index + 2] == 'v':
-                kind = 'vector-type'
             elif character == 'D':
                 kind = 'builtin2'
 
@@ -9171,6 +9768,277 @@ class mangled(object):
 
             # report the labeled leaf spanning the whole argument.
             return stop, mangled.branch((start, stop), kind, encoding[start : stop], ())
+
+        @classmethod
+        def __expression_branch(cls, encoding, index):
+            '''Decompose the expression in the specified Itanium-mangled `encoding` at the given `index` into an operand, or into the pieces that it is rebuilt from when it is not a literal or a template parameter.'''
+            point, operand = cls._skip_argument_(encoding, index)
+            pieces = []
+            stop = cls.__expression_pieces(encoding, index, pieces)
+
+            # a literal or a template parameter is decomposed as an operand,
+            # and any other expression of a known form keeps all its pieces.
+            if operand and stop == point and encoding[index : index + 1] in {'L', 'T'}:
+                return point, operand
+            elif stop > index:
+                return stop, mangled.branch((index, stop), 'expression', encoding[index : stop], tuple(pieces))
+            return point, operand
+
+        @classmethod
+        def __expression_pieces(cls, encoding, index, pieces):
+            '''Skip the expression in the specified Itanium-mangled `encoding` at the given `index`, appending to `pieces` the branch of each type, operand, and name that it is rebuilt from, and return where it stops or -1 when its form is not one that is known.'''
+            character, code, length = encoding[index : index + 1], encoding[index : index + 2], len(encoding)
+
+            # a literal is decomposed like an argument, and so is the name of
+            # an external entity or the closure type of a lambda inside it.
+            if character == 'L':
+                return cls.__expression_type(encoding, index, pieces)
+            elif character == 'T':
+                stop = cls.__skip_template_parameter(encoding, index)
+                pieces.append(mangled.branch((index, stop), 'template-parameter', encoding[index : stop], ()))
+                return stop
+            elif code == 'fp' or code == 'fL' and encoding[index + 2 : index + 3] in cls.__numeric_characters:
+                stop = cls.__skip_expression(encoding, index)
+                pieces.extend([mangled.branch((index, stop), 'function-parameter', encoding[index : stop], ())] if stop > index else [])
+                return stop
+            elif code in {'fl', 'fr'}:
+                return cls.__expression_sequence(encoding, index + 4, 1, pieces)
+            elif code in {'fL', 'fR'}:
+                return cls.__expression_sequence(encoding, index + 4, 2, pieces)
+            elif code in {'pp', 'mm'} and encoding[index + 2 : index + 3] == '_':
+                return cls.__expression_sequence(encoding, index + 3, 1, pieces)
+            elif code in cls.__expression_arity:
+                return cls.__expression_sequence(encoding, index + 2, cls.__expression_arity[code], pieces)
+            elif code in {'st', 'at', 'ti'}:
+                return cls.__expression_type(encoding, index + 2, pieces)
+            elif code in cls.__expression_casts:
+                point = cls.__expression_type(encoding, index + 2, pieces)
+
+                # a conversion with a list of operands starts it with an "_".
+                if code == 'cv' and point >= 0 and encoding[point : point + 1] == '_':
+                    return cls.__expression_list(encoding, point + 1, pieces)
+                return cls.__expression_sequence(encoding, point, 1, pieces)
+
+            # a call and a braced initializer list their operands up to "E",
+            # and a typed initializer has the type before its operands.
+            elif code in {'cl', 'cp', 'il'}:
+                return cls.__expression_list(encoding, index + 2, pieces)
+            elif code == 'tl':
+                return cls.__expression_list(encoding, cls.__expression_type(encoding, index + 2, pieces), pieces)
+            elif code == 'di':
+                return cls.__expression_sequence(encoding, cls.__skip_source_name(encoding, index + 2), 1, pieces)
+
+            # a "new" has its placements up to an "_", its type, and then an
+            # initializer that lists its operands after "pi" or is an "E".
+            elif code in {'nw', 'na'}:
+                point = index + 2
+
+                # the placements are expressions that are listed up to the "_".
+                while 0 <= point < length and encoding[point] != '_':
+                    point = cls.__expression_pieces(encoding, point, pieces)
+                point = cls.__expression_type(encoding, point + 1, pieces) if 0 <= point < length else -1
+
+                # an initializer that "pi" begins lists its operands up to "E".
+                if point >= 0 and encoding[point : point + 2] == 'pi':
+                    return cls.__expression_list(encoding, point + 2, pieces)
+                return point + 1 if point >= 0 and encoding[point : point + 1] == 'E' else -1
+
+            # a subobject has its type, operand, offset, and its selectors, and
+            # a member pointer conversion has its type, operand, and an offset.
+            elif code in {'so', 'mc'}:
+                point = cls.__expression_sequence(encoding, cls.__expression_type(encoding, index + 2, pieces), 1, pieces)
+                allowed = {'n', '_'} if code == 'so' else {'n'}
+
+                # the offset may be negative, and each selector follows an "_".
+                while 0 <= point < length and (encoding[point] in cls.__numeric_characters or encoding[point] in allowed):
+                    point += 1
+
+                # a subobject that is one past the end is marked before "E".
+                point = point + 1 if code == 'so' and point >= 0 and encoding[point : point + 1] == 'p' else point
+                return point + 1 if point >= 0 and encoding[point : point + 1] == 'E' else -1
+
+            # a requires expression lists its requirements up to an "E", but
+            # one with parameters lists their types first, up to an "_" after.
+            elif code == 'rq':
+                return cls.__requirement_pieces(encoding, index + 2, pieces)
+            elif code == 'rQ':
+                point = index + 2
+
+                # each parameter is a type that is decomposed like an argument.
+                while 0 <= point < length and encoding[point] != '_':
+                    point = cls.__expression_type(encoding, point, pieces)
+                return cls.__requirement_pieces(encoding, point + 1, pieces) if 0 <= point < length else -1
+
+            # a "sizeof" of a captured pack lists its arguments up to an "E",
+            # and a vendor expression is a source name before its arguments.
+            elif code == 'sP' or character == 'u':
+                point = index + 2 if code == 'sP' else cls.__skip_source_name(encoding, index + 1)
+
+                # each of the arguments is decomposed like a template argument.
+                while 0 <= point < length and encoding[point] != 'E':
+                    point = cls.__expression_type(encoding, point, pieces)
+                return point + 1 if 0 <= point < length else -1
+
+            # a member access is an operand and then the name of the member.
+            elif code in {'dt', 'pt'}:
+                point = cls.__expression_pieces(encoding, index + 2, pieces)
+                return cls.__unresolved_base_pieces(encoding, point, pieces) if point > index else -1
+
+            # a rethrow has no operand, and an unresolved name is decomposed
+            # with its scope, or as a name that may be followed by arguments.
+            elif code == 'tr':
+                return index + 2
+            elif code == 'sr':
+                return cls.__unresolved_name_pieces(encoding, index, pieces)
+            elif character in cls.__numeric_characters or code in {'on', 'dn'}:
+                return cls.__unresolved_base_pieces(encoding, index, pieces)
+            return -1
+
+        @classmethod
+        def __expression_type(cls, encoding, index, pieces):
+            '''Append to `pieces` the branch of the type or the template argument in the specified Itanium-mangled `encoding` at the given `index`, and return where it stops or -1 when it cannot be decomposed.'''
+            stop, branch = cls._skip_argument_(encoding, index) if index >= 0 else (-1, ())
+            if branch and stop > index:
+                pieces.append(branch)
+                return stop
+            return -1
+
+        @classmethod
+        def __expression_sequence(cls, encoding, index, count, pieces):
+            '''Decompose the given `count` of expressions in the specified Itanium-mangled `encoding` from the given `index` into `pieces`, and return where they stop or -1 when one of them is not known.'''
+            for _ in range(count):
+                index = cls.__expression_pieces(encoding, index, pieces) if index >= 0 else -1
+            return index
+
+        @classmethod
+        def __expression_list(cls, encoding, index, pieces):
+            '''Decompose the expressions in the specified Itanium-mangled `encoding` from the given `index` up to the "E" that closes them into `pieces`, and return where they stop or -1 when one of them is not known.'''
+            length = len(encoding)
+            while 0 <= index < length and encoding[index] != 'E':
+                index = cls.__expression_pieces(encoding, index, pieces)
+            return index + 1 if 0 <= index < length else -1
+
+        @classmethod
+        def __requirement_pieces(cls, encoding, index, pieces):
+            '''Decompose the requirements of a "requires" expression in the specified Itanium-mangled `encoding` from the given `index` up to the "E" that closes them into `pieces`, and return where they stop or -1 when one of them is not known.'''
+            length = len(encoding)
+            while 0 <= index < length and encoding[index] != 'E':
+                character = encoding[index]
+
+                # an expression may have "N" and then "R" with a concept name.
+                if character == 'X':
+                    index = cls.__expression_pieces(encoding, index + 1, pieces)
+                    index += 1 if index >= 0 and encoding[index : index + 1] == 'N' else 0
+                    constraint = cls._skip_encoding_name_(encoding, index + 1) if index >= 0 and encoding[index : index + 1] == 'R' else ()
+                    pieces.extend([constraint] if constraint else [])
+                    _, index = constraint.range if constraint else (index, index)
+                elif character == 'T':
+                    index = cls.__expression_type(encoding, index + 1, pieces)
+                elif character == 'Q':
+                    index = cls.__expression_pieces(encoding, index + 1, pieces)
+                else:
+                    return -1
+                continue
+            return index + 1 if 0 <= index < length else -1
+
+        @classmethod
+        def __unresolved_type_pieces(cls, encoding, index, pieces):
+            '''Append to `pieces` the branch of the unresolved type in the specified Itanium-mangled `encoding` at the given `index` with its template arguments, and return where they stop or -1 when it cannot be decomposed.'''
+            character = encoding[index : index + 1]
+
+            # a template parameter and a substitution are leaves of their own,
+            # but a "decltype", or the type that gcc writes, is a type.
+            if character == 'T':
+                stop = cls.__skip_template_parameter(encoding, index)
+                pieces.append(mangled.branch((index, stop), 'unresolved-parameter', encoding[index : stop], ()))
+            elif character == 'S' and encoding[index + 1 : index + 2] != 't':
+                stop = cls.__skip_substitution(encoding, index)
+                pieces.append(mangled.branch((index, stop), 'substitution', encoding[index : stop], ()))
+            else:
+                return cls.__expression_type(encoding, index, pieces)
+
+            # any template arguments that follow are a group of their own.
+            group = cls._skip_template_group_(encoding, stop)
+            pieces.extend([group] if group else [])
+            _, stop = group.range if group else (stop, stop)
+            return stop
+
+        @classmethod
+        def __unresolved_base_pieces(cls, encoding, index, pieces):
+            '''Append to `pieces` the branches of the unresolved name and its template arguments in the specified Itanium-mangled `encoding` at the given `index`, and return where they stop or -1 when it is not a name.'''
+            character, code = encoding[index : index + 1], encoding[index : index + 2]
+
+            # a simple name is a source name with its optional arguments.
+            if character in cls.__numeric_characters:
+                point = cls.__skip_source_name(encoding, index)
+            elif code == 'dn' and encoding[index + 2 : index + 3] in cls.__numeric_characters:
+                point = cls.__skip_source_name(encoding, index + 2)
+            elif code == 'dn':
+                children = []
+                stop = cls.__unresolved_type_pieces(encoding, index + 2, children)
+                pieces.extend([mangled.branch((index, stop), 'unresolved-destructor', encoding[index : stop], tuple(children))] if stop > index else [])
+                return stop
+            elif code == 'on' and encoding[index + 2 : index + 4] == 'cv':
+                point = cls.__expression_type(encoding, index + 4, pieces)
+            elif code == 'on' and encoding[index + 2 : index + 4] == 'li':
+                point = cls.__skip_source_name(encoding, index + 4)
+            elif code == 'on':
+                point = cls.__skip_abi_tags(encoding, index + 4)
+            else:
+                return -1
+
+            # any template arguments that follow are a group of their own.
+            group = cls._skip_template_group_(encoding, point) if point >= 0 else ()
+            pieces.extend([group] if group else [])
+            _, point = group.range if group else (point, point)
+            return point
+
+        @classmethod
+        def __unresolved_name_pieces(cls, encoding, index, pieces):
+            '''Append to `pieces` the branch of the qualified unresolved name that "sr" begins in the specified Itanium-mangled `encoding` at the given `index`, and return where it stops or -1 when it cannot be decomposed.'''
+            length, start, index = len(encoding), index, index + 2
+            character, children = encoding[index : index + 1], []
+
+            # an "N" or anything that is not a name begins with a type.
+            if character == 'N':
+                point = cls.__unresolved_type_pieces(encoding, index + 1, children)
+            elif character not in cls.__numeric_characters:
+                point = cls.__unresolved_type_pieces(encoding, index, children)
+            else:
+                point = index
+
+            # an "N" or a name begins the list of names that "E" closes, and
+            # the pieces before each name are counted for the gcc forms.
+            qualified, names, marks = character == 'N' or character in cls.__numeric_characters, [], []
+
+            # each name of the list is decomposed up to the "E" after them.
+            while qualified and index <= point < length and encoding[point] != 'E':
+                names.append(point)
+                marks.append(len(children))
+                point = cls.__unresolved_base_pieces(encoding, point, children)
+
+            # the list is closed when its names are followed by an "E".
+            closed = qualified and index < point < length and encoding[point] == 'E'
+
+            # gcc writes a type and then the name without an "E", so the list
+            # is left unclosed, or it is closed after a plain second name.
+            if character in cls.__numeric_characters and len(names) > 1 and not closed:
+                del children[marks[1]:]
+                stop = cls.__unresolved_base_pieces(encoding, names[1], children)
+            elif character in cls.__numeric_characters and len(names) == 2 and cls.__skip_source_name(encoding, names[1]) == point:
+                stop = point
+
+            # otherwise the qualified name follows the "E" of its scope.
+            elif closed:
+                stop = cls.__unresolved_base_pieces(encoding, point + 1, children)
+            elif qualified:
+                stop = -1
+            else:
+                stop = cls.__unresolved_base_pieces(encoding, point, children) if point >= 0 else -1
+
+            # the name is kept with its pieces when it could be decomposed.
+            pieces.extend([mangled.branch((start, stop), 'unresolved-name', encoding[start : stop], tuple(children))] if stop > start else [])
+            return stop
 
         @classmethod
         def _skip_template_group_(cls, encoding, index):
@@ -9183,6 +10051,14 @@ class mangled(object):
             # arguments so that each one is consumed until the terminator.
             start, cursor, children = index, index + 1, []
             while cursor < length and encoding[cursor] != 'E':
+
+                # a requires-clause is an expression after the arguments, and
+                # the "E" that closes it is the one that closes the group.
+                if encoding[cursor] == 'Q':
+                    cursor = cls.__skip_enclosed_expression(encoding, cursor + 1) - 1
+                    break
+
+                # otherwise each argument is consumed as a child of the group.
                 stop, branch = cls._skip_argument_(encoding, cursor)
                 index = cursor + 1 if stop <= cursor else stop
                 iterable = [branch] if branch else []
@@ -9190,10 +10066,26 @@ class mangled(object):
                 node = mangled.branch(extent, 'template-argument', encoding[cursor : index], tuple(iterable))
                 children.append(node)
                 cursor = index
+                continue
 
             # the terminator or the end of the encoding closes the span.
             stop = cursor + 1 if cursor < length else cursor
             return mangled.branch((start, stop), 'template-arguments', encoding[start : stop], tuple(children))
+
+        @classmethod
+        def __conversion_branch(cls, encoding, range):
+            '''Decompose the type that the conversion operator within `range` of the specified Itanium-mangled `encoding` converts to.'''
+            start, stop = range
+
+            # a template parameter is a type without the arguments after it,
+            # since those are the arguments of the conversion operator.
+            if encoding[start + 2 : start + 3] == 'T':
+                return mangled.branch((start + 2, stop), 'template-parameter-type', encoding[start + 2 : stop], ())
+
+            # any other type is decomposed only up to where it was skipped to,
+            # so its template parameter leaves the arguments to the operator.
+            _, target = cls._skip_argument_(encoding[:stop], start + 2)
+            return target
 
         @classmethod
         def _skip_nested_(cls, encoding, index):
@@ -9205,7 +10097,7 @@ class mangled(object):
             # set the cursor past "N" and start a child list for the
             # nested-name components, then skip any leading cv-ref qualifiers.
             start, cursor, children = index, index + 1, []
-            while cursor < length and encoding[cursor] in cls.__cvref_qualifiers:
+            while cursor < length and encoding[cursor] in cls.__nested_name_qualifiers:
                 cursor += 1
 
             # walk each nested-name component until the terminator.
@@ -9230,14 +10122,28 @@ class mangled(object):
                 elif character == 'U' and encoding[cursor + 1 : cursor + 2] == 'l':
                     cursor = cls.__skip_closure(encoding, cursor)
                     branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], ())
-                elif character == 'C' and encoding[cursor + 1 : cursor + 2] and encoding[cursor + 1] in ({'I'} | cls.__numeric_characters):
+                elif character == 'U' and encoding[cursor + 1 : cursor + 2] == 't':
+                    cursor = cls.__skip_unnamed_type(encoding, cursor)
+                    branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], ())
+                elif character == 'C' and encoding[cursor + 1 : cursor + 2] and encoding[cursor + 1] in cls.__numeric_characters:
                     cursor += 2
                     branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], ())
+
+                # an inheriting constructor holds the name of the class that it
+                # inherits from, which is decomposed like the name of a symbol.
+                elif character == 'C' and encoding[cursor + 1 : cursor + 2] == 'I':
+                    inherited = cls._skip_encoding_name_(encoding, cursor + 3)
+                    _, cursor = inherited.range if inherited else (cursor, cursor + 3)
+                    branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], tuple(filter(None, [inherited])))
                 elif character == 'D' and encoding[cursor + 1 : cursor + 2] in cls.__numeric_characters:
                     cursor += 2
                     branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], ())
-                elif encoding[cursor : cursor + 2] in cls.__operator_itanium:
-                    cursor += 2
+
+                # a conversion is followed by the type that it converts to.
+                elif encoding[cursor : cursor + 2] == 'cv':
+                    following, branch = cls.__skip_conversion(encoding, cursor), ()
+                elif cls.__skip_operator_name(encoding, cursor) > cursor:
+                    cursor = cls.__skip_operator_name(encoding, cursor)
                     branch = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], ())
                 else:
                     cursor += 1
@@ -9251,7 +10157,13 @@ class mangled(object):
                 # a name part is optionally followed by its own template group.
                 group = cls._skip_template_group_(encoding, following)
                 left, right = _, cursor = group.range if group else (0, following)
-                component = [mangled.branch((component_start, cursor), 'name', encoding[component_start : cursor], ()), group] if group else []
+
+                # the name of a conversion holds the type that it converts to,
+                # and every name ends where the group of its arguments begins.
+                conversion = encoding[component_start : component_start + 2] == 'cv'
+                target = cls.__conversion_branch(encoding, (component_start, following)) if conversion else ()
+                name = mangled.branch((component_start, following), 'name', encoding[component_start : following], tuple(filter(None, [target])))
+                component = [name, group] if group else [name] if target else []
                 node = mangled.branch((component_start, cursor), 'component', encoding[component_start : cursor], tuple(component))
                 children.append(node)
                 continue
@@ -9273,10 +10185,18 @@ class mangled(object):
                     return mangled.branch(inner.range, 'encoding-name', encoding[index : right], tuple([inner]))
                 return ()
 
-            # a local name is a faithful leaf.
+            # a local name is decomposed into its scope and its entity.
             elif character == 'Z':
                 stop = cls.__skip_local_name(encoding, index)
-                return mangled.branch((index, stop), 'encoding-name', encoding[index : stop], ())
+                local = cls.__local_name_branch(encoding, (index, stop))
+                return mangled.branch((index, stop), 'encoding-name', encoding[index : stop], tuple([local]))
+
+            # a closure, which is the entity of a lambda's local name, is
+            # decomposed into its parameter types, and is never a template.
+            elif character == 'U' and encoding[index + 1 : index + 2] == 'l':
+                stop = cls.__skip_closure(encoding, index)
+                closure = cls.__closure_branch(encoding, (index, stop))
+                return mangled.branch((index, stop), 'encoding-name', encoding[index : stop], tuple([closure]))
 
             # a top unqualified name follows, maybe with a template group.
             start, index = index, index + 2 if encoding[index : index + 2] == 'St' else index
@@ -9292,13 +10212,15 @@ class mangled(object):
             elif character == 'C' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                 following = index + 2
             elif character == 'C' and encoding[index + 1 : index + 2] == 'I':
-                following = index + 2
+                following = cls.__skip_encoding_name(encoding, index + 3)
             elif character == 'D' and encoding[index + 1 : index + 2] in cls.__numeric_characters:
                 following = index + 2
-            elif encoding[index : index + 2] in cls.__operator_itanium:
-                following = index + 2
-
-            # an unrecognized introducer has no name body, so use a leaf.
+            elif character == 'U' and encoding[index + 1 : index + 2] == 't':
+                following = cls.__skip_unnamed_type(encoding, index)
+            elif encoding[index : index + 2] == 'cv':
+                following = cls.__skip_conversion(encoding, index)
+            elif cls.__skip_operator_name(encoding, index) > index:
+                following = cls.__skip_operator_name(encoding, index)
             else:
                 return mangled.branch((start, index), 'encoding-name', encoding[start : index], ())
 
@@ -9358,10 +10280,9 @@ class mangled(object):
         @classmethod
         def __parse_array_type(cls, encoding, arguments, substitutions, declarators, steps, index):
             '''Parse the declarator of an array type from the Itanium-mangled `encoding` at the given `index` using the template `arguments` with the `substitutions`, `declarators`, and `steps` parsed so far.'''
-            length = len(encoding)
+            length, scan = len(encoding), index + 1
 
             # scan to the underscore that ends the dimension.
-            scan = index + 1
             while scan < length and encoding[scan] != '_':
                 scan += 1
             dimension = encoding[index + 1 : scan]
@@ -9425,13 +10346,26 @@ class mangled(object):
             elif encoding[index + 1 : index + 2] == 'l':
                 return cls.__parse_closure_type(encoding, arguments, substitutions, declarators, steps, index)
 
-            # a vendor extended type names a vendor and the type it qualifies.
-            else:
-                name, cursor = cls.__parse_source_name(encoding, index + 1)
-                parsed = cls.__parse_type(encoding, arguments, substitutions, declarators, steps, cursor)
-                inner, cursor, substitutions, declarators, steps = parsed
-                text = '{:s} {{{:s}}}'.format(inner, name)
-                substitutions, declarators = cls.__register_substitution(substitutions, declarators, text)
+            # a vendor extended type names a vendor and its optional arguments.
+            name, cursor = cls.__parse_source_name(encoding, index + 1)
+            if encoding[cursor : cursor + 1] == 'I':
+                parsed = cls.__parse_template_args(encoding, arguments, substitutions, declarators, steps, cursor)
+                specialization, cursor, substitutions, declarators, steps = parsed
+                name = '{:s}<{:s}>'.format(name, cls.__join_list(specialization))
+
+            # the qualified type follows, and the qualifiers after the vendor
+            # or a function type are a candidate only together with the vendor.
+            following = encoding[cursor : cursor + 2]
+            qualified = following[:1] in {'r', 'V', 'K', 'U'} and following not in {'Ut', 'Ul'}
+            partial = qualified or following[:1] == 'F' or following in {'Do', 'DO', 'Dw', 'Dx'}
+            parsed = cls.__parse_type(encoding, arguments, substitutions, declarators, steps, cursor)
+            inner, cursor, substitutions, declarators, steps = parsed
+
+            # so the candidate that the type registered is dropped for the set.
+            if partial:
+                substitutions, declarators = substitutions[:-1], declarators[:-1]
+            text = '{:s} {{{:s}}}'.format(inner, name)
+            substitutions, declarators = cls.__register_substitution(substitutions, declarators, text)
             return text, cursor, substitutions, declarators, steps
 
         @classmethod
@@ -9461,10 +10395,16 @@ class mangled(object):
                 scan = index + 2
                 while scan < length and encoding[scan] != '_':
                     scan += 1
+                width = encoding[index + 2 : scan]
+
+                # a width that is not a number is an expression before the "_".
+                if encoding[index + 2 : index + 3] not in cls.__numeric_characters:
+                    parsed = cls.__parse_expression_operand(encoding, arguments, substitutions, declarators, steps, index + 2)
+                    width, scan, substitutions, declarators, steps = parsed
 
                 # render the signed or unsigned "_BitInt" type.
                 keyword = 'unsigned _BitInt' if code == 'U' else '_BitInt'
-                text = '{:s}({:s})'.format(keyword, encoding[index + 2 : scan])
+                text = '{:s}({:s})'.format(keyword, width)
                 substitutions, declarators = cls.__register_substitution(substitutions, declarators, text)
                 return text, scan + 1, substitutions, declarators, steps
 
@@ -9506,6 +10446,19 @@ class mangled(object):
                 # render the element type as a vendor vector.
                 text = '{:s} __vector({:s})'.format(element, count)
                 substitutions, declarators = cls.__register_substitution(substitutions, declarators, text)
+                return text, cursor, substitutions, declarators, steps
+
+            # a constrained placeholder is no candidate, and its concept is a
+            # name, which registers one candidate less than the same type.
+            elif code in 'kK':
+                count = len(substitutions)
+                parsed = cls.__parse_type(encoding, arguments, substitutions, declarators, steps, index + 2)
+                constraint, cursor, substitutions, declarators, steps = parsed
+
+                # the type that the concept was read as is no candidate.
+                if len(substitutions) > count:
+                    substitutions, declarators = substitutions[:-1], declarators[:-1]
+                text = '{:s} {:s}'.format(constraint, 'auto' if code == 'k' else 'decltype(auto)')
                 return text, cursor, substitutions, declarators, steps
 
             # a pack expansion is a substitution candidate that renders its
@@ -10538,8 +11491,14 @@ class mangled(object):
                 if operator_name == 'operator<cast>':
                     return cls.__parse_conversion_operator_name(encoding, arguments, substitutions, declarators, steps, index)
 
+                # a literal operator is spelled with the name that follows it.
+                elif pair == 'li':
+                    suffix, index = cls.__parse_source_name(encoding, index + 2)
+                    operator_name = '{:s} {:s}'.format(operator_name, suffix)
+                else:
+                    index = index + 2
+
                 # skip any ABI tags that trail the operator name.
-                index = index + 2
                 while encoding[index : index + 1] == 'B':
                     position = cls.__read_decimal_length(encoding, index + 1)
                     index = sum(position)
@@ -10907,7 +11866,7 @@ class mangled(object):
 
             # skip the leading cvref-qualifiers from the nested-name.
             index += 1
-            while encoding[index : index + 1] in cls.__cvref_qualifiers:
+            while encoding[index : index + 1] in cls.__nested_name_qualifiers:
                 index += 1
 
             # walk each component of the nested-name until its terminator.
@@ -11028,6 +11987,26 @@ class mangled(object):
                 continue
             return text, '', 0
 
+        __regex_function_specifiers = re.compile(r'(?:\s+(?:&&|&|noexcept(?:\([^()]*\))?|throw\([^()]*\)|transaction_safe))*')
+        @classmethod
+        def __split_function_right(cls, right):
+            '''Split the `right` part of a function declarator into its parameters, its specifiers, and the declarator of the result that encloses them.'''
+            depth, stop = 0, len(right)
+
+            # the parameters end with the parenthesis that closes their group,
+            # then the specifiers follow, and the rest encloses the function.
+            for offset, character in enumerate(right):
+                if character == '(':
+                    depth += 1
+                elif character == ')' and depth == 1:
+                    stop = offset + 1
+                    break
+                elif character == ')':
+                    depth -= 1
+                continue
+            _, specified = cls.__regex_function_specifiers.match(right, stop).span()
+            return right[:stop], right[stop : specified], right[specified:]
+
         @classmethod
         def __parse_type_declarator(cls, encoding, arguments, substitutions, declarators, steps, index):
             '''Parse the declarator of a type from the Itanium-mangled `encoding` at the given `index` using the template `arguments` with the `substitutions`, `declarators`, and `steps` parsed so far.'''
@@ -11062,10 +12041,13 @@ class mangled(object):
                     pright = ''.join([')', right])
                     left, right, group = pleft, pright, 0
 
-                # any other function keeps them after its parameters.
+                # other functions put them after their own parameters, and the
+                # qualified function alone is a candidate, not the bare one.
                 elif group == 2:
-                    iterable = itertools.chain([right], qualifiers)
-                    right = ' '.join(iterable)
+                    signature, trailing, rest = cls.__split_function_right(right)
+                    iterable = itertools.chain([signature], qualifiers)
+                    right = ''.join([' '.join(iterable), trailing, rest])
+                    substitutions, declarators = substitutions[:-1], declarators[:-1]
 
                 # any other type takes them after its name in east position.
                 else:
@@ -11126,10 +12108,12 @@ class mangled(object):
                     cursor = cursor + 1 if cursor < length else cursor
                     specification = ' throw({:s})'.format(cls.__join_list(thrown))
 
-                # append the specification to the inner function declarator.
+                # the specification follows the parameters of the function and
+                # its ref-qualifier, and precedes the rest of its result.
                 parsed = cls.__parse_type_declarator(encoding, arguments, substitutions, declarators, steps, cursor)
                 left, right, group, cursor, substitutions, declarators, steps = parsed
-                right = ''.join([right, specification])
+                signature, trailing, rest = cls.__split_function_right(right) if group == 2 else (right, '', '')
+                right = ''.join([signature, trailing, specification, rest])
                 return left, right, group, cursor, substitutions, declarators, steps
             elif character == 'D':
                 parsed = cls.__parse_declaration_type(encoding, arguments, substitutions, declarators, steps, index)
@@ -11338,9 +12322,12 @@ class mangled(object):
             'M': '__clrcall',       'N': '__clrcall',
             'O': '__eabi',          'P': '__eabi',
             'Q': '__vectorcall',    'R': '__vectorcall',
+            'S': '__swiftcall',     'W': '__swiftasynccall',
+            'U': '__preserve_most', 'V': '__preserve_none',
+            'w': '__regcall',       'x': '__regcall4',
         }
 
-        __data_prefixes = {'??_R', '??_7', '??_8', '??_9', '??_C', '??_D'}
+        __data_prefixes = {'??_R', '??_7', '??_8', '??_9', '??_C'}
         __vtable_prefixes = {'??_7': 'vftable', '??_8': 'vbtable', '??_9': 'vcall'}
         __special_name_cv_prefixes = {'??_R4': 5, '??_7': 4, '??_8': 4}
 
@@ -11423,6 +12410,7 @@ class mangled(object):
         __pointer_types = frozenset('PQRSAB')
         __cv_qualifiers = frozenset('ABCDEFGH')
         __cv_class = frozenset('ABCD')
+        __storage_cv_classes = frozenset('ABCDQRST')
         __reference_suffix = {'l': '&', 'r': '&&'}
         __data_storage_classes = frozenset('012345')
 
@@ -11444,6 +12432,38 @@ class mangled(object):
 
         __class_keys = frozenset('VUT')
         __nttp_compound_values = frozenset('237')
+
+        # the codes of a value that embeds a symbol, how many displacements
+        # follow a member pointer, and the kind of each value that is a leaf.
+        __nttp_symbol_codes = frozenset('1EHIJ')
+        __nttp_displacements = {'F': 2, 'G': 3, 'H': 1, 'I': 2, 'J': 3}
+        __nttp_leaf_kinds = {
+            '7': 'nttp-union',
+            'A': 'nttp-float',
+            'B': 'nttp-float',
+            'D': 'nttp-parameter',
+            'Q': 'nttp-parameter',
+            'F': 'nttp-displacements',
+            'G': 'nttp-displacements',
+            'S': 'nttp-empty',
+        }
+
+        # the codes of an empty pack and of the separator between two packs,
+        # which are spelled in a list of template arguments but are not one.
+        __pack_markers = frozenset({'$S', '$$V', '$$$V', '$$Z'})
+
+        # the qualifiers that a virtual table has after the kind of the table.
+        __table_qualifiers = frozenset('ABCDQRST')
+
+        # the special names that are followed by the kind of a table, and the
+        # ones that only have numbers or codes after their name and no type.
+        __table_prefixes = ('??_7', '??_8', '??_S', '??_R4')
+        __untyped_prefixes = ('??_9', '??_B', '??__J', '??_R1', '??_R2', '??_R3', '??_C')
+
+        # the character after the "?" of a local scope is its digit, or else
+        # the first letter of its number, which never begins with an "A".
+        __local_scope_markers = frozenset('0123456789BCDEFGHIJKLMNOP')
+
         __function_pointer_introducers = frozenset('678')
         __member_pointer_introducers = frozenset('QRST')
         __storageless_function_classes = frozenset('YZ')
@@ -11865,6 +12885,16 @@ class mangled(object):
             if character in cls.__numeric_characters:
                 return index + 1, mangled.branch((start, start + 1), 'type-backref', string[start : start + 1], ())
 
+            # a leading question mark without the letter of a cv-qualifier is a
+            # custom type, such as "<auto>", which is a name that two "@" end.
+            elif character == '?' and string[index + 1 : index + 2] not in cls.__qualifier_map:
+                stop = string.find('@', index + 1)
+
+                # the name must not be empty, and a second "@" must follow it.
+                if index + 1 < stop and string[stop + 1 : stop + 2] == '@':
+                    return stop + 2, mangled.branch((start, stop + 2), 'custom-type', string[start : stop + 2], ())
+                return -1, ()
+
             # if it's a leading question mark then this is a cv-qualified type.
             elif character == '?':
                 if index + 2 <= length:
@@ -11895,33 +12925,100 @@ class mangled(object):
                         return stop, mangled.branch((start, stop), 'nttp-integer', string[start : stop], children)
                     return -1, ()
 
-                # a "$1" argument is the address of an embedded symbol.
-                elif following == '1':
-                    point = cls.__skip_embedded_symbol(string, index + 2)
+                # an embedded symbol is addressed, referenced, or is the member
+                # function that a member pointer with displacements points to.
+                elif following in cls.__nttp_symbol_codes and string[index + 2 : index + 6] != '??_9':
+                    stop = cls.__skip_type(string, start)
 
                     # a symbol is the embedded symbol that follows its tag.
-                    if point >= 0:
-                        node = cls.__nttp_symbol(string, (start, point))
-                        return point, node
-                    return -1, ()
-
-                # a "$2" argument is an embedded symbol with a trailing number.
-                elif following == '2':
-                    symbol = cls.__skip_embedded_symbol(string, index + 2)
-
-                    # a numbered symbol is an embedded symbol and its number.
-                    if symbol >= 0:
-                        number = cls.__skip_number(string, symbol)
-                        stop = symbol if number < 0 else number
+                    if stop >= 0:
                         node = cls.__nttp_symbol(string, (start, stop))
                         return stop, node
                     return -1, ()
 
-                # a doubled dollar sign introduces an extended parameter kind.
+                # the thunk for a virtual call is addressed or referenced like
+                # a symbol, and it is kept with its class when that decomposes.
+                elif following in cls.__nttp_symbol_codes:
+                    stop = cls.__skip_type(string, start)
+
+                    # the thunk is the whole argument when it is skipped.
+                    if stop >= 0:
+                        node = cls.__nttp_vcall(string, (start, stop))
+                        return stop, node
+                    return -1, ()
+
+                # a "$2" argument is a class with the values of its fields, or
+                # otherwise the floating-point value of its legacy form.
+                elif following == '2':
+                    stop = cls.__skip_type(string, start)
+                    kind = 'nttp-class' if string[index + 2 : index + 3] in cls.__class_keys else 'nttp-float'
+
+                    # either one is kept as a leaf because it is not a type.
+                    if stop >= 0:
+                        return stop, mangled.branch((start, stop), kind, string[start : stop], ())
+                    return -1, ()
+
+                # any other value is only numbers, an empty pack, or a union,
+                # and each one of them is kept as a leaf of its own kind.
+                elif following in cls.__nttp_leaf_kinds:
+                    stop = cls.__skip_type(string, start)
+                    kind = cls.__nttp_leaf_kinds[following]
+
+                    # the value is a leaf that spans the whole argument.
+                    if stop >= 0:
+                        return stop, mangled.branch((start, stop), kind, string[start : stop], ())
+                    return -1, ()
+
+                # a value of a deduced type follows the type, which decomposes,
+                # and the value is kept with the symbol that it might embed.
+                elif following == 'M':
+                    point, inner = cls._skip_type_(string, index + 2)
+                    stop = cls.__skip_type(string, start)
+
+                    # both the type and the value must be skipped.
+                    if point < 0:
+                        return -1, ()
+                    elif stop <= point:
+                        return -1, ()
+                    elif not inner:
+                        return -1, ()
+                    else:
+                        tag = mangled.branch((start, start + 2), 'nttp-tag', string[start : start + 2], ())
+                        children = tag, inner, cls.__nttp_value(string, (point, stop))
+                    return stop, mangled.branch((start, stop), 'nttp-deduced', string[start : stop], children)
+
+                # a doubled dollar sign introduces an extended parameter kind,
+                # and a third one is another spelling of the empty pack.
                 elif following == '$':
                     extension = string[index + 2 : index + 3]
-                    if extension in 'VT':
+
+                    # the type of a null pointer is a primitive that has a code
+                    # of three characters, which is never a value of any kind.
+                    if extension == 'T':
+                        return index + 3, mangled.branch((start, start + 3), 'extended-primitive', string[start : start + 3], ())
+                    elif extension in {'V', 'Z'}:
                         return index + 3, mangled.branch((start, start + 3), 'nttp-empty', string[start : start + 3], ())
+                    elif string[index + 2 : index + 4] == '$V':
+                        return index + 4, mangled.branch((start, start + 4), 'nttp-empty', string[start : start + 4], ())
+
+                    # an alias template is the argument of a template template
+                    # parameter, and it is only named by its qualified name.
+                    elif extension == 'Y':
+                        stop = cls.__skip_qualified_name(string, index + 3)
+                        qualified_name = cls._skip_qualified_name_(string, index + 3) if stop >= 0 else ()
+
+                        # the name decomposes when its span ends at the stop.
+                        if stop < 0:
+                            return -1, ()
+                        elif qualified_name and qualified_name.range == (index + 3, stop):
+                            name = qualified_name
+                        else:
+                            name = mangled.branch((index + 3, stop), 'name', string[index + 3 : stop], ())
+                        tag = mangled.branch((start, start + 3), 'nttp-tag', string[start : start + 3], ())
+                        return stop, mangled.branch((start, stop), 'nttp-alias', string[start : stop], (tag, name))
+
+                    # an rvalue reference or a qualified type has its code, the
+                    # modifiers of a pointer, a cv-class, and what it holds.
                     elif extension in 'QRSC':
                         cursor = index + 3
 
@@ -11929,21 +13026,57 @@ class mangled(object):
                         while cursor < length and string[cursor] in cls.__pointer_modifiers:
                             cursor += 1
 
+                        # an rvalue reference to a function has no cv-class,
+                        # and the function that it refers to follows its tag.
+                        if extension == 'Q' and string[cursor : cursor + 1] in cls.__function_pointer_introducers:
+                            stop, inner = cls._skip_function_pointer_(string, cursor)
+                            point = cursor
+
                         # a cv-class character introduces what is referenced.
-                        if cursor >= length:
+                        elif cursor >= length:
                             return -1, ()
                         elif string[cursor] not in cls.__cv_class:
                             return -1, ()
-                        stop, inner = cls._skip_type_(string, cursor + 1)
+                        else:
+                            stop, inner = cls._skip_type_(string, cursor + 1)
+                            point = cursor + 1
 
                         # a referenced type must be skipped.
                         if stop >= 0:
-                            extent = start, cursor + 1
-                            child = mangled.branch(extent, 'nttp-reference-tag', string[start : cursor + 1], ())
+                            extent = start, point
+                            child = mangled.branch(extent, 'nttp-reference-tag', string[start : point], ())
                             iterable = [child, inner] if inner else [child]
                             node = mangled.branch((start, stop), 'nttp-reference', string[start : stop], tuple(iterable))
                             return stop, node
                         return -1, ()
+
+                    # an abominable function type has the qualifiers of a
+                    # member function, but neither a class nor a pointer.
+                    elif string[index + 2 : index + 6] == 'A8@@':
+                        cursor = index + 6
+
+                        # skip the modifiers that qualify the member function.
+                        while cursor < length and string[cursor] in cls.__pointer_modifiers:
+                            cursor += 1
+
+                        # keep the run of modifiers when there is one to keep.
+                        extent = index + 6, cursor
+                        member = [mangled.branch(extent, 'member-modifier', string[index + 6 : cursor], ())] if index + 6 < cursor else []
+
+                        # a cv-qualifier must follow, and then the function.
+                        if string[cursor : cursor + 1] not in cls.__cv_qualifiers:
+                            return -1, ()
+                        member.append(mangled.branch((cursor, cursor + 1), 'cv-qualifier', string[cursor : cursor + 1], ()))
+                        stop, inner = cls.__function_branch(string, (start, cursor + 1), member)
+
+                        # the function must be skipped and decomposed.
+                        if stop < 0:
+                            return -1, ()
+                        elif not inner:
+                            return -1, ()
+                        else:
+                            node = mangled.branch((start, stop), 'nttp-function-pointer', string[start : stop], inner.children)
+                        return stop, node
                     elif extension == 'A' and string[index + 3 : index + 4] in '678':
                         stop, inner = cls._skip_function_pointer_(string, index + 3)
 
@@ -12119,7 +13252,8 @@ class mangled(object):
                 point, type_branch = cls._skip_type_(string, cursor)
                 if point >= 0:
                     iterable = [type_branch] if type_branch else []
-                    node = mangled.branch((cursor, point), 'template-argument', string[cursor : point], tuple(iterable))
+                    kind = 'pack-marker' if string[cursor : point] in cls.__pack_markers else 'template-argument'
+                    node = mangled.branch((cursor, point), kind, string[cursor : point], tuple(iterable))
                     children.append(node)
                 cursor = point
             return ()
@@ -12423,14 +13557,22 @@ class mangled(object):
             elif string.startswith(tuple(cls.__data_prefixes)):
                 return -1
 
+            # the dynamic initializer or atexit destructor of a static data
+            # member embeds the symbol of the member, which "@@" terminates.
+            elif string[2 : 5] in {'__E', '__F'} and string[5 : 6] == '?' and string[6 : 7] != '$':
+                stop = cls.__skip_embedded_symbol(string, 5)
+                return stop + 2 if 0 <= stop and string[stop : stop + 2] == '@@' else -1
+
             # skip the operator code and qualified-name to reach the
             # type-section boundary.
             index = cls.__skip_operator(string)
             if string[1 : 2] == '?' and index < 0:
                 return -1
             elif string[1 : 2] == '?':
-                return cls.__skip_qualified_name(string, index, frames)
-            return cls.__skip_qualified_name(string, 1, frames)
+                boundary = cls.__skip_qualified_name(string, index, frames)
+            else:
+                boundary = cls.__skip_qualified_name(string, 1, frames)
+            return boundary + 4 if 0 <= boundary and string[boundary : boundary + 4] == '$$J0' else boundary
 
         @classmethod
         def __function_class(cls, string):
@@ -12459,8 +13601,14 @@ class mangled(object):
             decoded = cls.__decode_function_class(undecorated, boundary)
             if not decoded:
                 return 'nofc', undecorated, {}, None, {}
+
+            # the storage-class of data is only a leaf for a static member, as
+            # its digit is then the access of the member that is static.
             elif decoded.get('data'):
-                return 'data', undecorated, decoded, None, {}
+                character = undecorated[boundary : boundary + 1]
+                leaf = mangled.branch((boundary, boundary + 1), 'storage-class', character, ())
+                leaves = {'access': leaf, 'storage': leaf} if character in cls.__static_member_access else {}
+                return 'data', undecorated, decoded, None, leaves
 
             length, character = len(undecorated), undecorated[boundary]
             funcattr = mangled.branch((boundary, boundary + 1), 'function-attribute', undecorated[boundary : boundary + 1], ())
@@ -12538,18 +13686,23 @@ class mangled(object):
 
         @classmethod
         def _access_(cls, string):
-            '''Decode the access of the method and the function-attribute branch from the microsoft encoding in the specified mangled `string`.'''
+            '''Decode the access of the method or static data member and the function-attribute or storage-class branch from the microsoft encoding in the specified mangled `string`.'''
             status, undecorated, decoded, section, leaves = cls._function_class_(string)
             if status == 'ok':
                 return decoded['access'], leaves['access']
+            elif status == 'data' and leaves:
+                leaf = leaves['access']
+                return cls.__static_member_access[leaf.value], leaf
             return '', ()
 
         @classmethod
         def _storage_(cls, string):
-            '''Decode the storage-class of the method and the function-attribute branch shared with access from the microsoft encoding in the specified mangled `string`.'''
+            '''Decode the storage-class of the method or static data member and the function-attribute or storage-class branch shared with access from the microsoft encoding in the specified mangled `string`.'''
             status, undecorated, decoded, section, leaves = cls._function_class_(string)
             if status == 'ok':
                 return decoded['storage'], leaves['storage']
+            elif status == 'data' and leaves:
+                return 'static', leaves['storage']
             return '', ()
 
         @classmethod
@@ -12570,22 +13723,24 @@ class mangled(object):
 
         @classmethod
         def access(cls, string):
-            '''Return the access of the method from the specified Microsoft-mangled `string`.'''
+            '''Return the access of the method or static data member from the specified Microsoft-mangled `string`.'''
             decoded = cls.__function_class(string)
             if not decoded:
                 return ''
             elif decoded.get('data'):
-                return ''
+                access, _ = cls._access_(string)
+                return access
             return decoded['access']
 
         @classmethod
         def storage(cls, string):
-            '''Return the storage-class of the method from the specified Microsoft-mangled `string`.'''
+            '''Return the storage-class of the method or static data member from the specified Microsoft-mangled `string`.'''
             decoded = cls.__function_class(string)
             if not decoded:
                 return ''
             elif decoded.get('data'):
-                return ''
+                storage, _ = cls._storage_(string)
+                return storage
             return decoded['storage']
 
         @classmethod
@@ -12761,7 +13916,9 @@ class mangled(object):
                 modifiers.add(stripped[index])
                 index += 1
 
-            if index < len(stripped) and stripped[index] in cls.__cv_class:
+            # the cv-class gives the qualifiers, with the "restrict" of an "I"
+            # modifier, and any other character leaves the storage unqualified.
+            if index < len(stripped) and stripped[index] in cls.__storage_cv_classes:
                 present = {item for item in cls.__qualifier_map[stripped[index]]}
                 present.update(['restrict'] if 'I' in modifiers else [])
                 return tuple(item for item in ('const', 'volatile', 'restrict') if item in present)
@@ -12867,10 +14024,14 @@ class mangled(object):
                 position = mangled._declarator_qualified(cls.declarator(inner), cls.__qualifier_map.get(qualifier.value[-1:], ()))
                 return position._replace(branch=branch)
 
-            # a tag is followed by its cv-class and the type that it qualifies.
+            # a tag is followed by its cv-class and the type that it qualifies,
+            # but a function that is referenced follows the tag without one.
             elif kind == 'nttp-reference' and len(children) == 2:
                 tag, inner = children
-                target = mangled._declarator_qualified(cls.declarator(inner), cls.__qualifier_map.get(tag.value[-1:], ()))
+                function = inner.kind == 'function-pointer'
+                codes = tag.value[3:] if function else tag.value[3:-1]
+                cv = () if function else cls.__qualifier_map.get(tag.value[-1:], ())
+                target = mangled._declarator_qualified(cls.declarator(inner), cv)
 
                 # a tag for a qualified type adds nothing but its qualifiers.
                 if tag.value[:3] == '$$C':
@@ -12878,9 +14039,15 @@ class mangled(object):
 
                 # any other tag is an rvalue reference, which its code can make
                 # volatile, with the modifiers between its code and cv-class.
-                modifiers = (cls.__pointer_modifiers[modifier] for modifier in tag.value[3:-1] if modifier in cls.__pointer_modifiers)
+                modifiers = (cls.__pointer_modifiers[modifier] for modifier in codes if modifier in cls.__pointer_modifiers)
                 qualifiers = tuple(itertools.chain(['volatile'] if tag.value[:3] == '$$R' else [], modifiers))
                 return empty._replace(kind='rvalue-reference', qualifiers=qualifiers, target=target)
+
+            # the type that a type descriptor describes is the position of the
+            # one type that it holds, which the walker decomposed in its place.
+            elif kind == 'type' and len(children) == 1:
+                [inner] = children
+                return cls.declarator(inner)._replace(branch=branch)
 
             # an array tag adds no declarator of its own, a back-reference is
             # not followed, and an ellipsis stands for any number of arguments.
@@ -12956,7 +14123,7 @@ class mangled(object):
                     right, kind = cls.__skip_template(string, point), 'template'
                 elif string[point : point + 2] == '?A':
                     right, kind = string.find('@', point), 'anonymous'
-                elif string[point : point + 1] == '?' and following in cls.__numeric_characters:
+                elif string[point : point + 1] == '?' and following in cls.__local_scope_markers:
                     right, kind = cls.__skip_local_scope(string, point), 'local'
                 elif string[point : point + 1] in cls.__numeric_characters:
                     right, kind = point + 1, 'backreference'
@@ -12987,6 +14154,8 @@ class mangled(object):
                 point = cls.__skip_type(string, index) if sliced[:1] != '@' else stop
                 if string[index : index + 1] == '@':
                     break
+                elif index < point <= stop and string[index : point] in cls.__pack_markers:
+                    index = point
                 elif index < point <= stop:
                     argument = index, point
                     _, index = arguments.append(argument), point
@@ -13013,18 +14182,30 @@ class mangled(object):
             index, result = start, ()
             while index < stop:
                 pair = string[index : index + 2]
-                marker = pair[:1] == '?' and index + 1 < stop and pair[1:] in cls.__numeric_characters
-                frame = cls.__decode_local_scope(string, index) if marker else ()
+                marker = pair[:1] == '?' and index + 1 < stop and pair[1:] in cls.__local_scope_markers
+                frame = cls.__local_number(string, index) if marker else ()
                 number, enclosing = frame or (None, (-1, -1))
                 enclosing_start, enclosing_stop = enclosing
 
                 # a frame within the range is the outermost one.
                 if frame and enclosing_stop <= stop:
-                    result = number + 1, (enclosing_start, enclosing_stop)
+                    result = number, (enclosing_start, enclosing_stop)
                     index = stop
                     continue
                 index += 1
             return result
+
+        @classmethod
+        def __local_number(cls, string, index):
+            '''Return the number of the local scope at the given `index` of the specified Microsoft-mangled `string` and the range of the symbol that encloses it.'''
+            decoded = cls.__decode_local_scope(string, index)
+
+            # a local scope that cannot be decoded has no number and no range.
+            if decoded:
+                value, enclosing = decoded
+                number = value + 1 if string[index + 1 : index + 2] in cls.__numeric_characters else value
+                return number, enclosing
+            return ()
 
         @classmethod
         def __local_argument_references(cls, string, range, path):
@@ -13142,10 +14323,10 @@ class mangled(object):
 
                 # a local scope holds the template of its enclosing symbol.
                 if kind == 'local':
-                    number, enclosing = cls.__decode_local_scope(stripped, start)
+                    number, enclosing = cls.__local_number(stripped, start)
                     left, right = enclosing
                     locator = 'symbol', stripped[left : right]
-                    references.append(('scope', locator, tuple([number + 1]), tuple([index])))
+                    references.append(('scope', locator, tuple([number]), tuple([index])))
                     template = cls.__local_template_span(stripped, (left, right))
                 elif kind == 'template':
                     template = start, stop
@@ -13338,7 +14519,8 @@ class mangled(object):
             # is placed after the enclosing scopes with the next path index.
             _, branch = cls._template_(stripped)
             children = branch.children if branch else ()
-            for index, child in enumerate(children):
+            arguments = [child for child in children if child.kind == 'template-argument']
+            for index, child in enumerate(arguments):
                 path = len(components), index
                 references.extend(cls.__template_argument_references(stripped, child.range, path))
             return references
@@ -13441,7 +14623,7 @@ class mangled(object):
             elif not undecorated.startswith('??$'):
                 return '', nullbranch
             elif undecorated[3 : 4] == '?':
-                start = 5
+                start = cls.__operator_extent(undecorated, 3)
             elif separator < 0:
                 return '', nullbranch
             else:
@@ -13453,15 +14635,13 @@ class mangled(object):
                 following = cls.__skip_type(undecorated, index)
                 if following < 0:
                     return '', nullbranch
-                elif undecorated[index] in cls.__class_keys:
-                    inner = cls._skip_qualified_name_(undecorated, index + 1)
-                else:
-                    inner = ()
 
-                # reuse the qualified-name when its span matches, otherwise
-                # record the argument as a leaf that spans the whole type.
-                branch = [inner] if inner and inner.range == (index + 1, following) else []
-                node = mangled.branch((index, following), 'template-argument', undecorated[index : following], tuple(branch))
+                # decompose the argument with the type walker, but keep it as a
+                # leaf over the whole type when the walker ends elsewhere.
+                point, inner = cls._skip_type_(undecorated, index)
+                branch = [inner] if inner and point == following else []
+                kind = 'pack-marker' if undecorated[index : following] in cls.__pack_markers else 'template-argument'
+                node = mangled.branch((index, following), kind, undecorated[index : following], tuple(branch))
                 children.append(node)
                 index = following
 
@@ -13657,7 +14837,7 @@ class mangled(object):
 
             # skip the name or operator, then arguments until the closing "@".
             separator, character = string.find('@', 3), string[3 : 4]
-            index = 5 if character == '?' else separator + 1
+            index = cls.__operator_extent(string, 3) if character == '?' else separator + 1
             if character != '?' and separator < 0:
                 return -1
 
@@ -13674,6 +14854,19 @@ class mangled(object):
                     break
                 continue
             return -1
+
+        @classmethod
+        def __operator_extent(cls, string, index):
+            '''Return the index that follows the code of the operator at the given `index` of the specified Microsoft-mangled `string`.'''
+            code = string[index + 1 : index + 3]
+            if string[index + 1 : index + 4] == '__K':
+                stop = string.find('@', index + 4)
+                return stop + 1 if stop > index + 4 else -1
+            elif code == '__':
+                return index + 4
+            elif code[:1] == '_':
+                return index + 3
+            return index + 2
 
         @classmethod
         def __skip_qualified_name(cls, string, index, frames=None):
@@ -13746,6 +14939,12 @@ class mangled(object):
             character = string[index]
             if character in cls.__numeric_characters:
                 return index + 1
+
+            # a question mark without the letter of a cv-qualifier is a custom
+            # type, which is a name that is terminated by two "@" characters.
+            elif character == '?' and string[index + 1 : index + 2] not in cls.__qualifier_map:
+                stop = string.find('@', index + 1)
+                return stop + 2 if index + 1 < stop and string[stop + 1 : stop + 2] == '@' else -1
             elif character == '?':
                 return cls.__skip_type(string, index + 2) if index + 2 <= length else -1
 
@@ -13756,12 +14955,24 @@ class mangled(object):
                     return cls.__skip_nttp_value(string, index + 1)
                 elif following == '2' and string[index + 2 : index + 3] in cls.__class_keys:
                     return cls.__skip_nttp_value(string, index + 1)
+
+                # a floating-point value in its legacy form is a mantissa and
+                # then an exponent, where a missing exponent is its terminator.
                 elif following == '2':
+                    mantissa = cls.__skip_number(string, index + 2)
+                    exponent = cls.__skip_number(string, mantissa) if mantissa >= 0 else -1
+                    terminated = exponent < 0 and mantissa >= 0 and string[mantissa : mantissa + 1] == '@'
+                    return mantissa + 1 if terminated else exponent
+
+                # the index of a parameter is a number, and a member pointer
+                # has displacements after the symbol of its member function.
+                elif following in {'D', 'Q'}:
+                    return cls.__skip_number(string, index + 2)
+                elif following in {'F', 'G'}:
+                    return cls.__skip_numbers(string, index + 2, cls.__nttp_displacements[following])
+                elif following in {'H', 'I', 'J'}:
                     symbol = cls.__skip_embedded_symbol(string, index + 2)
-                    if symbol >= 0:
-                        displacement = cls.__skip_number(string, symbol)
-                        return symbol if displacement < 0 else displacement
-                    return -1
+                    return cls.__skip_numbers(string, symbol, cls.__nttp_displacements[following])
                 elif following == 'M':
                     cursor = cls.__skip_type(string, index + 2)
                     return -1 if cursor < 0 else cls.__skip_nttp_value(string, cursor)
@@ -13771,20 +14982,41 @@ class mangled(object):
                     extended = string[index + 2 : index + 3]
                     if extended in 'VTZ':
                         return index + 3
-
-                    # a pointer or reference skips the pointer modifiers.
+                    elif string[index + 2 : index + 4] == '$V':
+                        return index + 4
+                    elif extended == 'Y':
+                        return cls.__skip_qualified_name(string, index + 3)
                     elif extended in 'QRSC':
                         index += 3
                         while index < length and string[index] in cls.__pointer_modifiers:
                             index += 1
 
-                        # a reference or pointer template-parameter must be
-                        # followed by a cv-class before its pointee type.
-                        if index >= length:
+                        # an rvalue reference to a function is followed by the
+                        # function, and any other one by a cv-class and a type.
+                        if extended == 'Q' and string[index : index + 1] in cls.__function_pointer_introducers:
+                            return cls.__skip_function_pointer(string, index)
+                        elif index >= length:
                             return -1
                         elif string[index] not in cls.__cv_class:
                             return -1
                         return cls.__skip_type(string, index + 1)
+
+                    # an abominable function type has the qualifiers of a
+                    # member function before its convention, but no class.
+                    elif string[index + 2 : index + 6] == 'A8@@':
+                        index += 6
+
+                        # skip the modifiers that qualify the member function.
+                        while index < length and string[index] in cls.__pointer_modifiers:
+                            index += 1
+
+                        # the cv-qualifier and the convention are required.
+                        if string[index : index + 1] not in cls.__cv_qualifiers:
+                            return -1
+                        elif string[index + 1 : index + 2] not in cls.__calling_conventions:
+                            return -1
+                        index = cls.__skip_type(string, index + 2)
+                        return cls.__skip_parameters(string, index) if 0 <= index < length else -1
 
                     # a function pointer is introduced by its own kind.
                     elif extended == 'A' and string[index + 3 : index + 4] in '678':
@@ -13836,6 +15068,15 @@ class mangled(object):
             return -1
 
         @classmethod
+        def __skip_numbers(cls, string, index, count):
+            '''Skip the given `count` of encoded integers at the given `index` of the specified Microsoft-mangled `string`.'''
+
+            # each integer begins where the one before it was terminated.
+            for _ in range(count):
+                index = cls.__skip_number(string, index) if index >= 0 else -1
+            return index
+
+        @classmethod
         def __skip_nttp_value(cls, string, index):
             '''Skip the value of a non-type template-parameter at the given `index` of the specified Microsoft-mangled `string`.'''
             length, code = len(string), string[index : index + 1]
@@ -13846,23 +15087,13 @@ class mangled(object):
                 return cls.__skip_number(string, index + 1)
             elif code == '@':
                 return index + 1
-
-            # the thunk of a virtual call names its class, its offset, a flat
-            # marker, and then the calling convention that the thunk uses.
-            elif code == '1' and string[index + 1 : index + 5] == '??_9':
-                cursor = cls.__skip_qualified_name(string, index + 5)
-                if 0 <= cursor and string[cursor : cursor + 2] == '$B':
-                    cursor = cls.__skip_number(string, cursor + 2)
-                else:
-                    cursor = -1
-                return cursor + 2 if 0 <= cursor and string[cursor : cursor + 1] == 'A' else -1
-
-            # a pointer or reference names the symbol that it addresses.
             elif code in {'1', 'E'}:
                 return cls.__skip_embedded_symbol(string, index + 1)
-
-            # the address of an array element is the address of the array with
-            # an integer subscript and its terminator for each "C" prefix.
+            elif code in {'F', 'G'}:
+                return cls.__skip_numbers(string, index + 1, cls.__nttp_displacements[code])
+            elif code in {'H', 'I', 'J'}:
+                symbol = cls.__skip_embedded_symbol(string, index + 1)
+                return cls.__skip_numbers(string, symbol, cls.__nttp_displacements[code])
             elif code == 'C':
                 count = length - index - len(string[index:].lstrip('C'))
                 cursor = cls.__skip_nttp_value(string, index + count)
@@ -13922,12 +15153,10 @@ class mangled(object):
                     continue
                 index += 1 if index < length and string[index] in '@Z' else 0
 
-            # figure out if we're done, or there is a throw specification,
-            # where a function type without a terminator ends at "noexcept".
+            # the throw specification is either a "Z" or a "_E" for noexcept,
+            # and a "Z" that follows "_E" ends the list that encloses this one.
             if index < length and string[index] == 'Z':
                 return index + 1
-            elif string[index : index + 2] in {'_E', '_F'} and string[index + 2 : index + 3] == 'Z':
-                return index + 3
             elif string[index : index + 2] == '_E':
                 return index + 2
             return -1
@@ -13996,6 +15225,13 @@ class mangled(object):
                     children.append(child)
                     index += 1
                 member.extend(children)
+            return cls.__function_branch(string, (start, index), member)
+
+        @classmethod
+        def __function_branch(cls, string, range, member):
+            '''Decode the function type that follows the prefix within `range` of the specified Microsoft-mangled `string`, with the `member` branches that the prefix holds.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            length, index = len(string), stop
 
             # the calling convention precedes the result type and parameters.
             if not (0 <= index < length and string[index] in cls.__calling_conventions):
@@ -14033,12 +15269,11 @@ class mangled(object):
                     parameters.append(mangled.branch((index, index + 1), 'parameter', string[index : index + 1], tuple([ellipsis])))
                 index += 1 if 0 <= index < length and string[index] in '@Z' else 0
 
-            # consume the terminator, allowing for a throw specification.
+            # consume the terminator, allowing for a throw specification. a "Z"
+            # after a noexcept "_E" belongs to the list that encloses this one.
             specification = []
             if 0 <= index < length and string[index] == 'Z':
                 index += 1
-            elif string[index : index + 2] in {'_E', '_F'} and string[index + 2 : index + 3] == 'Z':
-                index += 3
             elif string[index : index + 2] == '_E':
                 specification.append(mangled.branch((index, index + 2), 'noexcept', string[index : index + 2], ()))
                 index += 2
@@ -14051,6 +15286,7 @@ class mangled(object):
         @classmethod
         def __skip_function_class(cls, string, index):
             '''Skip the function-class at the given `index` of the specified Microsoft-mangled `string`.'''
+            index = index + 4 if string[index : index + 4] == '$$J0' else index
             length, character = len(string), string[index] if index < len(string) else ''
             if not character:
                 return -1
@@ -14133,17 +15369,21 @@ class mangled(object):
         def __nttp_symbol(cls, string, range=()):
             '''Decode the specified Microsoft-mangled `string` at the given `range` as a non-type template-parameter symbol composed of its tag, embedded symbol, and optional trailing number.'''
             start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-            boundary = cls.__skip_embedded_symbol(string, start + 2)
+
+            # the tag is the code after a "$", or only the code for the value
+            # of a deduced type, and the embedded symbol follows the tag.
+            point = start + 2 if string[start : start + 1] == '$' else start + 1
+            boundary = cls.__skip_embedded_symbol(string, point)
             if boundary < 0:
                 value = string[start : stop]
                 return mangled.branch((start, stop), 'nttp-symbol', value, ())
 
             # first the tag and the embedded symbol that follows it.
-            marker = string[start : start + 2]
-            text = string[start + 2 : boundary]
+            marker = string[start : point]
+            text = string[point : boundary]
             children = [
-                mangled.branch((start, start + 2), 'nttp-tag', marker, ()),
-                mangled.branch((start + 2, boundary), 'symbol', text, ()),
+                mangled.branch((start, point), 'nttp-tag', marker, ()),
+                mangled.branch((point, boundary), 'symbol', text, ()),
             ]
 
             # then an optional trailing number when the parameter has one.
@@ -14157,10 +15397,55 @@ class mangled(object):
             return mangled.branch((start, stop), 'nttp-symbol', value, nodes)
 
         @classmethod
+        def __nttp_value(cls, string, range=()):
+            '''Decode the specified Microsoft-mangled `string` at the given `range` as the value of a non-type template-parameter that follows its type.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+            code = string[start : start + 1]
+
+            # a number is a leaf, and a symbol decomposes like the symbol of a
+            # template argument, but any other value is kept whole as a leaf.
+            if code in {'0', 'A', 'B', '@'}:
+                return mangled.branch((start, stop), 'nttp-number', string[start : stop], ())
+            elif code in {'F', 'G'}:
+                return mangled.branch((start, stop), 'nttp-displacements', string[start : stop], ())
+            elif code in {'1', 'E', 'H', 'I', 'J'} and string[start + 1 : start + 2] == '?' and string[start + 1 : start + 5] != '??_9':
+                return cls.__nttp_symbol(string, (start, stop))
+            elif code in {'1', 'E', 'H', 'I', 'J'} and string[start + 1 : start + 5] == '??_9':
+                return cls.__nttp_vcall(string, (start, stop))
+            return mangled.branch((start, stop), 'nttp-value', string[start : stop], ())
+
+        @classmethod
+        def __nttp_vcall(cls, string, range=()):
+            '''Decode the specified Microsoft-mangled `string` at the given `range` as the address of the thunk for a virtual call, composed of its tag and the name of its class.'''
+            start, stop = range if isinstance(range, tuple) and range else (0, len(string))
+
+            # the tag is the code with the "??_9" of the thunk, after a "$"
+            # unless it is the value of a deduced type, and the class follows.
+            point = start + 6 if string[start : start + 1] == '$' else start + 5
+            boundary = cls.__skip_qualified_name(string, point)
+            qualified_name = cls._skip_qualified_name_(string, point) if 0 <= boundary else ()
+
+            # the thunk is decomposed when the name of its class spans the
+            # whole qualified name, and it is kept as a leaf otherwise.
+            if qualified_name and qualified_name.range == (point, boundary):
+                tag = mangled.branch((start, point), 'nttp-tag', string[start : point], ())
+                children = tag, qualified_name
+            else:
+                children = ()
+            return mangled.branch((start, stop), 'nttp-vcall', string[start : stop], children)
+
+        @classmethod
         def __skip_embedded_symbol(cls, string, index):
             '''Skip a completely nested and mangled symbol at the given `index` of the specified Microsoft-mangled `string`.'''
             boundary = cls.__boundary(string[index:]) if string[index : index + 1] == '?' else -1
-            if boundary < 0:
+
+            # the thunk of a virtual call and a virtual table are special names
+            # without a function-class or a type, so each has its own layout.
+            if string[index : index + 4] == '??_9':
+                return cls.__skip_vcall_symbol(string, index)
+            elif string[index : index + 4] in {'??_7', '??_8'}:
+                return cls.__skip_table_symbol(string, index)
+            elif boundary < 0:
                 return -1
 
             # an embedded symbol is a data-symbol when a storage-class digit
@@ -14174,6 +15459,42 @@ class mangled(object):
                 stop, _ = cls.__skip_extern_function(string, start)
                 return stop
             return cls.__skip_function_signature(string, start)
+
+        @classmethod
+        def __skip_vcall_symbol(cls, string, index):
+            '''Skip the symbol of the thunk for a virtual call at the given `index` of the specified Microsoft-mangled `string`.'''
+            cursor = cls.__skip_qualified_name(string, index + 4) if string[index : index + 4] == '??_9' else -1
+
+            # the class is followed by the offset of the function after a "$B".
+            if 0 <= cursor and string[cursor : cursor + 2] == '$B':
+                cursor = cls.__skip_number(string, cursor + 2)
+            else:
+                cursor = -1
+
+            # then the "A" of a flat thunk and the calling convention it uses.
+            if 0 <= cursor and string[cursor : cursor + 1] == 'A' and string[cursor + 1 : cursor + 2] in cls.__calling_conventions:
+                return cursor + 2
+            return -1
+
+        @classmethod
+        def __skip_table_symbol(cls, string, index):
+            '''Skip the symbol of a virtual table at the given `index` of the specified Microsoft-mangled `string`.'''
+            cursor = cls.__skip_qualified_name(string, index + 4) if string[index : index + 4] in {'??_7', '??_8'} else -1
+
+            # the class is followed by the kind of the table and its qualifier.
+            if cursor < 0:
+                return -1
+            elif string[cursor : cursor + 1] not in {'6', '7'}:
+                return -1
+            elif string[cursor + 1 : cursor + 2] not in cls.__table_qualifiers:
+                return -1
+            cursor += 2
+
+            # each class that the table is for is a qualified name, and an "@"
+            # terminates the list of them, which is empty for most tables.
+            while 0 <= cursor < len(string) and string[cursor] != '@':
+                cursor = cls.__skip_qualified_name(string, cursor)
+            return cursor + 1 if 0 <= cursor < len(string) else -1
 
         @classmethod
         def __skip_extern_function(cls, string, index):
@@ -14211,8 +15532,11 @@ class mangled(object):
             while index < length and string[index] in cls.__pointer_modifiers:
                 index += 1
 
-            # the data-symbol closes with a cv-class.
-            if index < length and string[index] in cls.__cv_class:
+            # the data-symbol closes with a cv-class, but a pointer to a member
+            # closes with the qualifier of the member and then its class.
+            if index < length and string[index] in cls.__member_pointer_introducers:
+                return cls.__skip_qualified_name(string, index + 1)
+            elif index < length and string[index] in cls.__cv_class:
                 return index + 1
             return -1
 
@@ -14225,9 +15549,12 @@ class mangled(object):
             elif index + 1 < length and string[index + 1] in cls.__numeric_characters:
                 value = int(string[index + 1])
                 start = index + 3 if string[index + 2 : index + 3] == '?' else -1
+
+            # any other discriminator is an encoded number, which is also ended
+            # by the "?" that separates it from the symbol that encloses it.
             else:
-                value, start = cls.__decode_number(string, index + 1)
-                start = -1 if value is None else start
+                value, cursor = cls.__decode_number(string, index + 1)
+                start = cursor + 1 if value is not None and string[cursor : cursor + 1] == '?' else -1
 
             # handle the enclosed symbol that should follow.
             if not 0 <= start < length:
@@ -15130,11 +16457,9 @@ class mangled(object):
                 index += 1
 
             # consume the terminator and any trailing exception-specification,
-            # where a function type without a terminator ends at "noexcept".
+            # where "_E" is noexcept, and any "Z" after it ends the outer list.
             if index < length and encoded[index] == 'Z':
                 index += 1
-            elif encoded[index : index + 2] in {'_E', '_F'} and encoded[index + 2 : index + 3] == 'Z':
-                return parameters, 1 + len(parameters), index + 3, names, types, ''
             elif encoded[index : index + 2] == '_E':
                 return parameters, 1 + len(parameters), index + 2, names, types, ' noexcept'
             elif encoded[index : index + 2] == '_F':
