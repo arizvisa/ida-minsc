@@ -5208,6 +5208,35 @@ class mangled(object):
         return ''
 
     @classmethod
+    def carrier(cls, string, position):
+        '''Return a mangled name that declares a variable with the type at `position` of the specified mangled `string`, and the position of the type in that name.'''
+        undecorated, branch = name.stripped(string), position.branch
+        empty = '', cls.position('', (), (), '', (), (), (), (), (), ())
+        encoding = cls.contained(undecorated, branch.range) if undecorated and branch else ''
+
+        # a type that is refused is unable to be carried by any other name.
+        if not encoding:
+            return empty
+
+        # the host of a member is only a name, so it is recomposed as a scope.
+        scheme = 'microsoft' if undecorated.startswith('?') else 'itanium'
+        domain = 'scope' if branch.kind == 'qualified-name' else 'type'
+        prefix, encoded, suffix, _ = cls.recompose(scheme, (domain, encoding), 'variable')
+        result = ''.join([prefix, encoded, suffix])
+
+        # an itanium variable does not encode its type, so it is declared by a
+        # function that has the type as the only one of its parameters instead.
+        types = cls.parameters(result) if scheme == 'itanium' else [cls.type(result)]
+        [typed] = types if len(types) == 1 else [()]
+        if not typed or typed.value != encoded:
+            return empty
+
+        # the qualifiers that are applied by whatever encloses the type are not
+        # a part of its encoding, so they are carried over from the position.
+        resolved = cls.declarator(result, typed)
+        return result, cls._declarator_qualified(resolved, position.qualifiers)
+
+    @classmethod
     def access(cls, string):
         '''Decode the member access-scope of a method or static data member from the specified mangled `string`.'''
         undecorated = name.stripped(string)
