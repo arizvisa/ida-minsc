@@ -6829,6 +6829,18 @@ class mangled(object):
         return ''
 
     @classmethod
+    def contained(cls, string, range):
+        '''Return the encoding within the given `range` of the mangled `string` with each of its back-references made self-contained.'''
+        undecorated = name.stripped(string)
+        if not undecorated:
+            return ''
+        elif undecorated.startswith('?'):
+            return cls.microsoft.contained(undecorated, range)
+        elif undecorated.startswith(('_Z', '__Z')):
+            return cls.itanium.contained(undecorated, range)
+        return ''
+
+    @classmethod
     def access(cls, string):
         '''Decode the member access-scope of a method or static data member from the specified mangled `string`.'''
         undecorated = name.stripped(string)
@@ -8491,7 +8503,7 @@ class mangled(object):
                 if base and base.kind != 'function-type' and cls.__regex_function_form.match(inner):
                     inner = sites[base.range] = ''
                 left, _ = base.range if base else (stop, stop)
-                form = "{:s}{:s}".format(encoding[start : left], inner) if inner else ''
+                form = cls.__resolve_qualifiers(encoding[start : left], inner) if inner else ''
                 table.append((node.range, form, ''))
                 return form
 
@@ -8514,6 +8526,27 @@ class mangled(object):
             # register the completed qualifier form as the antecedent.
             table.append((node.range, form, ''))
             return form
+
+        @classmethod
+        def __resolve_qualifiers(cls, qualifiers, form):
+            '''Return the resolved `form` of a type with the specified cv `qualifiers` applied to it in the way that the mangling rules require.'''
+
+            # a reference is never qualified, so the qualifiers are dropped.
+            if form[:1] in cls.__ref_qualifiers:
+                return form
+
+            # an array does not have any qualifiers, since they are always
+            # applied to its element, which is encoded after each bound.
+            stop, branch = cls._skip_argument_(form, 0) if form[:1] == 'A' else (0, ())
+            if branch and branch.kind == 'array-type' and len(branch.children) == 2:
+                bound, element = branch.children
+                return "{:s}{:s}".format(bound.value, cls.__resolve_qualifiers(qualifiers, element.value))
+
+            # each qualifier is encoded only once and always in the same order.
+            unqualified = form.lstrip('rVK')
+            leading = form[:len(form) - len(unqualified)]
+            iterable = (character for character in 'rVK' if character in qualifiers or character in leading)
+            return "{:s}{:s}".format(''.join(iterable), unqualified)
 
         @classmethod
         def __resolve_named(cls, encoding, node, arguments, table, sites, resolved):
@@ -9376,9 +9409,18 @@ class mangled(object):
             for range in insides:
                 enclosing = [(span, node) for _, span, node in nodes if Ffilterwith(*span)(range)]
 
-                # check the form to figure out which key to use.
+                # any qualifiers in front of a reference or an array change the
+                # encoding of it, so use the node that they were resolved with.
+                left, right = range
                 form = sites[range]
-                if form[:1] != 'N':
+                iterable = ((sleft, sright) for (sleft, sright), node in enclosing if sright == right)
+                qualified = [(sleft, sright) for sleft, sright in iterable if not encoding[sleft : left].strip('rVKRO')]
+
+                # check the form to figure out which key to use.
+                if form[:1] in {'R', 'O', 'A', 'r', 'V', 'K'} and qualified:
+                    [span] = qualified[-1:]
+                    key = span, resolved[span]
+                elif form[:1] != 'N':
                     key = range, form
                 elif form[-1:] != 'E':
                     key = range, form
