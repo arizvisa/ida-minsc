@@ -6774,7 +6774,7 @@ class mangled(object):
 
     @classmethod
     def components(cls, string, *branch):
-        '''Return the position of each component from the name at `branch` of the specified mangled `string`, or from the name that the `string` declares, with its template arguments.'''
+        '''Return the position of each component from the name at `branch` of the specified mangled `string`.'''
         undecorated = name.stripped(string)
         if undecorated.startswith('?'):
             groups = cls.microsoft.components(*branch) if branch else cls.microsoft.name_components(undecorated)
@@ -6783,12 +6783,19 @@ class mangled(object):
         else:
             groups = []
 
-        # a component is only described by its encoding and its arguments.
+        # a component is only described by its encoding and what it is given.
         empty, positions = cls.position('component', (), (), '', (), (), (), (), (), ()), []
-        for component, arguments in groups:
-            iterable = (cls.declarator(undecorated, argument) for argument in arguments)
-            positions.append(empty._replace(branch=component, arguments=tuple(iterable)))
+        for component, arguments, parameters in groups:
+            arguments, parameters = ([cls.declarator(undecorated, item) for item in items] for items in [arguments, parameters])
+            positions.append(empty._replace(branch=component, arguments=tuple(arguments), parameters=tuple(parameters)))
         return positions
+
+    @classmethod
+    def _branch_moved(cls, branch, offset):
+        '''Move the range of the specified `branch` and everything beneath it forward by the given `offset`.'''
+        start, stop = branch.range
+        children = (cls._branch_moved(child, offset) for child in branch.children)
+        return branch._replace(range=(start + offset, stop + offset), children=tuple(children))
 
     @classmethod
     def _declarator_qualified(cls, position, qualifiers):
@@ -6801,7 +6808,7 @@ class mangled(object):
             return position._replace(target=target)
 
         # a reference is never qualified, so the ones for the type that is
-        # spelled by a substitution are dropped when it is a reference.
+        # decoded by a substitution are dropped when it is a reference.
         elif kind in {'reference', 'rvalue-reference'}:
             return position
 
@@ -7992,44 +7999,72 @@ class mangled(object):
             return result
 
         @classmethod
+        def __local_components(cls, branch):
+            '''Return the branch, the template arguments, and the parameters for each component of the scope or the entity of a local name at the specified `branch`.'''
+            components = [component for child in branch.children[:1] for component in cls.components(child)]
+            value = branch.value
+
+            # a string literal is an entity that does not have any name.
+            if branch.kind == 'entity' and (value == 's' or value.startswith('s_')):
+                return [(branch, [], [])]
+            elif branch.kind != 'enclosing' or not components:
+                return components
+
+            # the signature of the function follows its name, and it begins
+            # with the type of its result when that function is a template.
+            count = 2 if cls.__has_result_type(''.join(['_Z', value])) else 1
+            parameters = [child for child in branch.children[count:]]
+            if [(parameter.kind, parameter.value) for parameter in parameters] == [('builtin', 'v')]:
+                parameters = []
+
+            # the function that has the parameters is the last component.
+            component, arguments, _ = components.pop()
+            return components + [(component, arguments, parameters)]
+
+        @classmethod
         def components(cls, branch):
-            '''Return the branch and the template arguments for each component of the name at the specified `branch`.'''
+            '''Return the branch, the template arguments, and the parameters for each component of the name at the specified `branch`.'''
             kind, children = (branch.kind, branch.children) if branch else ('', ())
             groups = [child for child in children if child.kind == 'template-arguments']
 
             # a local name begins with the function that is the scope of it.
             if kind == 'local-name':
-                scopes = [inner for child in children if child.kind in {'enclosing', 'entity'} for inner in child.children[:1]]
-                return [component for scope in scopes for component in cls.components(scope)]
+                return [component for child in children for component in cls.__local_components(child)]
             elif kind == 'std-type' and len(children) == 2:
                 scope, inner = children
-                return [(scope, [])] + cls.components(inner)
+                return [(scope, [], [])] + cls.components(inner)
+            elif kind == 'encoding-name' and branch.value.startswith('St'):
+                (start, stop), value = branch.range, branch.value
+                scope = mangled.branch((start, start + 2), 'substitution', value[:2], ())
+                leaf = mangled.branch((start + 2, stop), kind, value[2:], children)
+                return [(scope, [], [])] + cls.components(leaf)
             elif kind in {'encoding-name', 'described-type', 'qualified-argument'} and children and not groups:
                 return cls.components(children[-1])
             elif kind != 'nested-name':
                 wrapped = [child for child in children if child.kind in {'name', 'named-type'}]
                 nested = cls.components(wrapped[-1]) if wrapped and not groups else []
                 [group] = groups[-1:] if groups else [()]
-                return nested if nested else [(branch, cls.__group_arguments(group))]
+                return nested if nested else [(branch, cls.__group_arguments(group), [])]
 
             # the template of a constructor is a component without a name, so
             # its arguments belong to the component that comes before it.
-            result = []
+            result, previous = [], ''
             for child in children:
                 unnamed = [inner.kind for inner in child.children] == ['template-arguments']
-                if child.kind != 'component':
+                tag, previous = previous == 'B', child.value
+                if child.kind != 'component' or child.value in {'L', 'B'} or tag:
                     continue
                 elif unnamed and result:
-                    component, _ = result.pop()
+                    component, _, _ = result.pop()
                 else:
                     component = child
-                [(_, arguments)] = cls.components(child)[-1:]
-                result.append((component, arguments))
+                [(_, arguments, parameters)] = cls.components(child)[-1:]
+                result.append((component, arguments, parameters))
             return result
 
         @classmethod
         def name_components(cls, string):
-            '''Return the branch and the template arguments for each component of the name declared by the specified Itanium-mangled `string`.'''
+            '''Return the branch, the template arguments, and the parameters for each component of the name declared by the specified Itanium-mangled `string`.'''
             encoding = cls.__itanium_entity_encoding(string)
             branch = cls._skip_encoding_name_(string, len(string) - len(encoding)) if encoding else ()
             return cls.components(branch) if branch else []
@@ -8327,7 +8362,7 @@ class mangled(object):
                 record = cls.__integer_reference(stripped, inner, tuple([argument]))
 
                 # an integer literal is referenced with its value, while any
-                # other literal only references the type that it is spelled by.
+                # other literal only references the type that it is decoded by.
                 if record:
                     references.append(record)
                 elif inner.kind == 'literal':
@@ -8414,7 +8449,7 @@ class mangled(object):
             else:
                 flag, label = idaapi.FF_UNK, ''
 
-            # a recognized data or thunk prefix maps its spelling to the slug.
+            # a recognized data or thunk prefix maps its label to the slug.
             if label:
                 return 'itanium', flag, cls.__operators__.get(label, label)
 
@@ -8424,7 +8459,7 @@ class mangled(object):
                 slug = cls.__operators__.get('operator<cast>', 'function')
                 return 'itanium', idaapi.FF_CODE, slug
 
-            # decode the structor and map its spelling to the correct slug.
+            # decode the structor and map its variant to the correct slug.
             elif kind in {'operator', 'constructor', 'destructor', 'template-operator'}:
                 slug = cls.__operators__.get(operator, 'function')
                 return 'itanium', idaapi.FF_CODE, slug
@@ -9059,7 +9094,7 @@ class mangled(object):
             code = encoding[index : index + 2]
 
             # a literal operator, or the operator of a vendor that is numbered
-            # by its arity, is followed by the name that it is spelled with.
+            # by its arity, is followed by the name that it is demangled with.
             if code == 'li':
                 return cls.__skip_source_name(encoding, index + 2)
             elif code[:1] == 'v' and code[1:] in cls.__numeric_characters:
@@ -10631,7 +10666,7 @@ class mangled(object):
                 scope = tuple(specialization)
                 result = ''
 
-            # any templated function spells its return type before parameters.
+            # any templated function decodes its return type before parameters.
             elif specialization:
                 scope = tuple(specialization)
                 parsed = cls.__parse_type(encoding, scope, substitutions, declarators, steps, cursor)
@@ -10663,7 +10698,7 @@ class mangled(object):
                 clause, cursor, substitutions, declarators, steps = parsed
                 constraint = ' requires {:s}'.format(clause)
 
-            # a lone "void" parameter spells an empty parameter list.
+            # a lone "void" parameter demangles as an empty parameter list.
             if parameters == ['void']:
                 parameters = []
 
@@ -10822,8 +10857,8 @@ class mangled(object):
             if encoding[cursor : cursor + 1] != 'E':
                 raise internal.exceptions.InvalidFormatError(u"{:s}.__parse_closure_type({!r}, {:d}) : The closure parameter list is not terminated by the expected \"E\".".format('.'.join([__name__, cls.__name__]), encoding, index))
 
-            # a lone "void" parameter spells an empty list, and the trailing
-            # digits select the ordinal within the scope of the lambda.
+            # a lone "void" parameter demangles as an empty list, and the
+            # trailing digits select the ordinal within the scope of the lambda.
             cursor += 1
             scan = cursor
             while scan < length and encoding[scan] != '_':
@@ -11077,7 +11112,7 @@ class mangled(object):
             elif pair == 'sp':
                 return cls.__parse_pack_expansion(encoding, arguments, substitutions, declarators, steps, index)
 
-            # a "sizeof" over a captured pack spells each of its elements.
+            # a "sizeof" over a captured pack decodes each of its elements.
             elif pair == 'sP':
                 elements, index = [], index + 2
                 while index < length and encoding[index] != 'E':
@@ -11092,7 +11127,7 @@ class mangled(object):
             elif pair in {'tl', 'il'}:
                 prefix, index = '', index + 2
 
-                # a typed initializer spells its type before the braces.
+                # a typed initializer decodes its type before the braces.
                 if pair == 'tl':
                     parsed = cls.__parse_type(encoding, arguments, substitutions, declarators, steps, index)
                     prefix, index, substitutions, declarators, steps = parsed
@@ -11108,7 +11143,7 @@ class mangled(object):
                 text = '{:s}{{{:s}}}'.format(prefix, cls.__join_list(items))
                 return text, index, substitutions, declarators, steps
 
-            # an unresolved operator name spells the operator as an id.
+            # an unresolved operator name demangles the operator as an id.
             elif pair == 'on':
                 code = encoding[index + 2 : index + 4]
                 glyph = cls.__expression_binary.get(code) or cls.__expression_unary.get(code)
@@ -11392,8 +11427,8 @@ class mangled(object):
             # assemble the signature once the terminator is reached.
             if encoding[cursor : cursor + 1] == 'E':
                 signature = '{:s}({:s})'.format(name, cls.__join_list(parameters)) if parameters else name
-                spelled = '{:s} {:s}'.format(result, signature) if result else signature
-                return spelled, cursor + 1, substitutions, declarators, steps
+                demangled = '{:s} {:s}'.format(result, signature) if result else signature
+                return demangled, cursor + 1, substitutions, declarators, steps
             raise internal.exceptions.InvalidFormatError(u"{:s}.__parse_external_name({!r}, {:d}) : The external name is not terminated by the expected \"E\".".format('.'.join([__name__, cls.__name__]), encoding, index))
 
         @classmethod
@@ -11583,7 +11618,7 @@ class mangled(object):
             '''Parse a source name from the Itanium-mangled `encoding` at the given `index`.'''
             length, cursor = cls.__read_decimal_length(encoding, index)
 
-            # read the name, spelling an anonymous namespace as IDA does it.
+            # read the name, using an anonymous namespace as the disassembler.
             text, cursor = encoding[cursor : cursor + length], cursor + length
             if text.startswith('_GLOBAL__N_'):
                 text = "`{:s}'".format('anonymous namespace')
@@ -11605,8 +11640,6 @@ class mangled(object):
                 operator_name = cls.__operator_itanium[pair]
                 if operator_name == 'operator<cast>':
                     return cls.__parse_conversion_operator_name(encoding, arguments, substitutions, declarators, steps, index)
-
-                # a literal operator is spelled with the name that follows it.
                 elif pair == 'li':
                     suffix, index = cls.__parse_source_name(encoding, index + 2)
                     operator_name = '{:s} {:s}'.format(operator_name, suffix)
@@ -11893,11 +11926,11 @@ class mangled(object):
 
         @classmethod
         def integer(cls, kind, value, *cast):
-            '''Render the integer `value` of type `kind` as a C constant that is cast to `kind` when `cast` is true and the constant cannot spell its type.'''
+            '''Render the integer `value` of type `kind` as a C constant that is cast to `kind` when `cast` is true and the constant cannot decode its type.'''
             [casted] = cast if cast else [False]
             number = '{:d}'.format(value) if isinstance(value, types.integer) else value
 
-            # a boolean is spelled by its keyword and a suffixed type by its
+            # a boolean is decoded by its keyword and a suffixed type by its
             # suffix, so only a constant of any other type needs the cast.
             if kind == 'bool' and number == '0':
                 return 'false'
@@ -12565,7 +12598,7 @@ class mangled(object):
         }
 
         # the codes of an empty pack and of the separator between two packs,
-        # which are spelled in a list of template arguments but are not one.
+        # which are decoded in a list of template arguments but are not one.
         __pack_markers = frozenset({'$S', '$$V', '$$$V', '$$Z'})
 
         # the qualifiers that a virtual table has after the kind of the table.
@@ -12585,7 +12618,7 @@ class mangled(object):
         __storageless_function_classes = frozenset('YZ')
         __special_name_prefixes = frozenset('$A')
 
-        # the special names of a function that are spelled in backticks, and
+        # the special names of a function that are surrounded in backticks, and
         # those of a function that is named for the variable that it runs for.
         __dynamic_operators = frozenset({
             'dynamic initializer for',
@@ -13104,7 +13137,7 @@ class mangled(object):
                     return stop, mangled.branch((start, stop), 'nttp-deduced', string[start : stop], children)
 
                 # a doubled dollar sign introduces an extended parameter kind,
-                # and a third one is another spelling of the empty pack.
+                # and a third one is another demangling of the empty pack.
                 elif following == '$':
                     extension = string[index + 2 : index + 3]
 
@@ -13256,7 +13289,7 @@ class mangled(object):
                 key = mangled.branch((start, start + 2), 'enum-key', string[start : start + 2], ())
                 return stop, mangled.branch((start, stop), 'enum-type', string[start : stop], (key, name))
 
-            # a primitive type is spelled with a single character.
+            # a primitive type is encoded with a single character.
             elif character in cls.__primitive_types:
                 return index + 1, mangled.branch((start, start + 1), 'primitive', string[start : start + 1], ())
 
@@ -13508,14 +13541,14 @@ class mangled(object):
             if kind != 'cast':
                 return (), nullbranch
 
-            # decode the declarator that spells the cast target type.
+            # decode the declarator that retrieves the cast target type.
             boundary, names, types, localscope = cls.__register_function_name(encoded)
             decoded = cls.__decode_function_class(encoded, boundary)
             isdata = True if decoded and decoded.get('data', False) else False
             start = cls.__skip_function_class(encoded, boundary) if 0 <= boundary < len(encoded) else -1
             parseable = not isdata and 0 <= start < len(encoded) and encoded[start] != '@'
 
-            # only a parseable declarator can spell the cast target type.
+            # only a parseable declarator can retrieve the cast target type.
             if parseable:
                 text, stop, _, _ = cls.__decode_declarator(encoded, start, localscope, names, types)
             else:
@@ -13611,11 +13644,11 @@ class mangled(object):
             if string.startswith('??'):
                 kind, operator = cls.operator(original)
 
-                # map the operator spelling to its fine slug, keeping the
-                # hyphenated spelling when the table has no entry for it.
+                # map the operator demangling to its fine slug, keeping the
+                # hyphenated variation when the table has no entry for it.
                 key = 'operator<cast>' if kind == 'cast' else operator
-                spelling = operator.replace(' ', '-') if operator else 'cast'
-                slug = cls.__operators__.get(key, spelling) if key else None
+                hyphenated = operator.replace(' ', '-') if operator else 'cast'
+                slug = cls.__operators__.get(key, hyphenated) if key else None
 
                 # an RTTI structure refines its coarse slug using the subtype.
                 if operator == 'RTTI':
@@ -13894,7 +13927,7 @@ class mangled(object):
             elif decoded.get('data', False):
                 return ''
 
-            # decode the declarator that spells the function's return type.
+            # decode the declarator that demangles the function return type.
             index = cls.__skip_function_class(encoded, boundary)
             if 0 <= index < len(encoded) and encoded[index] == '@':
                 text = 'void'
@@ -13937,7 +13970,7 @@ class mangled(object):
             elif not encoded.startswith('?'):
                 return ''
 
-            # an RTTI type-descriptor spells its described type right after the
+            # an RTTI type-descriptor decodes its described type right after the
             # record prefix, and the demangler renders its keyword first.
             elif encoded.startswith('??_R0'):
                 _, branch = cls._skip_type_(encoded, 5)
@@ -13953,7 +13986,7 @@ class mangled(object):
             if not decoded:
                 return ''
 
-            # a data-symbol spells its type after its storage-class digit, and
+            # a data-symbol decodes its type after its storage-class digit, and
             # its keyword is rendered first for a global or a local static.
             elif decoded.get('data', False):
                 if encoded[boundary : boundary + 1] in {'3', '4'}:
@@ -13961,7 +13994,7 @@ class mangled(object):
                     return cls.__tag_from_type(branch)
                 return ''
 
-            # a function spells its leading type as its return-type, whose
+            # a function decodes its leading type as its return-type, whose
             # keyword is only rendered first for a function that is global.
             elif decoded.get('access', '') != 'global':
                 return ''
@@ -14068,24 +14101,42 @@ class mangled(object):
             return [inner for argument in arguments for inner in argument.children]
 
         @classmethod
+        def __local_scope_components(cls, branch):
+            '''Return the branch, the template arguments, and the parameters of the enclosing symbol and of the discriminator for the local scope at the specified `branch`.'''
+            [discriminator, enclosing] = branch.children
+            offset, _ = enclosing.range
+            components = cls.name_components(enclosing.value)
+            [(_, arguments, _)] = components[-1:] if components else [((), [], [])]
+            parameters = cls.parameters(enclosing.value)
+            if [(parameter.kind, parameter.value) for parameter in parameters] == [('primitive', 'X')]:
+                parameters = []
+            arguments, parameters = ([mangled._branch_moved(item, offset) for item in items] for items in [arguments, parameters])
+            return [(enclosing, arguments, parameters), (discriminator, [], [])]
+
+        @classmethod
         def components(cls, branch):
-            '''Return the branch and the template arguments for each component of the name at the specified `branch`.'''
+            '''Return the branch, the template arguments, and the parameters for each component of the name at the specified `branch`.'''
             kind, children = (branch.kind, branch.children) if branch else ('', ())
             names = [child for child in children if child.kind in {'qualified-name', 'class-type', 'enum-type', 'cv-type', 'type'}]
 
             # a type is named by the qualified name that is inside of it.
             if kind != 'qualified-name':
-                return cls.components(names[-1]) if names else [(branch, [])]
+                return cls.components(names[-1]) if names else [(branch, [], [])]
 
-            # a name begins with its leaf, and everything that is after a local
-            # scope is a part of the symbol for the function that encloses it.
-            scopes = [index for index, child in enumerate(children) if child.kind == 'local-scope']
-            [stop] = scopes[:1] if scopes else [len(children)]
-            return [(child, cls.__component_arguments(child)) for child in children[:stop]][::-1]
+            # a name begins with its leaf, and it ends with the local scope
+            # that has the symbol of the function that encloses all of it.
+            result = []
+            for child in children[::-1]:
+                if child.kind == 'local-scope':
+                    result.extend(cls.__local_scope_components(child))
+                else:
+                    result.append((child, cls.__component_arguments(child), []))
+                continue
+            return result
 
         @classmethod
         def name_components(cls, string):
-            '''Return the branch and the template arguments for each component of the name declared by the specified Microsoft-mangled `string`.'''
+            '''Return the branch, the template arguments, and the parameters for each component of the name declared by the specified Microsoft-mangled `string`.'''
             _, record = cls._rtti_(string) if string.startswith('??_R') else ((), ())
             described = [child for child in record.children if child.kind == 'qualified-name'] if record else []
             start = cls.__skip_operator(string) if string[1 : 2] == '?' else 1
@@ -14108,7 +14159,7 @@ class mangled(object):
             point, _ = qualified.range if qualified else (start, start)
             stop = point if point > 0 else len(string)
             leaf = mangled.branch((1, stop), 'component', string[1 : stop], branch.children if branch else ())
-            return result + [(leaf, cls.__component_arguments(leaf))]
+            return result + [(leaf, cls.__component_arguments(leaf), [])]
 
         @classmethod
         def declarator(cls, branch):
@@ -14407,7 +14458,7 @@ class mangled(object):
             '''Return whether the integral type at the given `range` of the Microsoft-mangled `string` holds no back-references.'''
             start, stop = range if isinstance(range, tuple) and range else (0, len(string))
 
-            # a builtin type has no name, and an enumeration spells its name
+            # a builtin type has no name, and an enumeration decodes its name
             # only after the code that its underlying integer type is given.
             if '@' not in string[start : stop]:
                 return True
@@ -15421,7 +15472,7 @@ class mangled(object):
             result = mangled.branch((index, stop), 'result', string[index : stop], tuple(iterable))
             index = stop
 
-            # a single "X" spells an empty parameter list, otherwise each
+            # a single "X" decodes an empty parameter list, otherwise each
             # parameter type runs up to the "@" or "Z" terminator of the list.
             parameters = []
             if 0 <= index < length and string[index] == 'X':
@@ -15911,8 +15962,8 @@ class mangled(object):
 
                 # a pointer takes the address of the decoded symbol.
                 if cursor >= 0:
-                    spelling = '&{:s}' if code == '1' else '{:s}'
-                    return spelling.format(text), cursor, names, types
+                    decoding = '&{:s}' if code == '1' else '{:s}'
+                    return decoding.format(text), cursor, names, types
                 return '', -1, names, types
 
             # the address of an array element marks each subscript with a "C",
@@ -16033,7 +16084,7 @@ class mangled(object):
             else:
                 fraction = '{:s}.{:s}'.format(digits[0], digits[1:])
 
-            # a negative mantissa is spelled with its sign.
+            # a negative mantissa is decoded with its sign.
             sign = '-' if negative else ''
             return '{:s}{:s}e{:d}'.format(sign, fraction, exponent), index
 
@@ -16213,7 +16264,7 @@ class mangled(object):
                 leaf = '~{:s}'.format(cls.__assemble_name(tokens[:1]))
 
             # a conversion operator is followed by its result type, which its
-            # caller appends, and a coroutine operator spells its keyword.
+            # caller appends, and a coroutine operator decodes its keyword.
             elif label == 'operator<cast>':
                 leaf = 'operator'
             elif label == 'co_await':
@@ -16708,7 +16759,7 @@ class mangled(object):
                     qualifiers.append(('const', held_const or character in 'QS'))
                     qualifiers.append(('volatile', held_volatile or character in 'RS'))
 
-                    # only the qualifiers that are present spell the level.
+                    # only the qualifiers that are present decode the level.
                     own = [qualifier for qualifier, present in qualifiers if present]
                     level = '*{:s}'.format(' '.join(own))
 
@@ -16784,7 +16835,7 @@ class mangled(object):
             held = ' '.join(itertools.chain([element], qualifiers))
             bounds = ''.join('[{:d}]'.format(dimension) if dimension else '[]' for dimension in dimensions)
 
-            # a bare array spells its bounds right after the element type.
+            # a bare array decodes its bounds right after the element type.
             if not pointers and reference not in cls.__reference_suffix:
                 return '{:s} {:s}'.format(held, bounds)
 
@@ -18382,7 +18433,7 @@ class mangled(object):
         index += 4 if codes[index : index + 4] == '$FN$' else 0
         index += 4 if codes[index : index + 4] == '$PR$' else 0
 
-        # spell the decoded prototype back into a readable declaration.
+        # render the decoded prototype back into a readable declaration.
         iterable = filter(None, ['const' if 'K' in cvref else '', 'volatile' if 'V' in cvref else ''])
         filtered = [qualifier for qualifier in iterable]
         cvtext = " {:s}".format(' '.join(filtered)) if filtered else ''
