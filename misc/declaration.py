@@ -13488,6 +13488,10 @@ class mangled(object):
         @classmethod
         def classify(cls, original, string):
             '''Classify the specified Microsoft-mangled `string` using the given `original` string.'''
+
+            # a suffix such as "_SEH" can follow the "Z" that ends a function,
+            # so without it the function-class is what identifies a function.
+            prototype = string.endswith('Z') or cls.__function_class(string).get('data') is False
             if string.startswith('??'):
                 kind, operator = cls.operator(original)
 
@@ -13507,7 +13511,7 @@ class mangled(object):
                     return 'microsoft', idaapi.FF_DATA, slug or 'special'
                 elif kind == 'special' and operator in cls.__microsoft_code_kinds:
                     return 'microsoft', idaapi.FF_CODE, slug or 'special'
-                elif not string.endswith('Z'):
+                elif not prototype:
                     if kind == 'template-function':
                         return 'microsoft', idaapi.FF_DATA, 'data'
                     return 'microsoft', idaapi.FF_DATA, slug or 'data'
@@ -13520,7 +13524,7 @@ class mangled(object):
                 elif kind == 'template-operator':
                     return 'microsoft', idaapi.FF_CODE, slug
                 return 'microsoft', idaapi.FF_CODE, slug or kind
-            elif string.endswith('Z'):
+            elif prototype:
                 return 'microsoft', idaapi.FF_CODE, 'function'
             elif cls.local(string):
                 return 'microsoft', idaapi.FF_DATA, 'local-static'
