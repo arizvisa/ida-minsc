@@ -8328,7 +8328,7 @@ class mangled(object):
         def __resolve_component(cls, encoding, component, position, arguments, table, sites, resolved):
             '''Resolve the nested-name `component` at the given `position` of `encoding` using the template `arguments` of the function, resolving any back-reference against `table`, recording its usage in `sites`, and the `resolved` forms.'''
             start, stop = component.range
-            lead, following = encoding[start : start + 2]
+            lead, following = encoding[start : start + 1], encoding[start + 1 : start + 2]
 
             # the optional template-argument group is the second child, whose
             # start bounds the name part of the component when it is present.
@@ -18773,7 +18773,7 @@ class mangled(object):
         @classmethod
         def __decode_function_pointer(cls, encoded, index, localscope, names, types, pointers, reference):
             '''Decode the function pointer in `encoded` at the given `index` using the `localscope` flag and the back-reference `names` and `types` with the given `pointers` that address the function and their `reference` qualifier.'''
-            kind, length = encoded[index], len(encoded)
+            kind, length = encoded[index : index + 1], len(encoded)
 
             # the class of a member function registers its name fragments and
             # then prefixes the pointers that address the member function.
