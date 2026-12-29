@@ -15831,7 +15831,7 @@ class mangled(object):
                     index = int(string[start : stop])
 
                     # abort on a name back-reference out of range, or on one
-                    # after a placeholder for a name that no fragment spells.
+                    # after a placeholder for a name that no fragment decodes.
                     if not 0 <= index < len(names):
                         raise internal.exceptions.UnsupportedCapability(u"{:s}.resolve({!r}, {:d}) : The \"{:s}\" construct could not be made self-contained due to it being unsupported.".format('.'.join([__name__, cls.__name__]), string, start, 'name-backref'))
                     elif not all(names[:index + 1]):
@@ -16002,7 +16002,7 @@ class mangled(object):
             '''Resolve the non-type template-parameter `node` of `string` against the `names` and `types` tables, recording usages in `sites` and the `resolved` forms.'''
             start, stop = node.range
 
-            # an integer, an empty pack, or any other value only spelled with
+            # an integer, an empty pack, or any other value only decoded with
             # its numbers is self-contained and registers nothing at all.
             if node.kind in {'nttp-integer', 'nttp-empty', 'nttp-float', 'nttp-parameter', 'nttp-displacements', 'nttp-number'}:
                 return string[start : stop]
@@ -16037,7 +16037,7 @@ class mangled(object):
                 form = cls.__resolve_qualified(string, qualified, names, types, resolved, sites)
                 code = tag.value[1 : 2] if tag.value[:1] == '$' else tag.value[:1]
 
-                # no fragment can spell the name of the thunk, so a placeholder
+                # no fragment can decode the name of the thunk, so a placeholder
                 # stands for it unless one is there or the names are all used.
                 if code in {'1', 'H', 'I', 'J'} and '' not in names and len(names) < cls.__backref_cap:
                     names.append('')
@@ -16138,7 +16138,7 @@ class mangled(object):
                 trailing = {'@'}
 
             # a function has its function-class and then its result, which is
-            # spelled as an "@" for a structor, and neither is ever registered.
+            # decoded as an "@" for a structor, and neither is ever registered.
             else:
                 cursor, trailing = cls.__skip_function_class(string, cursor), {'@', 'Z'}
 
