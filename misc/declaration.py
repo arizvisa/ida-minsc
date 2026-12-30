@@ -807,46 +807,47 @@ class extract(object):
                 cuddled = rest.strip()
                 word, _, rest = cuddled.partition(' ')
 
-            # if its a pointer decoration or a member-pointer, then we found it.
+            # if its a pointer decoration, then we found the declarator.
             if cuddled and cuddled[0] in {'*', '&'}:
                 return True
-            elif re.match(r'[^()]*::\*', cuddled):
-                return True
-            return False
+
+            # the class of a member-pointer has no space or comma before the
+            # "::*", since those are what separates the types of parameters.
+            point = left + 1 + string[left + 1 : right - 1].rindex(cuddled)
+            iterable = (sleft for sleft, sright in tree.get(left, []) if point <= sleft and string[sleft : sright] in {' ', ',', '*'})
+            boundary = next(iterable, right - 1)
+            return string[point : boundary].endswith('::') and string[boundary : boundary + 1] == '*'
 
         def Fend(range):
             '''Return the end of the operator token at the given `range`, clamped to where its parameter list begins.'''
             index, stop = range
             pointer, previous = False, None
+
+            # a conversion is followed by a space and the type of its target.
+            following = string[index + len(keyword) : stop]
+            conversion = re.match(r'\s+(?!(?:new|delete|co_await)\b|")', following)
+
+            # iterate through all of the groups for the specified range.
             for left, right in sorted(groups):
                 if left <= index:
                     continue
                 elif left >= stop:
                     break
-
-                # an "[N]" array shape belongs to a declarator target, so keep
-                # scanning past it rather than treating it as a parameter list.
                 elif string[left : left + 1] + string[right - 1 : right] != '()':
                     pointer, previous = False, right
                     continue
-
-                # the call operator's "()" is no parameter list to clamp at.
                 elif string[index : left].rstrip().endswith(keyword):
                     pointer, previous = False, right
                     continue
-
-                # a "(*)"/"(&)"/"(__cdecl *)" declarator introduces a pointer
-                # or reference target whose own shape group follows it.
                 elif Fpointer((left, right)):
                     pointer, previous = True, right
                     continue
-
-                # the shape groups "()", "(int)" that're immediately following a
-                # declarator belongs to the target, not to the operator.
                 elif pointer and previous is not None and not string[previous : left].strip():
                     pointer, previous = False, right
                     continue
-
+                elif conversion and string[left + 1 : right - 1].strip() not in {'', 'void'}:
+                    pointer, previous = False, right
+                    continue
                 return left
             return stop
 
