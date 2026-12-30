@@ -4727,6 +4727,17 @@ class name(object):
     __microsoft_characters__ = frozenset(itertools.chain(__alphaupper_characters__, __alphalower_characters__))
     __itanium_characters__ = frozenset(itertools.chain(__numeric_characters__, __alphaupper_characters__))
 
+    # the codes that follow a "T" in the declaration of a template parameter.
+    __template_parameter_declarations__ = frozenset('ynktp')
+
+    # the number of operands of each operator in an Itanium expression that
+    # takes a fixed number of them, keyed by the code of that operator.
+    __itanium_expression_arity__ = {code : arity for arity, codes in [
+        (1, ['ps', 'ng', 'de', 'nt', 'co', 'ad', 'pp', 'mm', 'sz', 'az', 'tw', 'dl', 'da', 'te', 'nx', 'sp', 'sZ', 'gs', 'aw']),
+        (2, ['pl', 'mi', 'ml', 'dv', 'rm', 'an', 'or', 'eo', 'ls', 'rs', 'eq', 'ne', 'aS', 'lt', 'gt', 'le', 'ge', 'ss', 'aa', 'oo', 'cm', 'pL', 'mI', 'mL', 'dV', 'rM', 'aN', 'oR', 'eO', 'lS', 'rS', 'ix', 'dx', 'ds', 'pm']),
+        (3, ['qu', 'dX']),
+    ] for code in codes}
+
     # the atbash body encodes a digit as "Z" for zero down to "Q" for nine.
     __precompiled_digits = {character : str(digit) for digit, character in enumerate('ZYXWVUTSRQ')}
 
@@ -4998,12 +5009,17 @@ class name(object):
 
     @classmethod
     def __operator_balanced(cls, string, range, depth):
-        '''Return whether the text within `range` of the specified `string` closes at most `depth` angle brackets before a parameter list begins.'''
+        '''Return whether the text within `range` of the specified `string` closes at most `depth` angle brackets outside of its parentheses.'''
         start, stop = range if isinstance(range, tuple) and range else (0, len(string))
-        level = 0
+        level, nesting = 0, 0
         for character in string[start : stop]:
-            if level <= 0 and character == '(':
-                return True
+
+            # Skip the brackets in parentheses, such as those of a parameter
+            # list, or a declarator like "(*)(char)" in a template argument.
+            if character in '()':
+                nesting += 1 if character == '(' else -1
+            elif nesting > 0:
+                continue
             elif character == '<':
                 level += 1
             elif character == '>' and level <= -depth:
@@ -5327,15 +5343,12 @@ class name(object):
     def __classify_microsoft(cls, ea, string):
         '''Classify the Microsoft-mangled `string` from its mangled operator encoding.'''
         undecorated = cls.stripped(string)
-
-        # a suffix such as "_SEH" can follow the "Z" that ends a function, so
-        # without the "Z" it's the function-class that identifies the function.
         prototype = undecorated.endswith('Z') or mangled.microsoft._function_class_(undecorated)[0] == 'ok'
         if undecorated.startswith('??'):
             kind, operator = cls.__microsoft_operator(string)
 
-            # map an operator, conversion, or special-name decoding to its fine
-            # slug, keeping the hyphenated spelling when the table lacks it.
+            # map an operator, conversion, or special-name decoding to its slug,
+            # keeping the hyphenated spelling when missing from the table.
             key = 'operator<cast>' if kind == 'cast' else operator
             if key is None:
                 slug = None
@@ -5513,8 +5526,11 @@ class name(object):
     @classmethod
     def __itanium_template_extent(cls, body):
         '''Return a 2-tuple containing the segment for the template-arguments from the specified Itanium-mangled name body.'''
+
+        # A nested name skips the qualifiers of its member function (and the
+        # "H" of an explicit object parameter) before its first component.
         index, terminal_only = (1, False) if body.startswith('N') else (0, True)
-        while body[index : index + 1] in {'r', 'V', 'K', 'R', 'O'}:
+        while body[index : index + 1] in {'r', 'V', 'K', 'R', 'O', 'H'}:
             index += 1
         index += 2 if body[index : index + 2] == 'St' else 0
         length, extent = len(body), ()
@@ -5526,14 +5542,23 @@ class name(object):
                 following = cls.__skip_substitution(body, index)
             elif character == 'T':
                 following = cls.__skip_template_parameter(body, index)
+            elif character == 'W' and body[index + 1 : index + 2] and (body[index + 1] == 'P' or body[index + 1] in cls.__numeric_characters__):
+                index, extent = cls.__skip_source_name(body, index + 2 if body[index + 1] == 'P' else index + 1), ()
+                continue
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index, extent = cls.__skip_closure(body, index), ()
                 if terminal_only:
                     break
                 continue
-            elif body[index : index + 2] in cls.__operator_itanium__:
-                following = cls.__skip_itanium_abi_tags(body, index + 2)
-            elif character in {'C', 'D'} and body[index + 1 : index + 2] and (body[index + 1] in cls.__numeric_characters__ or body[index + 1] == 'I'):
+            elif character == 'U' and body[index + 1 : index + 2] == 't':
+                following = cls.__skip_unnamed_type(body, index)
+            elif body[index : index + 2] == 'cv':
+                following = cls.__skip_conversion(body, index)
+            elif cls.__skip_operator_name(body, index) > index:
+                following = cls.__skip_itanium_abi_tags(body, cls.__skip_operator_name(body, index))
+            elif character == 'C' and body[index + 1 : index + 2] == 'I':
+                following = cls.__skip_encoding_name(body, index + 3)
+            elif character in {'C', 'D'} and body[index + 1 : index + 2] and (body[index + 1] in cls.__numeric_characters__ or character == 'D' and body[index + 1] == 'I'):
                 following = index + 2
             elif character == 'I':
                 index, extent = cls.__skip_template_group(body, index), ()
@@ -5593,7 +5618,7 @@ class name(object):
         # if the name is nested, then skip any qualifiers it may have.
         is_nested = True if body.startswith('N') else False
         nested = body[1:] if is_nested else ''
-        while nested[:1] in {'r', 'V', 'K', 'R', 'O'}:
+        while nested[:1] in {'r', 'V', 'K', 'R', 'O', 'H'}:
             nested = nested[1:]
         body = nested if is_nested else body
 
@@ -5619,6 +5644,9 @@ class name(object):
                 if is_nested:
                     continue
                 break
+            elif character == 'W' and body[index + 1 : index + 2] and (body[index + 1] == 'P' or body[index + 1] in cls.__numeric_characters__):
+                index = cls.__skip_source_name(body, index + 2 if body[index + 1] == 'P' else index + 1)
+                continue
             elif character == 'I':
                 index = cls.__skip_template_group(body, index)
                 if is_nested:
@@ -5626,6 +5654,11 @@ class name(object):
                 break
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index = cls.__skip_closure(body, index)
+                if is_nested:
+                    continue
+                break
+            elif character == 'U' and body[index + 1 : index + 2] == 't':
+                index = cls.__skip_unnamed_type(body, index)
                 if is_nested:
                     continue
                 break
@@ -5640,7 +5673,7 @@ class name(object):
                 operator = cls.__operator_itanium__[key]
                 if operator == 'operator<cast>':
                     return 'cast', None, body, index
-                following = cls.__skip_itanium_abi_tags(body, index + 2)
+                following = cls.__skip_itanium_abi_tags(body, cls.__skip_operator_name(body, index))
                 if body[following : following + 1] == 'I':
                     return 'template-operator', operator, body, index
                 return 'operator', operator, body, index
@@ -5731,8 +5764,15 @@ class name(object):
         # now we skip each parameter from the template argument group.
         index += 1
         while index < length and body[index] != 'E':
+
+            # A requires-clause is an expression that the group's "E" closes.
+            if body[index] == 'Q':
+                return cls.__skip_enclosed_expression(body, index + 1)
+
+            # Otherwise each argument of the group is skipped in turn.
             skip = cls.__skip_argument(body, index)
             index = index + 1 if skip <= index else skip
+            continue
         return index + 1 if index < length else index
 
     @classmethod
@@ -5745,10 +5785,244 @@ class name(object):
         return index + 1 if index < length else index
 
     @classmethod
+    def __skip_enclosed_expression(cls, body, index):
+        '''Skip the expression in the specified `body` from the given `index` up to and including the "E" that closes it.'''
+        point = cls.__skip_expression(body, index)
+
+        # An expression of a known form is followed by its terminator.
+        if point > index and body[point : point + 1] == 'E':
+            return point + 1
+
+        # An expression of an unknown form is skipped up to the next "E".
+        return cls.__skip_to_expression_sentinel(body, index)
+
+    @classmethod
+    def __skip_expression(cls, body, index):
+        '''Skip the expression in the specified `body` from the given `index`, or return -1 when its form is not one that is known.'''
+        character, code = body[index : index + 1], body[index : index + 2]
+
+        # A literal is skipped like an argument, and a template parameter or a
+        # parameter of the function is a reference which an "_" closes.
+        if character == 'L':
+            return cls.__skip_argument(body, index)
+        elif character == 'T':
+            return cls.__skip_template_parameter(body, index)
+        elif code == 'fp' and body[index + 2 : index + 3] == 'T':
+            return index + 3
+        elif code == 'fp' or code == 'fL' and body[index + 2 : index + 3] in cls.__numeric_characters__:
+            point = body.find('_', index + 2)
+            return point + 1 if point > index else -1
+        elif code in {'fl', 'fr'}:
+            return cls.__skip_expressions(body, index + 4, 1)
+        elif code in {'fL', 'fR'}:
+            return cls.__skip_expressions(body, index + 4, 2)
+        elif code in {'pp', 'mm'} and body[index + 2 : index + 3] == '_':
+            return cls.__skip_expressions(body, index + 3, 1)
+        elif code in cls.__itanium_expression_arity__:
+            return cls.__skip_expressions(body, index + 2, cls.__itanium_expression_arity__[code])
+        elif code in {'st', 'at', 'ti'}:
+            return cls.__skip_argument(body, index + 2)
+        elif code in {'cv', 'sc', 'dc', 'cc', 'rc'}:
+            point = cls.__skip_argument(body, index + 2)
+            if code == 'cv' and body[point : point + 1] == '_':
+                return cls.__skip_expression_list(body, point + 1)
+            return cls.__skip_expressions(body, point, 1)
+        elif code in {'cl', 'il'}:
+            return cls.__skip_expression_list(body, index + 2)
+        elif code == 'tl':
+            return cls.__skip_expression_list(body, cls.__skip_argument(body, index + 2))
+        elif code in {'nw', 'na'}:
+            return cls.__skip_new_expression(body, index + 2)
+        elif code == 'so':
+            return cls.__skip_subobject(body, index + 2)
+        elif code == 'sP':
+            point = cls.__skip_to_expression_sentinel(body, index + 2)
+            return point if body[point - 1 : point] == 'E' else -1
+        elif code == 'cp':
+            return cls.__skip_expression_list(body, index + 2)
+        elif code == 'di':
+            return cls.__skip_expressions(body, cls.__skip_source_name(body, index + 2), 1)
+        elif code == 'mc':
+            point = cls.__skip_expression(body, cls.__skip_argument(body, index + 2))
+            point += 1 if point >= 0 and body[point : point + 1] == 'n' else 0
+
+            # The offset is a number that we skip up to its terminator.
+            while 0 <= point < len(body) and body[point] in cls.__numeric_characters__:
+                point += 1
+            return point + 1 if point >= 0 and body[point : point + 1] == 'E' else -1
+        elif code == 'rq':
+            return cls.__skip_requirements(body, index + 2)
+        elif code == 'rQ':
+            point = index + 2
+            while 0 <= point < len(body) and body[point] != '_':
+                skip = cls.__skip_argument(body, point)
+                point = skip if skip > point else -1
+            return cls.__skip_requirements(body, point + 1) if point >= 0 else -1
+        elif character == 'u':
+            point = cls.__skip_to_expression_sentinel(body, cls.__skip_source_name(body, index + 1))
+            return point if body[point - 1 : point] == 'E' else -1
+        elif code in {'dt', 'pt'}:
+            point = cls.__skip_expression(body, index + 2)
+            return cls.__skip_unresolved_name(body, point) if point > index else -1
+        elif code == 'tr':
+            return index + 2
+        elif code == 'sr':
+            return cls.__skip_unresolved_scope(body, index + 2)
+        elif character in cls.__numeric_characters__ or code in {'on', 'dn'}:
+            return cls.__skip_unresolved_name(body, index)
+        return -1
+
+    @classmethod
+    def __skip_requirements(cls, body, index):
+        '''Skip the requirements of a "requires" expression in the specified `body` from the given `index` up to and including the "E" that closes them, or return -1 when one of them cannot be skipped.'''
+        length = len(body)
+
+        # Each requirement is skipped until the "E" or until an unknown one.
+        while 0 <= index < length and body[index] != 'E':
+            character = body[index]
+
+            # An expression may have "N" and then "R" with a concept name. If
+            # "T" or "Q" is specified, then it's a type or a nested expression.
+            if character == 'X':
+                index = cls.__skip_expression(body, index + 1)
+                index += 1 if index >= 0 and body[index : index + 1] == 'N' else 0
+                index = cls.__skip_encoding_name(body, index + 1) if index >= 0 and body[index : index + 1] == 'R' else index
+            elif character == 'T':
+                index = cls.__skip_argument(body, index + 1)
+            elif character == 'Q':
+                index = cls.__skip_expression(body, index + 1)
+            else:
+                return -1
+            continue
+        return index + 1 if 0 <= index < length else -1
+
+    @classmethod
+    def __skip_expressions(cls, body, index, count):
+        '''Skip the given `count` of expressions in the specified `body` from the given `index`, or return -1 when one of them cannot be skipped.'''
+        for _ in range(count):
+            index = cls.__skip_expression(body, index) if index >= 0 else -1
+        return index
+
+    @classmethod
+    def __skip_expression_list(cls, body, index):
+        '''Skip the expressions in the specified `body` from the given `index` up to and including the "E" that closes them, or return -1 when one of them cannot be skipped.'''
+        length = len(body)
+
+        # Each expression is skipped until the "E", or until one isn't known.
+        while 0 <= index < length and body[index] != 'E':
+            index = cls.__skip_expression(body, index)
+        return index + 1 if 0 <= index < length else -1
+
+    @classmethod
+    def __skip_new_expression(cls, body, index):
+        '''Skip the placements, the type, and the initializer of a "new" expression in the specified `body` from the given `index`, or return -1 when they cannot be skipped.'''
+        length = len(body)
+
+        # The placements are expressions that are listed up to the "_".
+        while 0 <= index < length and body[index] != '_':
+            index = cls.__skip_expression(body, index)
+
+        # A missing "_" means that one of the placements was not skipped.
+        if not 0 <= index < length:
+            return -1
+
+        # The type follows the "_", and is followed by its initializer.
+        point = cls.__skip_argument(body, index + 1)
+
+        # An initializer that "pi" begins lists its operands up to an "E".
+        if body[point : point + 2] == 'pi':
+            return cls.__skip_expression_list(body, point + 2)
+        return point + 1 if body[point : point + 1] == 'E' else -1
+
+    @classmethod
+    def __skip_subobject(cls, body, index):
+        '''Skip the type, the operand, the offset, and the selectors of a subobject expression in the specified `body` from the given `index`, or return -1 when they cannot be skipped.'''
+        length = len(body)
+        point = cls.__skip_expressions(body, cls.__skip_argument(body, index), 1)
+
+        # A subobject without its operand cannot be skipped any further.
+        if point < 0:
+            return -1
+
+        # The offset may be negative, and each selector follows an "_".
+        while point < length and (body[point] in cls.__numeric_characters__ or body[point] in {'n', '_'}):
+            point += 1
+
+        # A subobject that is one past the end is marked before the "E".
+        point = point + 1 if body[point : point + 1] == 'p' else point
+        return point + 1 if body[point : point + 1] == 'E' else -1
+
+    @classmethod
+    def __skip_unresolved_name(cls, body, index):
+        '''Skip the unresolved name and its template arguments in the specified `body` from the given `index`, or return -1 when it is not a name.'''
+        character, code = body[index : index + 1], body[index : index + 2]
+
+        # A simple name is a source name with its optional arguments.
+        if character in cls.__numeric_characters__:
+            point = cls.__skip_source_name(body, index)
+
+        # A destructor names a source name or a type after its "dn".
+        elif code == 'dn':
+            return cls.__skip_argument(body, index + 2)
+
+        # An operator name is introduced by "on" and is a code, a conversion to
+        # some type, or a literal operator that is named by its suffix.
+        elif code == 'on' and body[index + 2 : index + 4] == 'cv':
+            point = cls.__skip_argument(body, index + 4)
+        elif code == 'on' and body[index + 2 : index + 4] == 'li':
+            point = cls.__skip_source_name(body, index + 4)
+        elif code == 'on':
+            point = cls.__skip_itanium_abi_tags(body, index + 4)
+        else:
+            return -1
+        return cls.__skip_template_group(body, point)
+
+    @classmethod
+    def __skip_unresolved_scope(cls, body, index):
+        '''Skip the scope of an unresolved name and then the name in the specified `body` from the given `index`, or return -1 when it cannot be skipped.'''
+        length, character = len(body), body[index : index + 1]
+
+        # An "N" or anything that is not a name begins with a type.
+        if character == 'N':
+            point = cls.__skip_argument(body, index + 1)
+        elif character not in cls.__numeric_characters__:
+            point = cls.__skip_argument(body, index)
+        else:
+            point = index
+
+        # An "N" or a name begins the list of names that "E" closes.
+        qualified, names = character == 'N' or character in cls.__numeric_characters__, []
+
+        # The start of each name is kept for the forms that lack the "E".
+        while qualified and index <= point < length and body[point] != 'E':
+            names.append(point)
+            point = cls.__skip_unresolved_name(body, point)
+
+        # The list is closed when its names are followed by an "E".
+        closed = qualified and index < point < length and body[point] == 'E'
+
+        # GCC writes a type and then the name without an "E", so the list is
+        # left unclosed, or it is closed after the second name if plain.
+        if character in cls.__numeric_characters__ and len(names) > 1 and not closed:
+            return cls.__skip_unresolved_name(body, names[1])
+        elif character in cls.__numeric_characters__ and len(names) == 2 and cls.__skip_source_name(body, names[1]) == point:
+            return point
+
+        # Otherwise the qualified name follows the "E" that closes its scope.
+        elif closed:
+            return cls.__skip_unresolved_name(body, point + 1)
+        elif qualified:
+            return -1
+        return cls.__skip_unresolved_name(body, point)
+
+    @classmethod
     def __skip_nested(cls, body, index):
         '''Skip the nested name in the specified `body` from the given `index`.'''
         length, index = len(body), index + 1
-        while index < length and body[index] in {'r', 'V', 'K', 'R', 'O'}:
+
+        # the qualifiers of a member function and the "H" of an explicit
+        # object parameter come before the first component of the name.
+        while index < length and body[index] in {'r', 'V', 'K', 'R', 'O', 'H'}:
             index += 1
 
         # next we skip past the types that can be found in a nested name.
@@ -5764,12 +6038,18 @@ class name(object):
                 index = cls.__skip_template_group(body, index)
             elif character == 'U' and body[index + 1 : index + 2] == 'l':
                 index = cls.__skip_closure(body, index)
-            elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in ({'I'} | cls.__numeric_characters__):
+            elif character == 'U' and body[index + 1 : index + 2] == 't':
+                index = cls.__skip_unnamed_type(body, index)
+            elif character == 'C' and body[index + 1 : index + 2] == 'I':
+                index = cls.__skip_encoding_name(body, index + 3)
+            elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in cls.__numeric_characters__:
                 index += 2
             elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters__:
                 index += 2
-            elif body[index : index + 2] in cls.__operator_itanium__:
-                index += 2
+            elif body[index : index + 2] == 'cv':
+                index = cls.__skip_conversion(body, index)
+            elif cls.__skip_operator_name(body, index) > index:
+                index = cls.__skip_operator_name(body, index)
             else:
                 index += 1
             continue
@@ -5816,6 +6096,14 @@ class name(object):
         length, index = len(body), cls.__skip_local_scope(body, index)
         if body[index : index + 1] == 's':
             index = index + 1
+
+        # A default argument ("d", its number, and "_") holds the entity that
+        # is declared within it, which is never followed by a discriminator.
+        elif body[index : index + 1] == 'd' and body[index + 1 : index + 2] in cls.__numeric_characters__ | {'_'}:
+            index += 1
+            while index < length and body[index] in cls.__numeric_characters__:
+                index += 1
+            return cls.__skip_argument(body, index + 1) if body[index : index + 1] == '_' else index
         else:
             index = cls.__skip_argument(body, index)
 
@@ -5838,7 +6126,12 @@ class name(object):
     def __skip_argument(cls, body, index):
         '''Skip the template-argument in the specified `body` from the given `index`.'''
         length, character = len(body), body[index : index + 1]
+
+        # An exhausted or terminated body has no argument, and neither has the
+        # vendor suffix that follows a "." after the encoding of the name.
         if character == '' or character == 'E':
+            return index
+        elif character == '.':
             return index
         elif character in {'P', 'R', 'O', 'K', 'V', 'r', 'C', 'G'}:
             return cls.__skip_argument(body, index + 1)
@@ -5846,6 +6139,10 @@ class name(object):
             return cls.__skip_template_group(body, cls.__skip_source_name(body, index))
         elif character == 'N':
             return cls.__skip_nested(body, index)
+        elif body[index : index + 2] == 'St':
+            return cls.__skip_encoding_name(body, index)
+        elif character == 'S' and body[index + 1 : index + 2] in {'a', 'b', 's', 'i', 'o', 'd'}:
+            return cls.__skip_template_group(body, cls.__skip_itanium_abi_tags(body, cls.__skip_substitution(body, index)))
         elif character == 'S':
             return cls.__skip_template_group(body, cls.__skip_substitution(body, index))
         elif character == 'I':
@@ -5854,6 +6151,10 @@ class name(object):
             return cls.__skip_local_name(body, index)
         elif character == 'U' and body[index + 1 : index + 2] == 'l':
             return cls.__skip_closure(body, index)
+        elif character == 'U' and body[index + 1 : index + 2] == 't':
+            return cls.__skip_unnamed_type(body, index)
+        elif character == 'T' and body[index + 1 : index + 2] in cls.__template_parameter_declarations__:
+            return cls.__skip_argument(body, cls.__skip_parameter_declaration(body, index))
         elif character == 'T':
             return cls.__skip_template_group(body, cls.__skip_template_parameter(body, index))
         elif character == 'L':
@@ -5873,7 +6174,7 @@ class name(object):
                 index += 1
             return index + 1 if index < length else index
         elif character == 'X':
-            return cls.__skip_to_expression_sentinel(body, index + 1)
+            return cls.__skip_enclosed_expression(body, index + 1)
         elif character == 'J':
             return cls.__skip_to_expression_sentinel(body, index + 1)
         elif character == 'F':
@@ -5883,21 +6184,33 @@ class name(object):
             return cls.__skip_to_expression_sentinel(body, index)
         elif character == 'A':
             index += 1
+            if body[index : index + 1] not in cls.__numeric_characters__ and body[index : index + 1] != '_':
+                point = cls.__skip_expression(body, index)
+                index = point if point > index else cls.__skip_argument(body, index)
+
+            # Otherwise the number is scanned up to its separator.
             while index < length and body[index] != '_':
                 index += 1
             return cls.__skip_argument(body, index + 1)
         elif character == 'M':
             return cls.__skip_argument(body, cls.__skip_argument(body, index + 1))
         elif character == 'U':
-            return cls.__skip_argument(body, cls.__skip_source_name(body, index + 1))
+            return cls.__skip_argument(body, cls.__skip_template_group(body, cls.__skip_source_name(body, index + 1)))
+        elif character == 'u':
+            return cls.__skip_template_group(body, cls.__skip_source_name(body, index + 1))
         elif character == 'D' and body[index + 1 : index + 2] == 'p':
             return cls.__skip_argument(body, index + 2)
         elif character == 'D' and body[index + 1 : index + 2] in 'tT':
-            return cls.__skip_to_expression_sentinel(body, index + 2)
+            return cls.__skip_enclosed_expression(body, index + 2)
         elif character == 'D' and body[index + 1 : index + 2] == 'v':
             index += 2
             if body[index : index + 1] == '_':
                 index = cls.__skip_argument(body, index + 1)
+                index += 1 if body[index : index + 1] == '_' else 0
+                return cls.__skip_argument(body, index)
+            elif body[index : index + 1] not in cls.__numeric_characters__:
+                point = cls.__skip_expression(body, index)
+                index = point if point > index else cls.__skip_argument(body, index)
                 index += 1 if body[index : index + 1] == '_' else 0
                 return cls.__skip_argument(body, index)
 
@@ -5907,14 +6220,61 @@ class name(object):
             return cls.__skip_argument(body, index + 1)
         elif character == 'D' and body[index + 1 : index + 2] == 'F':
             index += 2
-
-            # an extended floating-point type is a number and "_", "x", or "b".
             while index < length and body[index] in cls.__numeric_characters__:
                 index += 1
             return index + 1 if body[index : index + 1] in {'_', 'x', 'b'} else index
+        elif character == 'D' and body[index + 1 : index + 2] in {'B', 'U'}:
+            scan = index + 2
+            while scan < length and body[scan] in cls.__numeric_characters__:
+                scan += 1
+
+            # a width without any digits is an expression before the "_".
+            point = cls.__skip_expression(body, scan) if scan == index + 2 else scan
+            scan = point if point > index + 2 else cls.__skip_argument(body, scan)
+            return scan + 1 if body[scan : scan + 1] == '_' else scan
+        elif character == 'D' and body[index + 1 : index + 2] in {'o', 'x'}:
+            return cls.__skip_argument(body, index + 2)
+        elif character == 'D' and body[index + 1 : index + 2] == 'O':
+            return cls.__skip_argument(body, cls.__skip_enclosed_expression(body, index + 2))
+        elif character == 'D' and body[index + 1 : index + 2] == 'w':
+            return cls.__skip_argument(body, cls.__skip_to_expression_sentinel(body, index + 2))
+        elif character == 'D' and body[index + 1 : index + 2] in {'k', 'K'}:
+            return cls.__skip_encoding_name(body, index + 2)
         elif character == 'D':
             return index + 2
         return index + 1
+
+    @classmethod
+    def __skip_parameter_declaration(cls, body, index):
+        '''Skip the declaration of a template parameter in the specified `body` from the given `index`.'''
+        code, length = body[index + 1 : index + 2], len(body)
+
+        # A type parameter is declared by its code alone.
+        if code == 'y':
+            return index + 2
+        elif code == 'n':
+            return cls.__skip_argument(body, index + 2)
+        elif code == 'k':
+            return cls.__skip_encoding_name(body, index + 2)
+        elif code == 'p':
+            return cls.__skip_parameter_declaration(body, index + 2)
+        elif code != 't':
+            return index
+
+        # A template template parameter declares its parameters after the code.
+        index += 2
+
+        # Each declaration is skipped up to the terminator, unless it is a
+        # requires-clause that then ends the list before the terminator.
+        while index < length and body[index] != 'E':
+            if body[index] == 'Q':
+                return cls.__skip_to_expression_sentinel(body, index + 1)
+
+            # Otherwise we skip each of the declarations that are in the list.
+            skip = cls.__skip_parameter_declaration(body, index)
+            index = index + 1 if skip <= index else skip
+            continue
+        return index + 1 if index < length else index
 
     @classmethod
     def __skip_encoding_name(cls, body, index):
@@ -5938,14 +6298,54 @@ class name(object):
         elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] in cls.__numeric_characters__:
             index += 2
         elif character == 'C' and body[index + 1 : index + 2] and body[index + 1] == 'I':
-            index += 2
+            index = cls.__skip_encoding_name(body, index + 3)
         elif character == 'D' and body[index + 1 : index + 2] in cls.__numeric_characters__:
             index += 2
-        elif body[index : index + 2] in cls.__operator_itanium__:
-            index += 2
+        elif character == 'U' and body[index + 1 : index + 2] == 't':
+            index = cls.__skip_unnamed_type(body, index)
+        elif body[index : index + 2] == 'cv':
+            index = cls.__skip_conversion(body, index)
+        elif cls.__skip_operator_name(body, index) > index:
+            index = cls.__skip_operator_name(body, index)
         else:
             return index
         return cls.__skip_template_group(body, index)
+
+    @classmethod
+    def __skip_unnamed_type(cls, body, index):
+        '''Skip the unnamed type ("Ut", its number, and "_") in the specified `body` from the given `index`.'''
+        length, index = len(body), index + 2
+        while index < length and body[index] in cls.__numeric_characters__:
+            index += 1
+        return index + 1 if body[index : index + 1] == '_' else index
+
+    @classmethod
+    def __skip_operator_name(cls, body, index):
+        '''Skip the operator name in the specified `body` from the given `index`.'''
+        code = body[index : index + 2]
+        if code == 'li':
+            return cls.__skip_source_name(body, index + 2)
+        elif code[:1] == 'v' and code[1:] in cls.__numeric_characters__:
+            return cls.__skip_source_name(body, index + 2)
+        elif code in cls.__operator_itanium__:
+            return index + 2
+        return index
+
+    @classmethod
+    def __skip_conversion(cls, body, index):
+        '''Skip the conversion operator and the type that it converts to in the specified `body` from the given `index`.'''
+        point = index + 2
+
+        # The qualifiers of the type that the operator converts to come
+        # first, since a template parameter can be found underneath them.
+        while body[point : point + 1] in {'P', 'R', 'O', 'K', 'V', 'r', 'C', 'G'}:
+            point += 1
+
+        # A template parameter under any qualifiers is skipped without the
+        # arguments after it, because those belong to the conversion operator.
+        if body[point : point + 1] == 'T':
+            return cls.__skip_template_parameter(body, point)
+        return cls.__skip_argument(body, index + 2)
 
     @classmethod
     def __skip_itanium_mangled(cls, string, stop):
@@ -6007,16 +6407,11 @@ class name(object):
             else:
                 label = cls.__operator_microsoft_single__.get(body[:1])
             return cls.__operator_information('template-operator', label)
-
-        # if we start with a "$" then this is a template-function.
         elif remaining.startswith('$'):
             return 'template-function', None
-
-        # if it's underscore-prefixed, then this is a special-name.
         elif remaining.startswith('__'):
             label = cls.__operator_microsoft_dunderscored__.get(remaining[2 : 3])
             return cls.__operator_information('special', label)
-
         elif remaining.startswith('_'):
             label = cls.__operator_microsoft_underscored__.get(remaining[1 : 2])
             return cls.__operator_information('special', label)
